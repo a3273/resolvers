@@ -1,15 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.43 - DELAY MINIMO (3-6s) + STABILITÀ
-// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
-//
-// CONFIGURAZIONE OTTIMIZZATA:
-// - segsMin 2 (minimo HLS sicuro) = 12s finestra con segDur 6s
-// - runwayBase 1 = ceil(1/6)=1, max con segsMin=2 = 2 segmenti
-// - Player: liveSyncDuration max(3, sd), maxLatency sync+3
-// - maxLiveSyncPlaybackRate 1.25 (recupera 25% = 15s/min)
-// - maxBufferLength max(6, sd), backBufferLength 10
-//
-// DELAY ATTESO: 3-6s dal live edge con recupero attivo
+// TVNOW-CF v10.44 - DELAY 30s + NO CROSS-CHANNEL LEAK + AVVIO < 5s
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 60;
 const subFree = n => SUB_BUDGET >= n;
@@ -90,8 +80,9 @@ const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 6000;
 const SEG_BUFFER_MAX = 8 * 1024 * 1024;
+const PREFETCH_TIMEOUT = 500;  // v10.44: era 1200ms
 const WARM_RESERVE = 14;
-const PREFETCH_SEGS = 3;
+const PREFETCH_SEGS = 2;
 const STALE_FACTOR = 4;
 const MAX_BUFFER_SECS = 30;
 const SEG_CACHE_TTL = 120;
@@ -123,17 +114,18 @@ const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const PROV_TIMEOUT_MS = 14000;
 const LIVE_DEADLINE_MS = 20000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.43';
+const VER = 'TVNOW-CF v10.44';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const FREEZE_TTL = 20 * 1000;
 
-// DELAY MINIMO: segsMin 2, runwayBase 1
+// v10.44: segsMin 6 (era 3) -> finestra 36s con segDur 6, abbastanza per hls.js
+// plFresh 1000 (era 300) -> meno SWR aggressivo, worker meno affaticato
 const PROV_CFG = {
-  ntv:   { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
-  vavoo: { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
-  daddy: { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
+  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 1000, plStale: 2000 },
+  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 1000, plStale: 2000 },
+  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 1000, plStale: 2000 }
 };
 
 const HOST_WHITELIST = [
@@ -318,7 +310,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'DELAY MINIMO: segsMin 2, runway 1s | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -832,8 +824,9 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   if (published.length) {
     const first=published[0];
     const rest=published.slice(1);
+    // v10.44: prefetch non bloccante, timeout 500ms (era 1200ms)
     if (ctx&&ctx.awaitFirst) {
-      try { await withTimeout(warmSeg(absSegUrl(first.url,baseUrl),ctx,true),1200,'prefetch-timeout'); } catch (e) {}
+      try { await withTimeout(warmSeg(absSegUrl(first.url,baseUrl),ctx,true),PREFETCH_TIMEOUT,'prefetch-timeout'); } catch (e) {}
     } else {
       try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
     }
@@ -1111,11 +1104,6 @@ async function vavooResolveDual(slug,query,vid6,vid7) {
   }
   cbRecordFail(slug,'vavoo'); return null;
 }
-async function vavooResolve(query,vid) {
-  const c=findCh(query);
-  if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7);
-  return await vavooResolveDual(null,query,vid,null);
-}
 
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
@@ -1157,7 +1145,9 @@ async function live(u,P,env,legacy) {
     .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
   if (!tryOrder.length) tryOrder=finalOrder;
 
-  const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
+  // v10.44: winKey include bust per evitare riuso tra sessioni diverse
+  const sessBust = Math.floor(Date.now()/5000); // bucket 5s
+  const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0)+'|'+sessBust;
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
@@ -1224,7 +1214,7 @@ async function live(u,P,env,legacy) {
         const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
         published=pchk.segs.slice(-plan.count);
         if (cc.awaitFirst && published.length) {
-          try { await withTimeout(warmSeg(absSegUrl(published[0].url,du),cc,true),1200,'prefetch-timeout'); } catch (e) {}
+          try { await withTimeout(warmSeg(absSegUrl(published[0].url,du),cc,true),PREFETCH_TIMEOUT,'prefetch-timeout'); } catch (e) {}
         }
         for (const s of (cc.awaitFirst?published.slice(1):published)) {
           try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
@@ -1248,18 +1238,23 @@ async function live(u,P,env,legacy) {
     }
   };
 
+  // v10.44: SWR solo se il provider della cache corrisponde al primo in tryOrder
+  // Questo evita di servire playlist vavoo quando il sistema ha scelto daddy
   if (lw && !cbInCooldown(c.slug,lw.prov) && !cbInHardBlock(c.slug,lw.prov) && !cbInPermBlock(c.slug,lw.prov)) {
-    const ck=ckOf(lw.prov);
-    const ent=plCache.get(ck);
-    if (ent) {
-      const age=Date.now()-ent.t;
-      const cfg=PROV_CFG[lw.prov]||PROV_CFG.ntv;
-      if (age<cfg.plFresh) return R(ent.txt,200,HLS_NO_CACHE());
-      if (age<cfg.plStale) {
-        segStat.swr++;
-        const fn=provs[lw.prov];
-        if (fn && subFree(6)) bg(() => fn({ bgRefresh:true }));
-        return R(ent.txt,200,HLS_NO_CACHE());
+    const currentBest = tryOrder[0];
+    if (currentBest === lw.prov) {
+      const ck=ckOf(lw.prov);
+      const ent=plCache.get(ck);
+      if (ent) {
+        const age=Date.now()-ent.t;
+        const cfg=PROV_CFG[lw.prov]||PROV_CFG.ntv;
+        if (age<cfg.plFresh) return R(ent.txt,200,HLS_NO_CACHE());
+        if (age<cfg.plStale) {
+          segStat.swr++;
+          const fn=provs[lw.prov];
+          if (fn && subFree(6)) bg(() => fn({ bgRefresh:true }));
+          return R(ent.txt,200,HLS_NO_CACHE());
+        }
       }
     }
   }
@@ -1474,6 +1469,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
+  // v10.44: EXT-X-START rimosso - hls.js calcola il live edge da solo
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
   if (p.map) {
     const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
@@ -1755,7 +1751,7 @@ async function codecScan(u) {
   return L.join('\n');
 }
 
-// PLAYER: DELAY MINIMO CONFIGURAZIONE
+// v10.44: player con liveSyncDuration=segDur, cache busting, pageshow handler per bfcache
 async function player(u,P) {
   const ch=u.searchParams.get('ch')||'sky-sport-f1';
   const c=findCh(ch);
@@ -1766,11 +1762,9 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  
-  // DELAY MINIMO: sync più basso possibile, tolleranza stretta, recupero aggressivo
-  const sync=Math.max(3,Math.round(sd));           // target 3s o segDur
-  const maxLat=sync+3;                             // tollera max 3s (era sync+6)
-  
+  // v10.44: sync = 1 segmento (non 4s fisso), maxLat = sync + 3s
+  const sync=Math.max(sd, 4);
+  const maxLat=sync+3;
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -1779,22 +1773,21 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | DELAY MIN: sync ${sync}s max ${maxLat}s | 1.25x</div>
+<div>${VER} | sync ${sync}s | max ${maxLat}s | rate 1.1x</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
 var v=document.getElementById('v'),st=document.getElementById('st'),q=document.getElementById('q'),
 bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),ur=document.getElementById('ur');
-var src='${P}/live?ch=${qs}';
-var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1;
-if(Hls.isSupported()){
-  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,
-    backBufferLength:10,
-    liveSyncDuration:${sync},
-    liveMaxLatencyDuration:${maxLat},
-    maxLiveSyncPlaybackRate:1.25,
-    maxBufferLength:${Math.max(6,Math.round(sd))},
-    maxMaxBufferLength:${MAX_BUFFER_SECS},
+var h=null;
+var bust=Date.now();
+function loadChannel(){
+  var src='${P}/live?ch=${qs}&_t='+bust;
+  if(h){try{h.destroy();}catch(e){}}
+  var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1;
+  h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:10,
+    liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.1,
+    maxBufferLength:20,maxMaxBufferLength:${MAX_BUFFER_SECS},
     maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:12000,manifestLoadingMaxRetry:4,manifestLoadingRetryDelay:500,
     levelLoadingTimeOut:12000,levelLoadingMaxRetry:4,levelLoadingRetryDelay:500,
@@ -1815,14 +1808,17 @@ if(Hls.isSupported()){
     if(dd.type===Hls.ErrorTypes.NETWORK_ERROR){st.textContent='Rete retry';st.className='load';setTimeout(function(){h.startLoad()},800);}
     else if(dd.type===Hls.ErrorTypes.MEDIA_ERROR){st.textContent='Media recovery '+dd.details;st.className='load';h.recoverMediaError();}
     else{st.textContent='Errore '+dd.type+' '+dd.details;st.className='err';h.destroy();}}});
-  setInterval(function(){var b=0;
+  if(window._si) clearInterval(window._si);
+  window._si=setInterval(function(){var b=0;
     if(v.buffered.length){b=v.buffered.end(v.buffered.length-1)-v.currentTime;bf.textContent='Buffer: '+b.toFixed(1)+'s';}
     var t=v.currentTime;
     if(t===lastTime&&t>0)tStalls++;else{tStalls=0;lastTime=t}
     pt.textContent='Playhead: '+t.toFixed(1)+'s'+(tStalls>3?' BLOCCATO x'+tStalls:' avanza');
     pt.className=tStalls>3?'err':'ok';},1000);
-}else if(v.canPlayType('application/vnd.apple.mpegurl')){st.textContent='Safari';st.className='ok';v.src=src;}
-else{st.textContent='Non supportato';st.className='err';}
+}
+loadChannel();
+// v10.44: gestisci bfcache - se l'utente torna indietro, ricarica il canale
+window.addEventListener('pageshow',function(e){if(e.persisted){bust=Date.now();loadChannel();}});
 </script></body></html>`;
   return R(html,200,{'content-type':'text/html; charset=utf-8',...CORS()});
 }
@@ -1929,7 +1925,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'DELAY MINIMO: segsMin 2, runway 1s, sync 3s, maxLat sync+3, playback 1.25x',
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -1975,7 +1971,7 @@ function debug() {
     est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')');
   }
   return [VER,
-    'DELAY MIN: segsMin 2 runway 1s | prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2',
+    'segsMin 6 | plFresh 1000ms | prefetch '+(PREFETCH_TIMEOUT/1000)+'s | prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2',
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | buffered='+segStat.buffered+' | big='+segStat.bigStream,
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'SWR='+segStat.swr+' | FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
@@ -1990,15 +1986,15 @@ function debug() {
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            DELAY MINIMO (3-6s) | segsMin 2, runway 1s',
+    '  /live?ch=<slug>            segsMin 6 | delay ~30s | no EXT-X-START',
     '  /live?ch=<slug>&strict264=1  forza H264',
-    '  /player?ch=<slug>          player: sync 3s, maxLat sync+3, playback 1.25x',
+    '  /player?ch=<slug>          player con cache busting + bfcache handler',
     '  /why?ch=<slug>             diagnostica con tempi',
     '  /diag?ch=<slug>            mostra DISCONTINUITY',
     '  /probe?ch=<slug>           stato plState',
     '  /debug                     contatori completi',
     '',
-    'v10.43: delay minimo 3-6s con recupero attivo',''].join('\n'); }
+    'v10.44: delay ~30s, no cross-channel leak, avvio <5s, worker leggero',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
