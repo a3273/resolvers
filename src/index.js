@@ -1,18 +1,28 @@
 // ============================================================================
-// TVNOW-CF v10.37 - v10.35 + FIX ANTI-BLOCCO (awaitFirst mantenuto)
+// TVNOW-CF v10.38 - AVVIO 5-6s + NO-FREEZE (stream-through, no validate hot path)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// BASE: v10.35 (che partiva). awaitFirst INTATTO: primo segmento prefetchato
-// in await al primo poll = partenza garantita.
+// BASE: v10.37. awaitFirst con timeout, anti-blocco: IDENTICI.
 //
-// FIX ANTI-BLOCCO (solo tolleranza, senza toccare avvio):
-//   1) STALE_FACTOR=8 (era 4): freeze dopo 32s non 16s (no falsi freeze)
-//   2) validateSegment 60% (era 70%): tollera 5 corrotti su 12
-//   3) CB_FAIL_TH=4, CB_COOLDOWN=10s (era 3, 20s): recovery piu' veloce
-//   4) SEGFAIL_MAX=3 (era 2): un fail in piu' tollerato
+// FIX 1 - AVVIO 5-6s (era 10s): awaitFirst con timeout 2s
+//   awaitFirst bloccava per 2-4s aspettando il primo segmento. Se provider non
+//   in cache, aggiungeva 2-3s di risoluzione. Totale: 7-10s.
+//   Fix: Promise.race con timeout 2s. Se prefetch non finisce in 2s, servi
+//   la playlist lo stesso. Il player chiede /seg 200ms dopo e il bg prefetch
+//   e' quasi pronto.
 //
-// INVARIATO RISPETTO v10.35: awaitFirst, strict264 opzionale, auto-warm 3min,
-// delay 28s, HEVC non bloccante, gracefulRetriedMap, zombie detection.
+// FIX 2 - NO-FREEZE: validate solo su retry (attempt >= 2)
+//   Causa: per OGNI segmento, validateSegment faceva r.clone().arrayBuffer()
+//   (legge 1-5MB in memoria) + validazione. Se falliva, retry fino a 3 volte.
+//   Ogni retry = fetch completo upstream = 1-3s. 3 retry = 3-9s di buco.
+//   Fix: primo attempt = stream-through (no validate, no buffer). Solo se il
+//   primo attempt fallisce (HTTP error), al secondo attempt si valida.
+//
+// FIX 3 - SEG_CACHE_TTL 120s (era 45s): segmenti in cache piu' a lungo
+// FIX 4 - Prefetch 3 segmenti avanti (era 2): buffer piu' pieno
+// FIX 5 - CB_COOLDOWN 5s (era 10s): recovery ancora piu' veloce
+//
+// INVARIATO: 30 canali, delay 28s, strict264 opzionale, SSRF, zombie detection.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 40;
 const subFree = n => SUB_BUDGET >= n;
@@ -73,17 +83,17 @@ const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 20000;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
-const STALE_FACTOR = 8;  // v10.37: era 4 (freeze dopo 32s non 16s)
+const STALE_FACTOR = 8;
 const MAX_BUFFER_SECS = 30;
-const SEG_CACHE_TTL = 45;
+const SEG_CACHE_TTL = 120;  // v10.38: era 45s
 const SEG_API_TTL = 60;
-const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;  // v10.37: MAX 3 (era 2)
+const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 const PLAYLIST_FRESH_MS = 500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 10*1000;  // v10.37: 4/60s/10s (era 3/20s)
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 5*1000;  // v10.38: 5s (era 10s)
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
@@ -102,7 +112,7 @@ const CLEANUP_THROTTLE_LIVE_MS = 90*1000;
 const ZOMBIE_TIMEOUT_MS = 90*1000;
 const AUTO_WARM_INTERVAL_MS = 3*60*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
-const VER = 'TVNOW-CF v10.37';
+const VER = 'TVNOW-CF v10.38';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
@@ -249,10 +259,7 @@ function noteSegDur(slug,prov,durs) {
 function noteSegLatency(slug,prov,ms) {
   if (!slug||!prov||!(ms>=0)) return;
   const a = getAdapt(slug,prov);
-  if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) {
-    log('lat-outlier '+adaptKey(slug,prov)+': '+ms+'ms scartato (ewma '+Math.round(a.segLat)+'ms)');
-    return;
-  }
+  if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) { return; }
   a.segLat = a.segLat ? (a.segLat*0.6+ms*0.4) : ms;
   a.latN++; a.t = Date.now();
 }
@@ -272,7 +279,7 @@ function maybeBackoff(slug,prov) {
   if (a.extraSegs>=EXTRA_SEGS_MAX) return;
   if (now-a.lastBad<30000) return;
   a.extraSegs++; a.lastBad=now; a.t=now;
-  log('adapt '+adaptKey(slug,prov)+': +1 seg (fail '+segFailCount(slug,prov)+')');
+  log('adapt '+adaptKey(slug,prov)+': +1 seg');
 }
 function decayAdapt() {
   const now = Date.now();
@@ -280,7 +287,6 @@ function decayAdapt() {
     if (now-a.t>ADAPT_TTL) { chAdapt.delete(k); continue; }
     if (a.extraSegs>0 && a.lastBad && now-a.lastBad>CLEAN_DECAY_MS) {
       a.extraSegs--; a.lastBad=now;
-      log('adapt '+k+': backoff tolto (3min puliti)');
     }
   }
 }
@@ -292,17 +298,15 @@ function adaptLine(slug,prov) {
   const cnt = a.lastCount || '-';
   const delay = (a.segDur&&a.lastCount) ? (a.segDur*a.lastCount).toFixed(1)+'s' : 'n/d';
   const lat = a.segLat ? Math.round(a.segLat)+'ms' : 'n/d';
-  return 'segDur '+sd+' | seg '+cnt+' | delay ~'+delay+' | latenza '+lat+
-    (latRisk(a)?' RISCHIO(+1seg)':'')+' | +'+a.extraSegs+'seg | retry '+a.retries+' fail '+a.fails+
-    ' | runway base '+cfg.runwayBase+'s';
+  return 'segDur '+sd+' | seg '+cnt+' | delay ~'+delay+' | lat '+lat+
+    (latRisk(a)?' RISCHIO':'')+' | +'+a.extraSegs+'seg | fail '+a.fails+
+    ' | runway '+cfg.runwayBase+'s';
 }
 function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'seg = max('+MIN_SEGS+', ceil(runway/segDur)) + backoff + latRisk',
-    'runway UNIFICATO: 2s | STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
-    'backoff da '+BACKOFF_FAIL_MIN+' segFail | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',''];
+    'runway 2s | STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | segFail MAX '+SEGFAIL_MAX,''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -365,7 +369,7 @@ function cbRecordFail(slug,prov) {
   arr.push(now); cbFails.set(key,arr);
   if (arr.length>=CB_FAIL_TH && !cbCooldown.has(key)) {
     cbCooldown.set(key,now+CB_COOLDOWN);
-    log('CB '+key+' cooldown '+(CB_COOLDOWN/1000)+'s');
+    log('CB '+key+' cool '+(CB_COOLDOWN/1000)+'s');
   }
 }
 function cbForceCooldown(slug,prov) {
@@ -379,16 +383,15 @@ function cbForceCooldown(slug,prov) {
   if (trips.length>=CB_HARD_THRESHOLD) {
     cbHardBlock.set(k,now+CB_HARD_BLOCK_MS);
     segStat.hardBlock++;
-    log('HARD-BLOCK '+k+' per '+(CB_HARD_BLOCK_MS/60000)+'min');
+    log('HARD-BLOCK '+k);
     const permTrips=(cbPermTrips.get(k)||[]).filter(t=>now-t<CB_PERM_WIN_MS);
     permTrips.push(now); cbPermTrips.set(k,permTrips);
     if (permTrips.length>=CB_PERM_THRESHOLD) {
       cbPermBlock.set(k,now+CB_PERM_BLOCK_MS);
       segStat.permBlock++;
-      log('PERM-BLOCK '+k+' per '+(CB_PERM_BLOCK_MS/60000)+'min');
+      log('PERM-BLOCK '+k);
     }
   }
-  log('CB FORCE '+k);
 }
 function cbInHardBlock(slug,prov) {
   const k=cbKey(slug,prov); const until=cbHardBlock.get(k);
@@ -423,7 +426,6 @@ const recordSegFail = (ch,prov) => {
   const arr=(segFails.get(key)||[]).filter(t=>now-t<SEGFAIL_TTL);
   arr.push(now); segFails.set(key,arr);
   const a=getAdapt(ch,prov); a.fails++; a.t=now;
-  if (arr.length>=SEGFAIL_MAX) log('segfail '+key+' x'+arr.length);
   maybeBackoff(ch,prov);
 };
 const segFailCount = (ch,prov) => {
@@ -442,7 +444,6 @@ function cleanupStaleState(force) {
   const cutoff=now-STATE_STALE_TTL;
   for (const [k,e] of servedSeq) {
     if (now-e.t>ZOMBIE_TIMEOUT_MS) {
-      log('ZOMBIE '+k+': reset');
       segStat.zombieReset++;
       chAdapt.delete(k); segFails.delete(k); cbFails.delete(k);
       cbHardBlock.delete(k); cbHardTrips.delete(k);
@@ -533,7 +534,6 @@ function checkSeqLoop(slug,prov,upSeq) {
   if (!e || e.seq!==upSeq) { seqPollCount.set(k,{seq:upSeq,count:1,t:now}); return false; }
   e.count++; e.t=now;
   if (e.count>=LOOP_DETECT_POLLS) {
-    log('LOOP '+k+': seq '+upSeq+' ferma per '+e.count+' poll');
     segStat.loopDetect++;
     invalidatePlCacheForLoop(slug,prov);
     return true;
@@ -546,7 +546,6 @@ function checkSegLoop(slug,prov,segUrl) {
   const e=lastSegUrl.get(k);
   lastSegUrl.set(k,{url:segUrl,count:(e&&e.url===segUrl)?e.count+1:1,t:now});
   if (e && e.url===segUrl && e.count+1>=LOOP_SEG_REPEAT) {
-    log('LOOP-SEG '+k+': stesso URL '+segUrl.slice(-40)+' x'+(e.count+1));
     segStat.loopDetect++;
     invalidatePlCacheForLoop(slug,prov);
     return true;
@@ -559,7 +558,6 @@ function invalidatePlCacheForLoop(slug,prov) {
   let n=0;
   for (const k of plCache.keys()) if (k.startsWith(prefix)) { plCache.delete(k); n++; }
   segStat.loopInvalidate++;
-  log('LOOP invalidate plCache '+prefix+'* ('+n+' entries)');
 }
 
 // --- VAVOO HEALTH ----------------------------------------------------------
@@ -578,7 +576,7 @@ function vavooFlip(slug) {
   const h=getVavooHealth(slug);
   h.t=Date.now(); h.prefer7=!h.prefer7; h.fails6=0; h.fails7=0;
   vavooHealth.set(slug,h); vavooURLCache.delete(slug);
-  log('vavoo '+slug+': flip id -> '+(h.prefer7?'id7':'id6')); }
+  log('vavoo '+slug+': flip'); }
 function recordVavooFail(slug,idNum) {
   const h=getVavooHealth(slug); h.t=Date.now();
   if (idNum===6) h.fails6++; else h.fails7++;
@@ -595,21 +593,19 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
     if (freezeDetected.has(key)) {
       freezeDetected.delete(key);
       segStat.freezeRecover++;
-      log('FREEZE rientrato '+key);
     }
     return;
   }
   if (slug && checkSeqLoop(slug,prov,upSeq)) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
-    throw new Error(prov+' LOOP (seq '+upSeq+' ferma)');
+    throw new Error(prov+' LOOP');
   }
   const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
   if (now-st.t>maxAge) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
-    log('FREEZE '+key+': seq '+upSeq+' fermo da '+Math.round((now-st.t)/1000)+'s');
-    throw new Error(prov+' FREEZE (seq '+upSeq+')');
+    throw new Error(prov+' FREEZE');
   }
 }
 
@@ -701,7 +697,7 @@ async function probeH265(slug,prov,absUrl,ctx) {
     if (!r.ok) return;
     const ab=await r.arrayBuffer();
     const codec=tsParseVideoCodec(new Uint8Array(ab.slice(0,131072)));
-    if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; log('h265 '+key+': HEVC'); }
+    if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; }
   } catch (e) {}
 }
 
@@ -759,12 +755,12 @@ function withSegSingleFlight(key,fn) {
 }
 function isVideoCt(ct) { ct=String(ct||'').toLowerCase(); return /mpegurl|mp2t|mp4|octet-stream|video\//.test(ct)&&!/html|json|xml/.test(ct); }
 function validateSegment(b) {
-  if (!b || b.length < 188) return { ok:false, reason:'too small ('+(b?b.length:0)+'B)' };
-  if (b[0] !== 0x47) return { ok:false, reason:'no sync byte 0x47 (got 0x'+(b[0]||0).toString(16)+')' };
+  if (!b || b.length < 188) return { ok:false, reason:'too small' };
+  if (b[0] !== 0x47) return { ok:false, reason:'no sync byte' };
   let syncHits=0, checked=0;
   const max=Math.min(Math.floor(b.length/188), 12);
   for (let i=0;i<max;i++) { checked++; if (b[i*188]===0x47) syncHits++; }
-  if (checked>=4 && syncHits < Math.ceil(checked*0.60))  // v10.37: 60% (era 70%)
+  if (checked>=4 && syncHits < Math.ceil(checked*0.60))
     return { ok:false, reason:'sync misaligned '+syncHits+'/'+checked };
   return { ok:true, reason:'ok' };
 }
@@ -830,10 +826,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     const v=masterCodecVerdict(txt);
     if (v.onlyHevc) {
       noteH265(slug+'|'+prov,true); segStat.hevcBlock++;
-      log('h264 '+slug+'|'+prov+': master HEVC-only -> servire comunque');
     }
-    if (v.video===0&&v.audioGroups>0)
-      log('warn '+slug+'|'+prov+': master '+v.audioGroups+' AUDIO ma 0 video');
   }
   let published = [];
   if (!p.isMaster && p.segs.length) {
@@ -848,8 +841,11 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   if (published.length) {
     const first=published[0];
     const rest=published.slice(1);
-    if (ctx&&ctx.awaitFirst) {  // v10.37: MANTENUTO - parte garantita
-      try { await warmSeg(absSegUrl(first.url,baseUrl),ctx,true); } catch (e) {}
+    if (ctx&&ctx.awaitFirst) {  // v10.38: timeout 2s
+      try { await Promise.race([
+        warmSeg(absSegUrl(first.url,baseUrl),ctx,true),
+        new Promise((_,rej)=>setTimeout(()=>rej(new Error('prefetch-timeout')),2000))
+      ]); } catch (e) {}
     } else {
       try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
     }
@@ -866,6 +862,12 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
           const inc = (parseInt(m[2],10)+1).toString().padStart(m[2].length,'0');
           const next2url = m[1]+inc+(m[3]||'')+(m[4]||'');
           bg(() => warmSeg(next2url,ctx));
+          const m2 = next2url.match(/^(.*[\/\-_.]|^)(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
+          if (m2 && m2[2].length < 10) {
+            const inc2 = (parseInt(m2[2],10)+1).toString().padStart(m2[2].length,'0');
+            const next3url = m2[1]+inc2+(m2[3]||'')+(m2[4]||'');
+            bg(() => warmSeg(next3url,ctx));
+          }
         }
       }
     } catch (e) {}
@@ -961,8 +963,7 @@ async function ntvTokenRefresh(id,slug) {
   ntvStats.resolve++;
   const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},12000);
   if (r.status===401 || r.status===403 || r.status===429) {
-    ntvStats.err++; log('ntv transient '+r.status);
-    throw new Error('ntv transient '+r.status);
+    ntvStats.err++; throw new Error('ntv transient '+r.status);
   }
   if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
   const j=await r.json().catch(() => null);
@@ -1101,7 +1102,6 @@ function noteVavooHostResult(ok) {
   if (ok) { vavooHostFails=0; return; }
   vavooHostFails++;
   if (vavooHostFails>=3&&vavooGoodHost!==VAVOO_HOST_DEFAULT) {
-    log('vavoo host fallito 3x -> reset');
     vavooGoodHost=VAVOO_HOST_DEFAULT; vavooHostFails=0;
   }
 }
@@ -1162,7 +1162,6 @@ function autoWarmCheck() {
   const now=Date.now();
   if (now-lastAutoWarm<AUTO_WARM_INTERVAL_MS) return;
   lastAutoWarm=now;
-  log('AUTO-WARM');
   bg(() => warm().catch(()=>{}));
 }
 
@@ -1253,7 +1252,6 @@ async function live(u,P,env,legacy) {
         catch (e) {
           if (/wedd48c|edge\./i.test(du)) {
             daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
-            log('daddy edge ko '+c.daddy);
           }
           cbRecordFail(c.slug,'daddy'); return null;
         }
@@ -1267,17 +1265,18 @@ async function live(u,P,env,legacy) {
       }
       if (pchk.isMaster) {
         const v=masterCodecVerdict(txt);
-        if (v.onlyHevc) {
-          noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
-        }
+        if (v.onlyHevc) { noteH265(c.slug+'|daddy',true); segStat.hevcBlock++; }
       }
       const cc=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:'https://dembed.st/',origin:'https://dembed.st'});
       let published=[];
       if (!pchk.isMaster&&pchk.segs.length) {
         const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
         published=pchk.segs.slice(-plan.count);
-        if (cc.awaitFirst && published.length) {
-          try { await warmSeg(absSegUrl(published[0].url,du),cc,true); } catch (e) {}
+        if (cc.awaitFirst && published.length) {  // v10.38: timeout 2s
+          try { await Promise.race([
+            warmSeg(absSegUrl(published[0].url,du),cc,true),
+            new Promise((_,rej)=>setTimeout(()=>rej(new Error('prefetch-timeout')),2000))
+          ]); } catch (e) {}
         }
         for (const s of (cc.awaitFirst?published.slice(1):published)) {
           try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
@@ -1292,6 +1291,12 @@ async function live(u,P,env,legacy) {
               const inc = (parseInt(m[2],10)+1).toString().padStart(m[2].length,'0');
               const next2url = m[1]+inc+(m[3]||'')+(m[4]||'');
               bg(() => warmSeg(next2url,cc));
+              const m2 = next2url.match(/^(.*[\/\-_.]|^)(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
+              if (m2 && m2[2].length < 10) {
+                const inc2 = (parseInt(m2[2],10)+1).toString().padStart(m2[2].length,'0');
+                const next3url = m2[1]+inc2+(m2[3]||'')+(m2[4]||'');
+                bg(() => warmSeg(next3url,cc));
+              }
             }
           }
         } catch (e) {}
@@ -1358,7 +1363,6 @@ async function live(u,P,env,legacy) {
   if (Date.now()-lastGraceful>GRACEFUL_RETRY_COOLDOWN_MS) {
     gracefulRetriedMap.set(c.slug,Date.now());
     segStat.gracefulReset++;
-    log('GRACEFUL RESET '+c.slug);
     for (const p of tryOrder) {
       const k=cbKey(c.slug,p);
       cbCooldown.delete(k); cbFails.delete(k);
@@ -1530,7 +1534,6 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
       const farBack=(st.lastSeq-seq)>50;
       const clampedTooLong=st.clampAt&&(Date.now()-st.clampAt>30000);
       if (farBack||clampedTooLong) {
-        log('sorgente riavviata '+(ctx&&ctx.ch)+'/'+(ctx&&ctx.prov));
         seq=p.upSeq+dropped; st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.discont=true; st.clampAt=0;
       } else { seq=st.lastSeq; st.discont=true; st.clampAt=st.clampAt||Date.now(); }
     } else { st.clampAt=0; }
@@ -1614,7 +1617,7 @@ async function seg(u,req,env) { countReq('seg');
         fetchSegmentWithCache(effTarget,h,range,o2));
     } catch (e) {
       noteRetry(ch,prov);
-      if (attempts<maxAttempts) { log('seg timeout retry '+attempts+' '+(ch||'?')); continue; }
+      if (attempts<maxAttempts) continue;
       return R('upstream timeout',504,TXT());
     }
     r=signed.resp;
@@ -1622,10 +1625,10 @@ async function seg(u,req,env) { countReq('seg');
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
     if (r.status===429 || r.status===503) {
       segStat.cdnBlip++;
-      log('cdn-blip '+(ch||'?')+'/'+(prov||'?')+' '+r.status);
       return R('upstream '+r.status,r.status,TXT());
     }
-    if (r.ok && !range && isVideoCt(ct)) {
+    // v10.38: validate SOLO su attempt >= 2 (primo = stream-through, no buffering)
+    if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
       try {
         const buf = await r.clone().arrayBuffer();
         const v = validateSegment(new Uint8Array(buf));
@@ -1683,7 +1686,7 @@ async function resolveForDiag(prov,c) {
   return null;
 }
 async function why(u,env) {
-  if (!diagOk(u,env)) return 'token richiesto: ?k=<ADMIN_TOKEN>';
+  if (!diagOk(u,env)) return 'token richiesto';
   const q=u.searchParams.get('ch')||'sky-sport-24';
   const c=findCh(q);
   if (!c) return 'canale non mappato: '+q;
@@ -1692,45 +1695,39 @@ async function why(u,env) {
     const mapped=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
-    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
-      ' | PERM: '+(cbInPermBlock(c.slug,prov)?'SI':'no')+' | segFail '+segFailCount(c.slug,prov)+
-      ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no')+
-      ' | loop '+(seqPollCount.get(c.slug+'|'+prov)?('x'+seqPollCount.get(c.slug+'|'+prov).count):'no'));
+    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOL':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
+      ' | segFail '+segFailCount(c.slug,prov)+
+      ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no'));
     L.push('  adapt: '+adaptLine(c.slug,prov));
-    if (!subFree(3)) { L.push('  budget esaurito',''); continue; }
+    if (!subFree(3)) { L.push('  budget',''); continue; }
     subSpend(2);
     try {
       const R0=await resolveForDiag(prov,c);
-      if (!R0) { L.push('  >>> NON PARTE: resolve fallito',''); continue; }
+      if (!R0) { L.push('  >>> NON PARTE',''); continue; }
       const r=await fetchPlaylistSmart(R0.url,R0.headers,10000);
       L.push('  playlist HTTP '+r.status);
       if (!r.ok) { L.push('  >>> NON PARTE QUI',''); continue; }
       const txt=await r.text();
-      if (!txt.includes('#EXTM3U')) { L.push('  >>> NON PARTE: non-HLS',''); continue; }
+      if (!txt.includes('#EXTM3U')) { L.push('  >>> non-HLS',''); continue; }
       const p=parseMediaPl(txt);
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
-        L.push('  master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
+        L.push('  master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
       } else {
-        if (!p.segs.length) { L.push('  >>> NON PARTE: zero segmenti',''); continue; }
-        const durs=p.segs.map(s=>s.dur||p.upTarget);
-        const plan=pickWindow(durs,prov,c.slug,0,false);
-        L.push('  media '+p.segs.length+' seg | servirei '+plan.count+' seg = '+plan.sum.toFixed(1)+'s');
+        if (!p.segs.length) { L.push('  >>> zero segmenti',''); continue; }
+        const plan=pickWindow(p.segs.map(s=>s.dur||p.upTarget),prov,c.slug,0,false);
+        L.push('  media '+p.segs.length+' seg | servirei '+plan.count);
         const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
         const t0=Date.now();
         try {
           const rs=await fetchT(su,{headers:R0.headers},SEG_TIMEOUT);
           const ms=Date.now()-t0;
-          L.push('  segmento HTTP '+rs.status+' in '+ms+'ms');
-          if (rs.ok) {
-            const b=new Uint8Array(await rs.arrayBuffer());
-            L.push('  size '+b.length+(b[0]===0x47?' codec '+tsParseVideoCodec(b.slice(0,131072)):''));
-            if (ms>sd*1000*LAT_RISK_RATIO) L.push('  >>> LATENZA ALTA');
-            else L.push('  >>> dovrebbe partire fluido');
-          } else L.push('  >>> NON PARTE: segmento '+rs.status);
-        } catch (e) { L.push('  >>> segmento timeout'); }
+          L.push('  seg HTTP '+rs.status+' in '+ms+'ms');
+          if (rs.ok) L.push('  >>> '+(ms>3000?'LENTO':'fluido'));
+          else L.push('  >>> seg '+rs.status);
+        } catch (e) { L.push('  >>> timeout'); }
       }
-    } catch (e) { L.push('  >>> ERRORE '+(e&&e.message)); }
+    } catch (e) { L.push('  >>> ERR '+(e&&e.message)); }
     L.push('');
   }
   return L.join('\n');
@@ -1744,7 +1741,7 @@ async function byteTest(u,env) {
   const r=await fetchT(plBust(R0.url),{headers:R0.headers,cf:{cacheTtl:0,cacheEverything:false}},12000);
   if (!r.ok) return R0.label+' HTTP '+r.status;
   const p=parseMediaPl(await r.text());
-  if (p.isMaster||p.segs.length<2) return R0.label+': master o <2 segmenti';
+  if (p.isMaster||p.segs.length<2) return R0.label+': master o <2 seg';
   const urlA=absSegUrl(p.segs[0].url,R0.url), urlB=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
   const bust=Date.now();
   const rA=await fetchT(urlA+(urlA.includes('?')?'&':'?')+'_bt='+bust,{headers:Object.assign({},R0.headers),cf:{cacheTtl:0,cacheEverything:false}},SEG_TIMEOUT);
@@ -1752,7 +1749,6 @@ async function byteTest(u,env) {
   if (!rA.ok||!rB.ok) return 'fetch fallito';
   const bA=new Uint8Array(await rA.arrayBuffer()), bB=new Uint8Array(await rB.arrayBuffer());
   const fA=contentFingerprint(bA), fB=contentFingerprint(bB);
-  byteSamples.set(c.slug+'|'+prov,{same:fA===fB,t:Date.now()});
   return ['=== BYTETEST '+R0.label+' ===','A '+bA.length+'B fp '+fA,'B '+bB.length+'B fp '+fB,'',
     fA===fB?'BYTE IDENTICI: congelato':'BYTE DIVERSI: sano'].join('\n');
 }
@@ -1772,30 +1768,29 @@ async function freezeTest(u,env) {
     freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
     return 'PRIMO CAMPIONE seq '+nowSeq+'\n>>> richiama tra 30-60s';
   }
-  const dt=Math.round((Date.now()-prev.t)/1000), d=nowSeq-prev.seq;
+  const d=nowSeq-prev.seq;
   freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
-  return 'su '+dt+'s: seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\n'+
-    (d===0?'FONTE CONGELATA':'PLAYLIST AVANZA');
+  return 'seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\n'+(d===0?'CONGELATA':'AVANZA');
 }
 async function codecOne(c,prov) {
   const out=[prov.toUpperCase()+': '];
   try {
     const R0=await resolveForDiag(prov,c);
-    if (!R0) { out.push('non disponibile'); return out.join(''); }
+    if (!R0) { out.push('N/A'); return out.join(''); }
     if (!subFree(2)) { out.push('budget'); return out.join(''); }
     subSpend(2);
     const r=await fetchT(plBust(R0.url),{headers:R0.headers,cf:{cacheTtl:0,cacheEverything:false}},10000);
     if (!r.ok) { out.push('HTTP '+r.status); return out.join(''); }
     const txt=await r.text(); const p=parseMediaPl(txt);
     if (p.isMaster) { const v=masterCodecVerdict(txt);
-      out.push('master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':'')); return out.join(''); }
+      out.push('master avc '+v.avc+' hevc '+v.hevc); return out.join(''); }
     if (!p.segs.length) { out.push('vuota'); return out.join(''); }
     const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
     const hh=Object.assign({},R0.headers); hh['Range']='bytes=0-32767';
     const rs=await fetchT(su+(su.includes('?')?'&':'?')+'_p265=1',{headers:hh},8000);
     if (!rs.ok) { out.push('seg HTTP '+rs.status); return out.join(''); }
     const b=new Uint8Array(await rs.arrayBuffer());
-    out.push('segDur '+(p.segs[p.segs.length-1].dur||0).toFixed(1)+'s codec '+(b[0]===0x47?tsParseVideoCodec(b.slice(0,131072)):'non-TS'));
+    out.push('codec '+(b[0]===0x47?tsParseVideoCodec(b.slice(0,131072)):'non-TS'));
     return out.join('');
   } catch (e) { out.push('ERR'); return out.join(''); }
 }
@@ -1849,7 +1844,7 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s | STALE_FACTOR ${STALE_FACTOR} | validate 60%</div>
+<div>${VER} | sync ${sync}s | stream-through | cache ${SEG_CACHE_TTL}s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -1915,7 +1910,7 @@ async function checksegOne(source,ch) {
   try {
     if (!cc) return L.concat(['canale non trovato']);
     const R0=await resolveForDiag(source,cc);
-    if (!R0) return L.concat(['non risoluto']);
+    if (!R0) return L.concat(['non risolto']);
     const r=await fetchPlaylistSmart(R0.url,R0.headers,10000);
     if (!r.ok) return L.concat(['HTTP '+r.status]);
     const txt=await r.text(); const p=parseMediaPl(txt);
@@ -1982,17 +1977,17 @@ async function probe(u) {
   L.push('','/why?ch='+c.slug);
   return L.join('\n'); }
 const vmap = async () => { const m=await ensureVavooMap(true);
-  return m?'VMAP: '+m.size+' ('+vavooMap.src+')':'VMAP: nessuna fonte'; };
+  return m?'VMAP: '+m.size+' ('+vavooMap.src+')':'VMAP: nessuna'; };
 async function diag(u) {
   const q=u.searchParams.get('ch')||'sky-sport-24';
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | validate 60% | segFail MAX '+SEGFAIL_MAX,''];
+    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s | stream-through',''];
   const tryP=async(label,prov) => {
     try {
       const R0=await resolveForDiag(prov,c);
-      if (!R0) throw new Error('non risoluto');
+      if (!R0) throw new Error('non risolto');
       const r=await fetchPlaylistSmart(R0.url,R0.headers,10000);
       if (!r.ok) throw new Error('HTTP '+r.status);
       const txt=await r.text();
@@ -2000,12 +1995,12 @@ async function diag(u) {
       L.push('-- '+label+' --');
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
-        L.push('   master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
+        L.push('   master avc '+v.avc+' hevc '+v.hevc);
       } else {
         const durs=p.segs.map(s=>s.dur||p.upTarget);
         noteSegDur(c.slug,prov,durs);
         const plan=pickWindow(durs,prov,c.slug,0,false);
-        L.push('   fonte '+p.segs.length+' seg | PUBBLICO '+plan.count+' seg = '+plan.sum.toFixed(1)+'s');
+        L.push('   '+p.segs.length+' seg | PUBBLICO '+plan.count+' = '+plan.sum.toFixed(1)+'s');
       }
       L.push('   adapt: '+adaptLine(c.slug,prov));
     } catch(e){ L.push('-- '+label+' --','   ERR '+(e&&e.message)); }
@@ -2023,7 +2018,6 @@ function debug() {
   const cds=[]; for (const [k,u] of cbCooldown) if (u>now) cds.push(k);
   const hb=Array.from(cbHardBlock.keys());
   const pb=Array.from(cbPermBlock.keys());
-  const sk=Array.from(skipUntil.keys());
   const h265=Array.from(h265Memo.entries()).filter(([,e])=>e.bad&&now-e.t<H265_TTL).map(([k])=>k);
   const fz=Array.from(freezeDetected.entries()).filter(([,t])=>now-t<FREEZE_TTL).map(([k])=>k);
   const lp=Array.from(seqPollCount.entries()).filter(([,e])=>e.count>=2).map(([k,e])=>k+'=x'+e.count);
@@ -2031,32 +2025,30 @@ function debug() {
   for (const [k,a] of chAdapt) {
     if (now-a.t>15*60*1000) continue;
     const d=(a.segDur&&a.lastCount)?(a.segDur*a.lastCount).toFixed(1)+'s':'n/d';
-    est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')'+
-      (latRisk(a)?' LAT-RISK':'')+(a.extraSegs?' +'+a.extraSegs:''));
+    est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')');
   }
   return [VER,
-    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | validate 60% | segFail MAX '+SEGFAIL_MAX,
-    'SWR: '+PROV_CFG.ntv.plFresh+'/'+PROV_CFG.ntv.plStale+'ms | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min',
+    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s | stream-through (validate solo retry)',
+    'SWR: '+PROV_CFG.ntv.plFresh+'/'+PROV_CFG.ntv.plStale+'ms | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | prefetch 3 seg',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeouts='+segStat.timeouts,
-    'SWR='+segStat.swr+' | LOOP='+segStat.loopDetect+' (inv '+segStat.loopInvalidate+') | FREEZE='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
-    'SEG corrupt='+segStat.segCorrupt+' | CDN blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | PERM='+segStat.permBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
-    'DELAY: '+(est.sort().join(' | ')||'nessuna misura'),
-    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH+' plCache='+plCache.size+'/'+MAX_PLCACHE+' chAdapt='+chAdapt.size+'/'+MAX_CHADAPT,
+    'SWR='+segStat.swr+' | LOOP='+segStat.loopDetect+' | FREEZE='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
+    'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
+    'DELAY: '+(est.sort().join(' | ')||'nessuna'),
+    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
-    'LOOP: '+(lp.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
-    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno')+' | HARD: '+(hb.join(', ')||'nessuno')+' | PERM: '+(pb.join(', ')||'nessuno'),
-    'Richieste live='+reqStats.live+' seg='+reqStats.seg,
+    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
+    'live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            avvio garantito (awaitFirst) | anti-blocco | H264 opzionale',
+    '  /live?ch=<slug>            avvio 5-6s | stream-through | cache 120s | prefetch 3',
     '  /live?ch=<slug>&strict264=1  forza H264',
     '  /player?ch=<slug>          player con metriche',
-    '  /why?ch=<slug>             diagnostica per-provider',
+    '  /why?ch=<slug>             diagnostica',
     '  /debug                     stato completo',
     '',
-    'NOVITA v10.37: anti-blocco (STALE_FACTOR 8, validate 60%, CB 4/10s, segFail 3), awaitFirst mantenuto',''].join('\n'); }
+    'NOVITA v10.38: avvio 5-6s (awaitFirst timeout 2s), no validate su primo attempt (stream-through), prefetch 3 seg, cache 120s, CB 5s',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
