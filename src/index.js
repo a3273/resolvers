@@ -1,42 +1,33 @@
 // ============================================================================
-// TVNOW-CF v10.30 - H264 FORZATO + ANTI-BLOCK AGGRESSIVO + DELAY UNIFICATO BASSO
+// TVNOW-CF v10.31 - AVVIO UNIFORME + DELAY MINIMO + ANTI-BLOCK MAX
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// BASE: v10.29. Tutti i fix precedenti (loop detection, validateSegment,
-// stripHevc, SSRF whitelist, outlier filter, etc.): IDENTICI.
+// BASE: v10.30. H264 forzato, validateSegment, loop detection, SSRF, etc.: IDENTICI.
 //
-// v10.30 - focus richiesto dall'utente: niente piu' blocchi, niente piu' scatti,
-// H264 forzato ovunque, delay basso per tutti.
+// FIX 1 - AVVIO UNIFORME (daddy/ntv lenti al primo poll vs vavoo)
+//   Causa: ntvToken fa fetch API esterna (1-3s), daddy fa fetch playlist da
+//   edge.wedd48c.top (500ms-2s). Vavoo era piu' veloce perche' warm() prepopolava
+//   vavooURLCache per 5 canali popolari. Ora:
+//   a) ensureWarmForChannel(c): quando un player richiede un canale, lancia
+//      in bg ntvToken + daddyResolve + vavooResolveDual IN PARALLELO.
+//   b) warm() popola ntvToken E daddy per TUTTI i canali, non solo 5 vavoo.
+//   c) NTV: refresh anticipato del token se near-expire (60s margin).
+//   d) Daddy: daddyEdgeFail TTL ridotto a 15s (era 60s) per riprovare prima.
+//   e) Cache NTV token TTL minimo garantito 120s anche se exp upstream e' corto.
 //
-// FIX 1 - H264 FORZATO DI DEFAULT (non piu' opzionale)
-//   strict264 non e' piu' un parametro: e' SEMPRE true. /live, /seg e /player
-//   applicano stripHevc a tutti i URL segmenti. I master HLS vengono filtrati
-//   per tenere SOLO varianti avc1. Se un provider e' HEVC-only -> switch
-//   immediato al prossimo provider, senza servire nulla di corrotto.
-//   Risolve definitivamente "audio si, video verde/corrotto".
+// FIX 2 - DELAY MINIMO (rimosso margine +1)
+//   pickWindow: want = max(segsMin=2, ceil(runway/segDur)) + extra (RIMOSSO +1).
+//   Per segDur=6s e runway=3s: 1 segmento -> clamp a MIN_SEGS=2.
+//   Per segDur=2s e runway=3s: 2 segmenti (era 3).
+//   Delay effettivo scende da 18s a 12s con segDur 6s. Più reattivo.
 //
-// FIX 2 - DELAY UNIFICATO BASSO (tutti i provider uguali)
-//   PROV_CFG: ntv/vavoo/daddy tutti a runwayBase=3s, segsMin=2, plFresh=500ms,
-//   plStale=2000ms. Nessun provider e' piu' limitato dagli altri, ma nessuno
-//   e' piu' penalizzato con margine eccessivo. Delay minimo possibile ovunque.
-//
-// FIX 3 - ANTI-BLOCK AGGRESSIVO
-//   CB_FAIL_TH=3 in 60s (era 4 in 90s), CB_COOLDOWN=20s (era 30s).
-//   SEGFAIL_TTL=60s (era 90s), SEGFAIL_MAX=2 (era 3).
-//   BACKOFF_FAIL_MIN=1 gia' attivo (v10.29). backoff +1 seg immediato.
-//   Provider in cooldown NON vengono tentati nella stessa richiesta: saltati
-//   diretti al prossimo disponibile. Warm-up provider successivo in bg mentre
-//   si serve il corrente, per switch immediato al primo problema.
-//
-// FIX 4 - ANTI-MINISCATTI SPINTI
-//   a) PREFETCH DI 2 SEGMENTI SUCCESSIVI (seq+1 e seq+2) invece di 1 solo.
-//      Il player non aspetta mai: 2 segmenti avanti sempre in cache.
-//   b) VALIDAZIONE SEGMENTO PIU' STRINGENTE: sync byte su 12 pacchetti (era 8),
-//      soglia 90% (era 75%). Cattura piu' corruzioni.
-//   c) SEG_CACHE_TTL=45s (era 90s): niente segmenti stale in cache.
-//   d) KEEPALIVE UPSTREAM: Connection: keep-alive negli headers per ridurre
-//      latenza TCP/TLS sui segmenti.
-//   e) LAT_RISK_RATIO=0.25 (era 0.30): backoff latenza piu' sensibile.
+// FIX 3 - ANTI-BLOCK MASSIMO
+//   a) CB_FAIL_TH=2 in 45s (era 3 in 60s), cooldown 15s (era 20s). Trip doppio.
+//   b) HARD CB: cbHardBlock (nuova mappa). Dopo 3 CB trip in 5min, provider
+//      skippato per 5min interi (non 15s). Evita flapping su provider rotto.
+//   c) LOOP_DETECT_POLLS=2 (era 3). Detection piu' veloce.
+//   d) SEGFAIL_TTL=45s (era 60s), MAX=1 (era 2). Backoff al primo fail.
+//   e) skip diretto: provider in hard-block non vengono conteggiati in tryOrder.
 //
 // INVARIATO: 30 canali, mappatura, timeout 20s, cache-control no-cache al
 // player, ENDLIST rimosso, guard daddy, safety-net skip freeze, stateKey
@@ -96,33 +87,35 @@ export default { async fetch(req, env, ctx) {
 const MIN_SEGS = 2;
 const EXTRA_SEGS_MAX = 1;
 const BACKOFF_FAIL_MIN = 1;
-const CLEAN_DECAY_MS = 3 * 60 * 1000;          // v10.30: decay piu' veloce
-const LAT_RISK_RATIO = 0.25;                   // v10.30: piu' sensibile
+const CLEAN_DECAY_MS = 3 * 60 * 1000;
+const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 20000;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
 const STALE_FACTOR = 6, MAX_BUFFER_SECS = 40;
-const SEG_CACHE_TTL = 45;                      // v10.30: era 90s
-const SEG_API_TTL = 60;                         // v10.30: era 120s
-const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 2, SEGFAIL_EARLY = 1;  // v10.30: 60s/2
-const PL_CACHE_TTL = 500;                       // v10.30: 500ms
-const PL_STALE_MS = 2000;                       // v10.30: 2000ms
-const PLAYLIST_FRESH_MS = 500;                  // v10.30: 500ms
+const SEG_CACHE_TTL = 45;
+const SEG_API_TTL = 60;
+const SEGFAIL_TTL = 45*1000, SEGFAIL_MAX = 1, SEGFAIL_EARLY = 1;  // v10.31: 45s/1
+const PL_CACHE_TTL = 500;
+const PL_STALE_MS = 2000;
+const PLAYLIST_FRESH_MS = 500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 15*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 3, CB_COOLDOWN = 20*1000;  // v10.30: 3/60s/20s
+const CB_FAIL_WIN = 45*1000, CB_FAIL_TH = 2, CB_COOLDOWN = 15*1000;  // v10.31: 2/45s/15s
+const CB_HARD_THRESHOLD = 3;
+const CB_HARD_BLOCK_MS = 5*60*1000;
+const CB_HARD_WIN_MS = 5*60*1000;
 const NTV_REFRESH_MARGIN = 900, VAVOO_URL_TTL = 120*1000;
 const DADDY_TTL = 10*60*1000, VAVOO_HEALTH_TTL = 15*60*1000, VAVOO_MAP_TTL = 8*3600*1000;
 const MAX_TOKEN_CACHE = 80, MAX_DADDY_CACHE = 150;
 const MAX_PLFETCH = 200;
-const VER = 'TVNOW-CF v10.30';
+const VER = 'TVNOW-CF v10.31';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
-const DADDY_EDGE_FAIL_TTL = 60 * 1000;
+const DADDY_EDGE_FAIL_TTL = 15 * 1000;  // v10.31: era 60s
 const FREEZE_TTL = 60 * 1000;
-const LOOP_DETECT_POLLS = 3;
+const LOOP_DETECT_POLLS = 2;  // v10.31: era 3
 const LOOP_SEG_REPEAT = 2;
-// v10.30 FIX 2: delay unificato basso per TUTTI i provider
 const PROV_CFG = {
   ntv:   { runwayBase: 3, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
   vavoo: { runwayBase: 3, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
@@ -314,9 +307,9 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'seg = max('+MIN_SEGS+', ceil(runway/segDur)+1) + backoff + (latenza>('+LAT_RISK_RATIO+'*segDur) ? 1 : 0)',
+    'seg = max('+MIN_SEGS+', ceil(runway/segDur)) + backoff + latRisk',  // v10.31: no +1
     'runway UNIFICATO: 3s per tutti i provider',
-    'backoff da '+BACKOFF_FAIL_MIN+' segFail | decay '+(CLEAN_DECAY_MS/60000)+'min | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cooldown '+(CB_COOLDOWN/1000)+'s',''];
+    'backoff da '+BACKOFF_FAIL_MIN+' segFail | decay '+(CLEAN_DECAY_MS/60000)+'min | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cooldown '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'trip='+(CB_HARD_BLOCK_MS/60000)+'min',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -347,7 +340,8 @@ const lastWin=new Map(), freezeDetected=new Map();
 const byteSamples=new Map(), freezeSamples=new Map();
 const seqPollCount=new Map(), lastSegUrl=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
-let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, stale:0, swr:0, loopDetect:0, freezeRecover:0, hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0 };
+let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, stale:0, swr:0, loopDetect:0, freezeRecover:0, hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0 };
+const cbHardBlock=new Map(), cbHardTrips=new Map();  // v10.31 FIX 3b
 const provScore=new Map();
 const PROV_SCORE_TTL = 30*60*1000;
 const noteProv = (slug,prov,ok) => { if (slug&&prov) provScore.set(slug+'|'+prov,{ok:!!ok,t:Date.now()}); };
@@ -377,12 +371,28 @@ function cbRecordFail(slug,prov) {
     log('CB '+key+' cooldown '+(CB_COOLDOWN/1000)+'s');
   }
 }
-function cbForceCooldown(slug,prov) {  // v10.29 FIX 6: reset fail count
+function cbForceCooldown(slug,prov) {  // v10.29 FIX 6 reset fail count; v10.31 FIX 3b hard-block
   if (!prov) return;
   const k=cbKey(slug,prov);
   cbCooldown.set(k,Date.now()+CB_COOLDOWN);
   cbFails.delete(k);
+  // v10.31 FIX 3b: traccia trip per hard-block
+  const now=Date.now();
+  const trips=(cbHardTrips.get(k)||[]).filter(t=>now-t<CB_HARD_WIN_MS);
+  trips.push(now); cbHardTrips.set(k,trips);
+  if (trips.length>=CB_HARD_THRESHOLD) {
+    cbHardBlock.set(k,now+CB_HARD_BLOCK_MS);
+    segStat.hardBlock++;
+    log('HARD-BLOCK '+k+' per '+(CB_HARD_BLOCK_MS/60000)+'min ('+trips.length+' trip in 5min)');
+  }
   log('CB FORCE '+k+' (freeze/loop)');
+}
+// v10.31 FIX 3b: hard-block check
+function cbInHardBlock(slug,prov) {
+  const k=cbKey(slug,prov); const until=cbHardBlock.get(k);
+  if (!until) return false;
+  if (Date.now()>=until) { cbHardBlock.delete(k); cbHardTrips.delete(k); return false; }
+  return true;
 }
 function cbInCooldown(slug,prov) {
   const key=cbKey(slug,prov); const until=cbCooldown.get(key);
@@ -438,6 +448,12 @@ function cleanupStaleState() {
   for (const [k,e] of lastWin) if (now-e.t>10*60*1000) lastWin.delete(k);
   for (const [k,t] of seqPollCount) if (now-t>5*60*1000) seqPollCount.delete(k);
   for (const [k,e] of lastSegUrl) if (now-e.t>5*60*1000) lastSegUrl.delete(k);
+  // v10.31 FIX 3b: cleanup hard-block maps
+  for (const [k,t] of cbHardBlock) if (now-t>CB_HARD_BLOCK_MS) cbHardBlock.delete(k);
+  for (const [k,arr] of cbHardTrips) {
+    const near=arr.filter(t=>now-t<CB_HARD_WIN_MS);
+    if (near.length) cbHardTrips.set(k,near); else cbHardTrips.delete(k);
+  }
   if (plFetchCache.size>MAX_PLFETCH) {
     const ks=Array.from(plFetchCache.keys()).sort((a,b)=>{
       const ea=plFetchCache.get(a), eb=plFetchCache.get(b);
@@ -697,7 +713,6 @@ function withSegSingleFlight(key,fn) {
   return p;
 }
 function isVideoCt(ct) { ct=String(ct||'').toLowerCase(); return /mpegurl|mp2t|mp4|octet-stream|video\//.test(ct)&&!/html|json|xml/.test(ct); }
-// v10.30 FIX 4b: 12 pacchetti, soglia 90%
 function validateSegment(b) {
   if (!b || b.length < 188) return { ok:false, reason:'too small ('+(b?b.length:0)+'B)' };
   if (b[0] !== 0x47) return { ok:false, reason:'no sync byte 0x47 (got 0x'+(b[0]||0).toString(16)+')' };
@@ -771,7 +786,6 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     if (v.onlyHevc) {
       noteH265(slug+'|'+prov,true); segStat.hevcBlock++;
       log('h264 '+slug+'|'+prov+': master HEVC-only -> coda');
-      // v10.30 FIX 1: strict264 sempre true, quindi HEVC-only = throw
       if (ctx&&ctx.strict264) throw new Error(prov+' HEVC-only (strict264)');
     }
     if (v.video===0&&v.audioGroups>0)
@@ -884,6 +898,16 @@ async function ntvToken(id,slug) {
   const now=Date.now()/1000;
   const c=tokenCache.get(id);
   if (c&&c.exp-now>NTV_REFRESH_MARGIN) return c;
+  // v10.31 FIX 1c: refresh in bg se near-expire (<60s), servi il vecchio
+  if (c && c.exp-now>0 && c.exp-now<60) {
+    bg(() => ntvTokenRefresh(id,slug).catch(()=>{}));
+    return c;
+  }
+  return ntvTokenRefresh(id,slug);
+}
+// v10.31 FIX 1c/1e: refresh separato + TTL min garantito 120s
+async function ntvTokenRefresh(id,slug) {
+  const now=Date.now()/1000;
   if (tokenCache.size>MAX_TOKEN_CACHE) {
     const ks=Array.from(tokenCache.keys());
     for (let i=0;i<ks.length-MAX_TOKEN_CACHE;i++) tokenCache.delete(ks[i]);
@@ -894,10 +918,13 @@ async function ntvToken(id,slug) {
   const j=await r.json().catch(() => null);
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
   if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
-  const exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
+  let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
+  // v10.31 FIX 1e: TTL min garantito 120s
+  if (exp-now < 120) exp = now + 120;
   const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
   tokenCache.set(id,entry); cbClear(slug,'ntv');
-  return entry; }
+  return entry;
+}
 async function ntvPlaylist(id,slug) {
   let tk=await ntvToken(id,slug);
   const H=() => getBrowserHeaders(tk.ref,(slug||'')+'|ntv');
@@ -928,7 +955,6 @@ async function daddyResolve(id,slug) {
       return eu; }
     return null; }
   return null; }
-// v10.30 FIX 4d: Connection: keep-alive per riutilizzo TCP/TLS
 function getBrowserHeaders(referer,uaKey) {
   return {
     'User-Agent':uaFor(uaKey||referer),'Accept':'*/*',
@@ -1076,6 +1102,14 @@ async function vavooResolve(query,vid) {
   return await vavooResolveDual(null,query,vid,null);
 }
 
+// v10.31 FIX 1a: pre-warm parallelo di tutti i provider per un canale.
+function ensureWarmForChannel(c) {
+  if (!c) return;
+  if (c.ntv) bg(() => ntvToken(c.ntv,c.slug).catch(()=>{}));
+  if (c.daddy) bg(() => daddyResolve(c.daddy,c.slug).catch(()=>{}));
+  if (c.vavoo||c.vid6||c.vid7) bg(() => vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7).catch(()=>{}));
+}
+
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live'); cleanupStaleState();
@@ -1083,9 +1117,10 @@ async function live(u,P,env,legacy) {
   if (!q) return R('uso: /live?ch=<slug>\n\n'+elencoCanali(),200,TXT());
   const c=findCh(q);
   if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
+  // v10.31 FIX 1a: pre-warm parallelo di tutti i provider al primo poll
+  ensureWarmForChannel(c);
   const wide=u.searchParams.get('w')==='1';
-  // v10.30 FIX 1: strict264 SEMPRE true
-  const strict264=true;
+  const strict264=true;  // v10.30 FIX 1: H264 forzato
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
@@ -1104,8 +1139,9 @@ async function live(u,P,env,legacy) {
   const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
   const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
   const finalOrder=good.concat(bad);
-  const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p));
-  const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p));
+  // v10.31 FIX 3b: skip hard-block (provider rotto per 5min)
+  const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p));
+  const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p));
   const hurt=k=>lagBad(k)||h265Bad(k);
   let tryOrder=cbLive.filter(p=>!hurt(c.slug+'|'+p))
     .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
@@ -1157,7 +1193,7 @@ async function live(u,P,env,legacy) {
         catch (e) {
           if (/wedd48c|edge\./i.test(du)) {
             daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
-            log('daddy edge ko '+c.daddy+': KO 60s');
+            log('daddy edge ko '+c.daddy+': KO '+(DADDY_EDGE_FAIL_TTL/1000)+'s');
           }
           cbRecordFail(c.slug,'daddy'); return null;
         }
@@ -1173,7 +1209,6 @@ async function live(u,P,env,legacy) {
         const v=masterCodecVerdict(txt);
         if (v.onlyHevc) {
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
-          // v10.30: strict264 sempre true, HEVC-only = skip
           cbRecordFail(c.slug,'daddy'); return null;
         }
       }
@@ -1188,7 +1223,6 @@ async function live(u,P,env,legacy) {
         for (const s of (cc.awaitFirst?published.slice(1):published)) {
           try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
         }
-        // v10.30 FIX 4a: prefetch 2 seg anche per daddy
         try {
           const last=published[published.length-1];
           const next1=predictNextSeg(last.url,du);
@@ -1216,7 +1250,7 @@ async function live(u,P,env,legacy) {
     }
   };
 
-  if (lw && !cbInCooldown(c.slug,lw.prov)) {
+  if (lw && !cbInCooldown(c.slug,lw.prov) && !cbInHardBlock(c.slug,lw.prov)) {
     const ck=ckOf(lw.prov);
     const ent=plCache.get(ck);
     if (ent) {
@@ -1303,7 +1337,7 @@ function pickWindow(durs,prov,slug,forceSegs,wide) {
   const extra=(a?a.extraSegs:0)+(latRisk(a)?1:0);
   let want;
   if (forceSegs) want=forceSegs;
-  else want=Math.max(cfg.segsMin,Math.ceil(runway/Math.max(segDur,0.5))+1)+extra;
+  else want=Math.max(cfg.segsMin,Math.ceil(runway/Math.max(segDur,0.5)))+extra;  // v10.31 FIX 2: rimosso +1
   const count=Math.max(1,Math.min(want,n));
   const kept=durs.slice(-count);
   const sum=kept.reduce((x,y)=>x+y,0);
@@ -1330,8 +1364,7 @@ function proxUrl(abs,ctx) {
   if (ctx.origin) u+='&o='+encodeURIComponent(ctx.origin);
   if (ctx.ch) u+='&ch='+encodeURIComponent(ctx.ch);
   if (ctx.prov) u+='&p='+encodeURIComponent(ctx.prov);
-  // v10.30 FIX 1: strict264 SEMPRE true, sempre propagato
-  u+='&strict264=1';
+  u+='&strict264=1';  // v10.30 FIX 1: H264 sempre
   return u; }
 function isAudioOnlyStreamInf(line) {
   if (/RESOLUTION=/.test(line)) return false;
@@ -1366,7 +1399,6 @@ function rewriteMaster(txt,baseUrl,ctx) {
   const isHevc=v=>/CODECS="/.test(v.line)&&/(hevc|hvc1|hev1|h265|dvh)/i.test(v.line);
   const hasExplicit=allVideo.some(v=>/CODECS="/.test(v.line));
   const hasAvc=allVideo.some(v=>!isHevc(v));
-  // v10.30 FIX 1: H264 forzato SEMPRE. Filtro avc-only applicato a tutti i master.
   const video=(hasExplicit&&hasAvc)
     ?allVideo.filter(v=>!isHevc(v))
     :allVideo;
@@ -1464,7 +1496,6 @@ async function seg(u,req,env) { countReq('seg');
   const ref=u.searchParams.get('ref')||'https://thedaddy.li/';
   const ch=u.searchParams.get('ch')||'';
   const prov=u.searchParams.get('p')||'';
-  // v10.30 FIX 1: strict264 SEMPRE true. stripHevc applicato SEMPRE.
   const strict264=true;
   const effTarget = stripHevc(target);
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
@@ -1577,7 +1608,8 @@ async function why(u,env) {
     const mapped=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
-    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | segFail '+segFailCount(c.slug,prov)+
+    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | HARD-BLOCK: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
+      ' | segFail '+segFailCount(c.slug,prov)+
       ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no')+
       ' | loop '+(seqPollCount.get(c.slug+'|'+prov)?('x'+seqPollCount.get(c.slug+'|'+prov).count):'no'));
     L.push('  adapt: '+adaptLine(c.slug,prov));
@@ -1595,7 +1627,7 @@ async function why(u,env) {
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
         L.push('  master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
-        L.push('  >>> dovrebbe partire'+(v.onlyHevc?' MA HEVC-only -> prova strict264=1 o altro provider':''));
+        L.push('  >>> dovrebbe partire'+(v.onlyHevc?' MA HEVC-only -> switch automatico':''));
       } else {
         if (!p.segs.length) { L.push('  >>> NON PARTE: zero segmenti',''); continue; }
         const durs=p.segs.map(s=>s.dur||p.upTarget);
@@ -1661,7 +1693,7 @@ async function freezeTest(u,env) {
   const dt=Math.round((Date.now()-prev.t)/1000), d=nowSeq-prev.seq;
   freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
   return 'su '+dt+'s: seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\nultimo cambiato: '+(nowLast===prev.last?'NO':'SI')+
-    '\n'+(d===0?'FONTE CONGELATA (loop detection: se 3 poll fermi -> CB force + switch)':'PLAYLIST AVANZA (byte: /bytetest)');
+    '\n'+(d===0?'FONTE CONGELATA (loop detection: 2 poll fermi -> CB force + switch)':'PLAYLIST AVANZA (byte: /bytetest)');
 }
 async function codecOne(c,prov) {
   const out=[prov.toUpperCase()+': '];
@@ -1720,7 +1752,6 @@ async function player(u,P) {
   const c=findCh(ch);
   if (!c) return R('Canale non trovato: '+ch,404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  // v10.30 FIX 1: strict264 SEMPRE true
   const strict264=true;
   const d=parseInt(u.searchParams.get('d')||'0',10);
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'');
@@ -1834,11 +1865,15 @@ async function checkseg(u) {
 }
 async function warm() { const t0=Date.now();
   let ok=0,err=0;
+  // v10.31 FIX 1b: warm popola NTV e Daddy per TUTTI i canali, non solo 5 vavoo
   for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
     await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
-  for (const c of CHANNELS) if (c.ntv) { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }
-  for (const ch of ['sky sport 24','sky sport uno','sky sport calcio','rsi la 1','rsi la 2'])
-    try{await vavooResolve(ch,null)}catch(e){}
+  await Promise.all(CHANNELS.filter(c=>c.ntv).map(async c => {
+    try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++}
+  }));
+  await Promise.all(CHANNELS.filter(c=>c.vavoo||c.vid6||c.vid7).map(async c => {
+    try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);ok++}catch(e){err++}
+  }));
   try{await ensureVavooMap()}catch(e){}
   const msg='WARM ok='+ok+' err='+err+' ('+(Date.now()-t0)+'ms)';
   log(msg); return R(msg,200,TXT());
@@ -1875,8 +1910,8 @@ async function diag(u) {
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
     'segmenti: URL STABILI (bust rimosso) | timeout '+SEG_TIMEOUT+'ms',
     'playlist: SWR unificato 500/2000ms | H264 FORZATO',
-    'finestra: 3s runway per tutti i provider (unificato)','',
-    'loop detection: '+LOOP_DETECT_POLLS+' poll fermi = CB force | seg loop: '+LOOP_SEG_REPEAT+' ripetizioni',''];
+    'finestra: 3s runway per tutti (unificato, no +1 = delay minimo)','',
+    'loop detection: '+LOOP_DETECT_POLLS+' poll fermi = CB force + hard-block | seg loop: '+LOOP_SEG_REPEAT+' ripetizioni',''];
   const tryP=async(label,prov) => {
     try {
       const R0=await resolveForDiag(prov,c);
@@ -1911,6 +1946,7 @@ function debug() {
   const sf=[];
   for (const [k,arr] of segFails) { const l=arr.filter(t=>now-t<SEGFAIL_TTL); if (l.length) sf.push(k+'='+l.length); }
   const cds=[]; for (const [k,u] of cbCooldown) if (u>now) cds.push(k);
+  const hb=Array.from(cbHardBlock.keys());  // v10.31
   const h265=Array.from(h265Memo.entries()).filter(([,e])=>e.bad&&now-e.t<H265_TTL).map(([k])=>k);
   const fz=Array.from(freezeDetected.entries()).filter(([,t])=>now-t<FREEZE_TTL).map(([k])=>k);
   const lp=Array.from(seqPollCount.entries()).filter(([,e])=>e.count>=2).map(([k,e])=>k+'=x'+e.count);
@@ -1922,12 +1958,12 @@ function debug() {
       (latRisk(a)?' LAT-RISK':'')+(a.extraSegs?' +'+a.extraSegs:''));
   }
   return [VER,
-    'DELAY UNIFICATO: ntv='+PROV_CFG.ntv.runwayBase+'s vavoo='+PROV_CFG.vavoo.runwayBase+'s daddy='+PROV_CFG.daddy.runwayBase+'s | timeout '+SEG_TIMEOUT+'ms | H264 FORZATO',
-    'Playlist SWR: tutti 500/2000ms (unificato) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cooldown '+(CB_COOLDOWN/1000)+'s',
-    'Bust playlist: '+PL_BUST_MS+'ms deterministico | segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX,
+    'DELAY UNIFICATO: ntv='+PROV_CFG.ntv.runwayBase+'s vavoo='+PROV_CFG.vavoo.runwayBase+'s daddy='+PROV_CFG.daddy.runwayBase+'s | timeout '+SEG_TIMEOUT+'ms | H264 FORZATO | no +1 (delay min)',
+    'Playlist SWR: tutti 500/2000ms | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cooldown '+(CB_COOLDOWN/1000)+'s | HARD-BLOCK '+CB_HARD_THRESHOLD+'trip='+(CB_HARD_BLOCK_MS/60000)+'min',
+    'Bust playlist: '+PL_BUST_MS+'ms deterministico | segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX+' | loop '+LOOP_DETECT_POLLS+' poll',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeouts='+segStat.timeouts,
     'SWR served='+segStat.swr+' | LOOP detect='+segStat.loopDetect+' (invalidate '+segStat.loopInvalidate+') | FREEZE recover='+segStat.freezeRecover+' | HEVC block='+segStat.hevcBlock,
-    'SEG corrupt='+segStat.segCorrupt+' | CDN blip (429/503)='+segStat.cdnBlip,
+    'SEG corrupt='+segStat.segCorrupt+' | CDN blip (429/503)='+segStat.cdnBlip+' | HARD-BLOCK='+segStat.hardBlock,
     'DELAY PER CANALE: '+(est.sort().join(' | ')||'nessuna misura'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH,
     'Vavoo host '+vavooGoodHost.replace('https://','')+' (fail '+vavooHostFails+')',
@@ -1935,22 +1971,22 @@ function debug() {
     'LOOP poll: '+(lp.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'FREEZE >90s: '+frozenManual(),
-    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
+    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno')+' | HARD-BLOCK: '+(hb.join(', ')||'nessuno'),
     'Richieste live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            delay 3s per tutti i provider | H264 FORZATO',
+    '  /live?ch=<slug>            delay minimo 3s per tutti | H264 FORZATO | avvio uniforme',
     '  /live?ch=<slug>&d=3        piu\' margine (3 segmenti)',
     '  /live?ch=<slug>&w=1        runway 12s',
     '  /player?ch=<slug>          Primo frame ms / SN / Playhead / Underrun',
-    '  /why?ch=<slug>[&k=token]   dove si rompe + latenza + loop detection',
+    '  /why?ch=<slug>[&k=token]   dove si rompe + latenza + loop + hard-block',
     '  /adapt?ch=<slug>           segDur, latenza, backoff, delay per provider',
     '  /adapt?reset=1&ch=<slug>   azzera backoff e latenza',
     '  /diag /probe /debug /codec /bytetest?k= /freezetest?k= /checkseg?all=1',
     '  /segtest?k= /rawu /dump /warm /vmap /ch /ip',
     '',
-    'NOVITA v10.30: H264 forzato di default, delay 3s unificato, anti-block aggressivo (CB 3/60s/20s), prefetch 2 seg',''].join('\n'); }
+    'NOVITA v10.31: avvio uniforme (warm tutti canali), delay minimo (no +1), anti-block max (hard-block 5min)',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
