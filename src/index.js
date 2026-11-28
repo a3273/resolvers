@@ -1,21 +1,17 @@
 // ============================================================================
-// TVNOW-CF v10.41 - FIX AUDIO/VIDEO SU BASE v10.40
+// TVNOW-CF v10.42 - DELAY BASSO (v10.33) + STABILITÀ (v10.41)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// A) DISCONTINUITY: la condizione era seq<=lastSeq. In HLS meta' dei poll ha
-//    seq==lastSeq (fonte avanza ogni 6s, player ricarica ogni 3s): NON e' una
-//    discontinuita'. Emettere DISCONTINUITY ogni 3s fa flushare il transmuxer
-//    di hls.js -> audio/video buttati prima di essere decodificati.
-//    Ora: seq<lastSeq, e il clamp NON emette discontinuita'.
-// B) segsMin 6: finestra 3x6s=18s contro maxBufferLength 20 -> buffer mai pieno.
-// C) EXT-X-START rimosso: suggeriva offset 6s su finestra 18s, in conflitto
-//    con liveSyncDuration. La posizione la decide hls.js.
-// D) Segmenti bufferizzati una volta e cachati dal buffer (niente clone/tee).
-//    Il tee non consumato mette in stallo il body verso il player.
-//    Tetto 8MB: oltre, streaming diretto.
+// DA v10.33 (delay basso 28-32s):
+//   - segsMin 3 (compromesso tra 2 di v10.33 e 6 di v10.41)
+//   - runwayBase 2s
+//   - Player: sync 4s, buffer 8s, maxLat sync+6
 //
-// EREDITA DA v10.40: prov timeout 14s (causa del "non parte"), no resolve
-// duplicati, no warm in /live, seg 6s x2, deadline 20s, CORS/HEAD corretti.
+// DA v10.41 (stabilità):
+//   - No clone/tee su body (buffer unico)
+//   - DISCONTINUITY solo su seq<lastSeq (non <=)
+//   - Timeout provider 14s
+//   - Validate solo su attempt >= 2
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 60;
 const subFree = n => SUB_BUDGET >= n;
@@ -129,17 +125,19 @@ const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const PROV_TIMEOUT_MS = 14000;
 const LIVE_DEADLINE_MS = 20000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.41';
+const VER = 'TVNOW-CF v10.42';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const FREEZE_TTL = 20 * 1000;
-// PATCH B: segsMin 6 -> finestra >= buffer player
+
+// DA v10.33: segsMin 3 (compromesso), runwayBase 2s
 const PROV_CFG = {
-  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 300,  plStale: 2000 },
-  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 300,  plStale: 2000 },
-  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 6, plFresh: 300,  plStale: 2000 }
+  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 },
+  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 },
+  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 }
 };
+
 const HOST_WHITELIST = [
   'cfbu247.sbs','tvnow247.today',
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
@@ -322,7 +320,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'segsMin 3 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -367,7 +365,7 @@ const provRank = (slug,prov) => {
   if (!e || Date.now()-e.t>PROV_SCORE_TTL) return 1;
   return e.ok?2:0;
 };
-let ntvStats = { resolve:0, refresh:0, err:0 };
+let ntvStatistics = { resolve:0, refresh:0, err:0 };
 const logs=[];
 const log = m => { logs.push(new Date().toISOString().slice(11,19)+' '+m); if (logs.length>120) logs.shift(); };
 let reqStats = { day:new Date().toISOString().slice(0,10), live:0, seg:0 };
@@ -765,7 +763,6 @@ function stripHevc(url) {
   }
   return keep.length ? base+'?'+keep.join('&') : base;
 }
-// PATCH D: buffer unico, cache dal buffer, nessun clone/tee.
 async function fetchSegmentWithCache(target,h,range,opts) {
   const skipApi=opts&&opts.skipApiCache;
   const skipCf=opts&&opts.skipCfCache;
@@ -932,15 +929,15 @@ async function ntvTokenRefresh(id,slug) {
     const ks=Array.from(tokenCache.keys());
     for (let i=0;i<ks.length-MAX_TOKEN_CACHE;i++) tokenCache.delete(ks[i]);
   }
-  ntvStats.resolve++;
+  ntvStatistics.resolve++;
   const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},5000);
   if (r.status===401 || r.status===403 || r.status===429) {
-    ntvStats.err++; throw new Error('ntv transient '+r.status);
+    ntvStatistics.err++; throw new Error('ntv transient '+r.status);
   }
-  if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
+  if (!r.ok) { ntvStatistics.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
   const j=await r.json().catch(() => null);
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
-  if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
+  if (!m3u8) { ntvStatistics.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
   let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
   if (exp-now < 120) exp = now + 120;
   const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
@@ -953,7 +950,7 @@ async function ntvPlaylist(id,slug) {
   let txt;
   try { txt=await fetchUpstreamPl('ntv|'+id,tk.m3u8,H(),5000); }
   catch (e) {
-    tokenCache.delete(id); ntvStats.refresh++;
+    tokenCache.delete(id); ntvStatistics.refresh++;
     tk=await ntvToken(id,slug);
     txt=await fetchUpstreamPl('ntv|'+id+'|r',tk.m3u8,H(),5000);
   }
@@ -1463,9 +1460,6 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   if (st) {
     if (st.base&&st.base!==baseUrl) { st.base=baseUrl; st.discont=true; }
     else if (!st.base) st.base=baseUrl;
-    // PATCH A: seq<lastSeq (non <=). seq==lastSeq e' NORMALE in HLS.
-    // Il clamp NON emette discontinuita': l'indice torna indietro, il
-    // contenuto no. Sblocco dopo CLAMP_RELEASE_MS per non restare bloccati.
     if (st.lastSeq>=0 && seq<st.lastSeq) {
       const farBack=(st.lastSeq-seq)>50;
       const clampedTooLong=st.clampAt&&(Date.now()-st.clampAt>CLAMP_RELEASE_MS);
@@ -1482,7 +1476,6 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
-  // PATCH C: EXT-X-START rimosso, la posizione la decide hls.js
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
   if (p.map) {
     const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
@@ -1555,7 +1548,6 @@ async function seg(u,req,env) { countReq('seg');
       segStat.cdnBlip++;
       return R('upstream '+r.status,r.status,TXT());
     }
-    // validazione solo sul retry, riusa il buffer gia' letto
     if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
       try {
         const ab = signed.buf || await r.arrayBuffer();
@@ -1650,7 +1642,7 @@ async function why(u,env) {
       } else {
         if (!p.segs.length) { L.push('  >>> zero segmenti',''); continue; }
         const plan=pickWindow(p.segs.map(s=>s.dur||p.upTarget),prov,c.slug,0,false);
-        L.push('  media '+p.segs.length+' seg | target '+p.upTarget+'s | servirei '+plan.count+' = '+plan.sum.toFixed(1)+'s');
+        L.push('  media '+p.segs.length+' seg | target '+p.upTarget+'s | servirei '+plan.count+' = '+plan.sum.toFixed(1)+'s (runway '+plan.runway.toFixed(2)+'s)');
         const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
         const t0=Date.now();
         try {
@@ -1688,6 +1680,7 @@ async function byteTest(u,env) {
   if (!rA.ok||!rB.ok) return 'fetch fallito';
   const bA=new Uint8Array(await rA.arrayBuffer()), bB=new Uint8Array(await rB.arrayBuffer());
   const fA=contentFingerprint(bA), fB=contentFingerprint(bB);
+  byteSamples.set(c.slug+'|'+prov,{same:fA===fB,t:Date.now()});
   return ['=== BYTETEST '+R0.label+' ===','A '+bA.length+'B fp '+fA,'B '+bB.length+'B fp '+fB,'',
     fA===fB?'BYTE IDENTICI: congelato':'BYTE DIVERSI: sano'].join('\n');
 }
@@ -1763,6 +1756,8 @@ async function codecScan(u) {
   if (start+per<CHANNELS.length) L.push('>>> /codec?all=1&page='+(page+1));
   return L.join('\n');
 }
+
+// DA v10.33: parametri delay basso
 async function player(u,P) {
   const ch=u.searchParams.get('ch')||'sky-sport-f1';
   const c=findCh(ch);
@@ -1773,8 +1768,8 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(3,Math.round(sd));
-  const maxLat=sync+9;
+  const sync=Math.max(4,Math.round(sd-2));  // v10.33: 4s
+  const maxLat=Math.max(sync+6,Math.round(sd*2));  // v10.33
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -1783,7 +1778,7 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s | buffer 20s | cache ${SEG_CACHE_TTL}s</div>
+<div>${VER} | sync ${sync}s | buffer 8s | delay ~28-32s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -1794,8 +1789,8 @@ var src='${P}/live?ch=${qs}';
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
-    liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.05,
-    maxBufferLength:20,maxMaxBufferLength:${MAX_BUFFER_SECS},
+    liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.1,
+    maxBufferLength:${Math.max(8,Math.round(sd))},maxMaxBufferLength:${MAX_BUFFER_SECS},
     maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:12000,manifestLoadingMaxRetry:4,manifestLoadingRetryDelay:500,
     levelLoadingTimeOut:12000,levelLoadingMaxRetry:4,levelLoadingRetryDelay:500,
@@ -1833,6 +1828,7 @@ else{st.textContent='Non supportato';st.className='err';}
 </script></body></html>`;
   return R(html,200,{'content-type':'text/html; charset=utf-8',...CORS()});
 }
+
 async function segtest(u,env) {
   const t=u.searchParams.get('u');
   if (!t) return R('uso: /segtest?u=<url>',200,TXT());
@@ -1935,7 +1931,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'segsMin 3 | runway 2s | freeze time-based '+STALE_FACTOR+'x target',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -1981,30 +1977,30 @@ function debug() {
     est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')');
   }
   return [VER,
-    'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s | cache '+SEG_CACHE_TTL+'s',
-    'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
-    'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
-    'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
+    'segsMin 3 | runway 2s | prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2',
+    'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | buffered='+segStat.buffered+' | big='+segStat.bigStream,
+    'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeout='+segStat.timeouts,
+    'SWR='+segStat.swr+' | FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
+    'FREEZE >'+FROZEN_S+'s: '+frozenManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
+    '  /live?ch=<slug>            delay 28-32s (segsMin 3, sync 4s, buffer 8s)',
     '  /live?ch=<slug>&strict264=1  forza H264',
-    '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
-    '  /why?ch=<slug>             tempi playlist e segmento + validazione',
-    '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
-    '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
+    '  /player?ch=<slug>          player con metriche',
+    '  /why?ch=<slug>             diagnostica con tempi',
+    '  /diag?ch=<slug>            mostra DISCONTINUITY',
+    '  /probe?ch=<slug>           stato plState',
     '  /debug                     contatori completi',
     '',
-    'v10.41: no DISCONTINUITY sui poll normali, segsMin 6, no EXT-X-START, buffer unico',''].join('\n'); }
+    'v10.42: delay basso (v10.33) + stabilità (v10.41)',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
