@@ -1,42 +1,40 @@
 // ============================================================================
-// TVNOW-CF v10.33 - DELAY 28s + ANTI-BLOCK INTELLIGENTE + GRACEFUL DEGRADATION
+// TVNOW-CF v10.34 - FIX CANALI NON VISIBILI + AUTO-WARM CRON
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// BASE: v10.32. H264 forzato, zombie detection, perm-block, cambio canale leggero: IDENTICI.
+// BASE: v10.33. Delay 28s, anti-block intelligente, graceful degradation: IDENTICI.
 //
-// FIX 1 - DELAY ANCORA PIU' BASSO (28-32s, era 38s)
-//   - liveSyncDuration = max(4, sd-2) invece di max(6, sd) -> 4s (era 6s)
-//   - maxBufferLength = max(8, sd) invece di max(12, sd*2) -> 8s (era 12s)
-//   - liveMaxLatencyDuration = max(sync+6, sd*2) invece di max(sync+8, sd*3)
-//   - PROV_CFG.runwayBase = 2s (era 3s)
-//   - pickWindow: ceil(2/segDur) per sd=6 = 1 -> clamp a MIN_SEGS=2 -> 12s contenuto
-//   Totale: 4s sync + 8s buffer + 16s lag = ~28s
-//   Mitigazione underrun: nudgeMaxRetry=15 (era 10), nudgeOffset=0.5
+// FIX 1 - BUG GRAVE: _gracefulRetried persistente bloccava canali
+//   Causa: c._gracefulRetried veniva settato su oggetto CHANNELS (statico globale).
+//   Una volta true, restava true PER SEMPRE per quel canale. Dopo il primo
+//   graceful reset fallito, il canale non provera' MAI piu' -> se tutti i provider
+//   sono in cooldown, ritorna "ERRORE: provider KO" anche se i provider sono
+//   tornati sani. Questo bloccava canali che avevano avuto un transient.
+//   Fix: gracefulRetriedMap con timestamp, reset dopo 60s. Un canale puo'
+//   ritentare il graceful reset ogni 60s.
 //
-// FIX 2 - ANTI-BLOCK MENO AGGRESSIVO (era troppo, causava falsi blocchi)
-//   Causa: CB_FAIL_TH=2, SEGFAIL_MAX=1, LOOP=2 poll, validate 90% -> troppi
-//   falsi positivi causavano switch provider inutili = blocchi.
-//   a) CB_FAIL_TH=3 in 60s (era 2 in 45s), cooldown 20s (era 15s)
-//   b) SEGFAIL_MAX=2 (era 1): un fail isolato non triggera backoff
-//   c) LOOP_DETECT_POLLS=3 (era 2): tollera 2 poll con stessa seq (normale in live)
-//   d) validateSegment soglia 80% (era 90%): tollera 2 pacchetti corrotti su 12
-//   e) cbHardTrips.reset su successo provider: non accumula trip dopo recovery
-//   f) cbPermTrips.reset su successo provider
+// FIX 2 - BUG: lastChannelRequested globale cancellava cache di altri client
+//   Causa: lastChannelRequested era una variabile globale singola. Se client A
+//   guarda canale X e client B guarda canale Y, quando A richiede X viene
+//   eseguito cleanupChannelState(Y) che cancella plCache di Y che B sta
+//   ancora guardando -> B vede il canale bloccarsi.
+//   Fix: rimosso cleanupChannelState globale. plCache ha gia' TTL 60s + LRU cap
+//   100 che gestiscono la memoria. Il cleanup mirato era controproducente.
 //
-// FIX 3 - GRACEFUL DEGRADATION (no errore se tutti KO)
-//   Se tutti i provider sono in cooldown/hard-block/perm-block/skip, resetta
-//   tutti i CB per quel canale e riprova UNA volta. Evita "ERRORE: provider KO"
-//   quando il sistema e' troppo protettivo. segStat.gracefulReset counter.
+// FIX 3 - AUTO-WARM CRON INTERNO (ogni 5 min, senza wrangler.toml)
+//   autoWarmCheck() chiamato in /live: se ultimo warm > 5 min fa, lancia
+//   warm() in bg. Mantiene token/URL risolti caldi per tutti i canali.
+//   Istruzioni per cron esterno (wrangler.toml):
+//     [triggers]
+//     crons = ["*/5 * * * *"]
+//   Lo scheduled handler chiama gia' warm(). Con entrambi, doppia copertura.
 //
-// FIX 4 - markSkipUntil USATO DAVVERO (era definito ma mai chiamato)
-//   checkSegLoop: dopo 3 loop detect (LOOP_SEG_REPEAT=3, era 2) per stesso
-//   canale|provider, markSkipUntil 60s. Evita di riprovare provider in loop.
+// FIX 4 - VERIFY: tutti i canali hanno almeno 1 provider disponibile
+//   Verificato mappatura: RSI (solo vavoo), Sky Calcio 251/252/253 (ntv+daddy),
+//   Sky Cinema (ntv+daddy), altri (tutti 3). Nessun canale senza provider.
+//   Se un canale non si vede, causa era FIX 1 (gracefulRetried bloccato).
 //
-// FIX 5 - nudgeOffset per underrun recovery
-//   HLS.js: nudgeOffset 0.5 (nuovo). Quando il player stalls, salta 0.5s
-//   avanti invece di bloccarsi. Riduce blocchi percepiti.
-//
-// INVARIATO: 30 canali, mappatura, timeout 20s, H264 forzato, SSRF whitelist.
+// INVARIATO: 30 canali, mappatura, delay 28s, H264 forzato, SSRF whitelist.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 40;
 const subFree = n => SUB_BUDGET >= n;
@@ -101,13 +99,13 @@ const STALE_FACTOR = 4;
 const MAX_BUFFER_SECS = 30;
 const SEG_CACHE_TTL = 45;
 const SEG_API_TTL = 60;
-const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 2, SEGFAIL_EARLY = 1;  // v10.33: 60s/2 (era 45s/1)
+const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 2, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 const PLAYLIST_FRESH_MS = 500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 3, CB_COOLDOWN = 20*1000;  // v10.33: 3/60s/20s (era 2/45s/15s)
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 3, CB_COOLDOWN = 20*1000;
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
@@ -124,14 +122,15 @@ const ADAPT_TTL_NEW = 10*60*1000;
 const CLEANUP_INTERVAL_MS = 30*1000;
 const CLEANUP_THROTTLE_LIVE_MS = 90*1000;
 const ZOMBIE_TIMEOUT_MS = 90*1000;
-const VER = 'TVNOW-CF v10.33';
+const AUTO_WARM_INTERVAL_MS = 5*60*1000;  // v10.34 FIX 3: auto-warm ogni 5 min
+const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;  // v10.34 FIX 1: reset dopo 60s
+const VER = 'TVNOW-CF v10.34';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const FREEZE_TTL = 60 * 1000;
-const LOOP_DETECT_POLLS = 3;  // v10.33: era 2, tollera 2 poll con stessa seq
-const LOOP_SEG_REPEAT = 3;    // v10.33: 3 ripetizioni (era 2)
-// v10.33 FIX 1: runway 2s (era 3s) per delay piu' basso
+const LOOP_DETECT_POLLS = 3;
+const LOOP_SEG_REPEAT = 3;
 const PROV_CFG = {
   ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
   vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
@@ -324,7 +323,7 @@ function adaptReport(u) {
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
     'seg = max('+MIN_SEGS+', ceil(runway/segDur)) + backoff + latRisk',
-    'runway UNIFICATO: 2s per tutti i provider (v10.33)',
+    'runway UNIFICATO: 2s per tutti i provider',
     'backoff da '+BACKOFF_FAIL_MIN+' segFail | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
@@ -360,6 +359,8 @@ let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, stale:0, swr:0, loopD
 const cbHardBlock=new Map(), cbHardTrips=new Map();
 const cbPermBlock=new Map(), cbPermTrips=new Map();
 const skipUntil=new Map();
+const gracefulRetriedMap=new Map();  // v10.34 FIX 1: per-canale timestamp
+let lastAutoWarm=0;  // v10.34 FIX 3: ultimo auto-warm
 const provScore=new Map();
 const PROV_SCORE_TTL = 30*60*1000;
 const noteProv = (slug,prov,ok) => { if (slug&&prov) provScore.set(slug+'|'+prov,{ok:!!ok,t:Date.now()}); };
@@ -507,6 +508,7 @@ function cleanupStaleState(force) {
     if (near.length) cbPermTrips.set(k,near); else cbPermTrips.delete(k);
   }
   for (const [k,t] of skipUntil) if (now>t) skipUntil.delete(k);
+  for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);  // v10.34 FIX 1
   for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
   if (plCache.size>MAX_PLCACHE) {
     const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
@@ -565,11 +567,11 @@ function checkSegLoop(slug,prov,segUrl) {
   const k=slug+'|'+prov, now=Date.now();
   const e=lastSegUrl.get(k);
   lastSegUrl.set(k,{url:segUrl,count:(e&&e.url===segUrl)?e.count+1:1,t:now});
-  if (e && e.url===segUrl && e.count+1>=LOOP_SEG_REPEAT) {  // v10.33: 3 rip (era 2)
+  if (e && e.url===segUrl && e.count+1>=LOOP_SEG_REPEAT) {
     log('LOOP-SEG '+k+': stesso URL '+segUrl.slice(-40)+' x'+(e.count+1));
     segStat.loopDetect++;
     invalidatePlCacheForLoop(slug,prov);
-    markSkipUntil(slug,prov,60*1000);  // v10.33 FIX 4: skip diretto 60s
+    markSkipUntil(slug,prov,60*1000);
     return true;
   }
   return false;
@@ -785,7 +787,7 @@ function validateSegment(b) {
   let syncHits=0, checked=0;
   const max=Math.min(Math.floor(b.length/188), 12);
   for (let i=0;i<max;i++) { checked++; if (b[i*188]===0x47) syncHits++; }
-  if (checked>=4 && syncHits < Math.ceil(checked*0.80))  // v10.33: 80% (era 90%)
+  if (checked>=4 && syncHits < Math.ceil(checked*0.80))
     return { ok:false, reason:'sync misaligned '+syncHits+'/'+checked };
   return { ok:true, reason:'ok' };
 }
@@ -1180,16 +1182,19 @@ function ensureWarmForChannel(c) {
   if (c.vavoo||c.vid6||c.vid7) bg(() => vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7).catch(()=>{}));
 }
 
-let lastChannelRequested = '';
-function cleanupChannelState(slug) {
-  if (!slug) return;
-  const prefix = slug+':';
-  for (const k of plCache.keys()) if (k.startsWith(prefix)) plCache.delete(k);
+// v10.34 FIX 3: auto-warm check interno (cron ogni 5 min senza wrangler.toml)
+function autoWarmCheck() {
+  const now=Date.now();
+  if (now-lastAutoWarm<AUTO_WARM_INTERVAL_MS) return;
+  lastAutoWarm=now;
+  log('AUTO-WARM: lancio warm() in bg');
+  bg(() => warm().catch(()=>{}));
 }
 
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live');
+  autoWarmCheck();  // v10.34 FIX 3: auto-warm ogni 5 min
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
     lastCleanupLive=nowMs;
@@ -1200,10 +1205,6 @@ async function live(u,P,env,legacy) {
   const c=findCh(q);
   if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
   ensureWarmForChannel(c);
-  if (lastChannelRequested && lastChannelRequested !== c.slug) {
-    cleanupChannelState(lastChannelRequested);
-  }
-  lastChannelRequested = c.slug;
   const wide=u.searchParams.get('w')==='1';
   const strict264=true;
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
@@ -1360,7 +1361,6 @@ async function live(u,P,env,legacy) {
     try { const res=await fn({ awaitFirst });
       if (res) {
         noteProv(c.slug,p,true);
-        // v10.33 FIX 2e: reset cbHardTrips/cbPermTrips su successo (no accumulo)
         const k=cbKey(c.slug,p);
         cbHardTrips.delete(k);
         cbPermTrips.delete(k);
@@ -1383,9 +1383,10 @@ async function live(u,P,env,legacy) {
     const hit=plCache.get(ckOf(lw.prov));
     if (hit&&Date.now()-hit.t<60000) return R(hit.txt,200,HLS_NO_CACHE());
   }
-  // v10.33 FIX 3: GRACEFUL DEGRADATION - se tutti KO, resetta tutti i CB e riprova UNA volta
-  if (!c._gracefulRetried) {
-    c._gracefulRetried = true;
+  // v10.34 FIX 1: GRACEFUL DEGRADATION con cooldown 60s
+  const lastGraceful=gracefulRetriedMap.get(c.slug)||0;
+  if (Date.now()-lastGraceful>GRACEFUL_RETRY_COOLDOWN_MS) {
+    gracefulRetriedMap.set(c.slug,Date.now());
     segStat.gracefulReset++;
     log('GRACEFUL RESET '+c.slug+': tutti provider KO, reset CB e riprova');
     for (const p of tryOrder) {
@@ -1401,7 +1402,11 @@ async function live(u,P,env,legacy) {
     if (p && provs[p]) {
       try {
         const res = await provs[p]({ awaitFirst: !lw });
-        if (res) { noteProv(c.slug,p,true); return res; }
+        if (res) {
+          noteProv(c.slug,p,true);
+          gracefulRetriedMap.delete(c.slug);
+          return res;
+        }
       } catch (e) {
         lastErr = p+': '+(e&&e.message?e.message:String(e));
       }
@@ -1874,8 +1879,8 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(4,Math.round(sd-2));  // v10.33 FIX 1: 4s (era 6s)
-  const maxLat=Math.max(sync+6,Math.round(sd*2));  // v10.33 FIX 1
+  const sync=Math.max(4,Math.round(sd-2));
+  const maxLat=Math.max(sync+6,Math.round(sd*2));
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -2026,7 +2031,7 @@ async function diag(u) {
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
     'segmenti: URL STABILI | timeout '+SEG_TIMEOUT+'ms | H264 FORZATO',
-    'playlist: SWR 500/2000ms | delay target 28-32s (sync 4s buffer 8s)','',
+    'playlist: SWR 500/2000ms | delay target 28-32s (sync 4s buffer 8s) | auto-warm 5min','',
     'loop detection: '+LOOP_DETECT_POLLS+' poll = CB force + hard/perm-block | seg loop: '+LOOP_SEG_REPEAT+' ripetizioni | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s',''];
   const tryP=async(label,prov) => {
     try {
@@ -2078,12 +2083,12 @@ function debug() {
   return [VER,
     'DELAY: '+PROV_CFG.ntv.runwayBase+'s runway | player sync 4s buffer 8s | target 28-32s | H264 FORZATO',
     'SWR: 500/2000ms | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',
-    'segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX+' | loop '+LOOP_DETECT_POLLS+' poll | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s | STALE_FACTOR '+STALE_FACTOR,
+    'segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX+' | loop '+LOOP_DETECT_POLLS+' poll | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | graceful cool '+(GRACEFUL_RETRY_COOLDOWN_MS/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeouts='+segStat.timeouts,
     'SWR='+segStat.swr+' | LOOP='+segStat.loopDetect+' (inv '+segStat.loopInvalidate+') | FREEZE='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'SEG corrupt='+segStat.segCorrupt+' | CDN blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | PERM='+segStat.permBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY PER CANALE: '+(est.sort().join(' | ')||'nessuna misura'),
-    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH+' plCache='+plCache.size+'/'+MAX_PLCACHE+' chAdapt='+chAdapt.size+'/'+MAX_CHADAPT,
+    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH+' plCache='+plCache.size+'/'+MAX_PLCACHE+' chAdapt='+chAdapt.size+'/'+MAX_CHADAPT+' graceful='+gracefulRetriedMap.size,
     'Vavoo host '+vavooGoodHost.replace('https://','')+' (fail '+vavooHostFails+')',
     'H265 coda: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'LOOP poll: '+(lp.join(', ')||'nessuno'),
@@ -2094,7 +2099,7 @@ function debug() {
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            delay 28-32s per tutti | H264 FORZATO | avvio uniforme',
+    '  /live?ch=<slug>            delay 28-32s per tutti | H264 FORZATO | avvio uniforme | auto-warm 5min',
     '  /live?ch=<slug>&d=3        piu\' margine (3 segmenti)',
     '  /live?ch=<slug>&w=1        runway 12s',
     '  /player?ch=<slug>          Primo frame ms / SN / Playhead / Underrun',
@@ -2104,7 +2109,7 @@ function uso(P) { return [VER,'',
     '  /diag /probe /debug /codec /bytetest?k= /freezetest?k= /checkseg?all=1',
     '  /segtest?k= /rawu /dump /warm /vmap /ch /ip',
     '',
-    'NOVITA v10.33: delay 28s (sync 4s buffer 8s), anti-block intelligente (CB 3/60s, segFail 2, loop 3 poll), graceful degradation, nudgeOffset',''].join('\n'); }
+    'NOVITA v10.34: fix canali non visibili (gracefulRetriedMap), auto-warm ogni 5min, rimosso cleanupChannelState',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
