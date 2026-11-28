@@ -1,17 +1,15 @@
 // ============================================================================
-// TVNOW-CF v10.42 - DELAY BASSO (v10.33) + STABILITÀ (v10.41)
+// TVNOW-CF v10.43 - DELAY MINIMO (3-6s) + STABILITÀ
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// DA v10.33 (delay basso 28-32s):
-//   - segsMin 3 (compromesso tra 2 di v10.33 e 6 di v10.41)
-//   - runwayBase 2s
-//   - Player: sync 4s, buffer 8s, maxLat sync+6
+// CONFIGURAZIONE OTTIMIZZATA:
+// - segsMin 2 (minimo HLS sicuro) = 12s finestra con segDur 6s
+// - runwayBase 1 = ceil(1/6)=1, max con segsMin=2 = 2 segmenti
+// - Player: liveSyncDuration max(3, sd), maxLatency sync+3
+// - maxLiveSyncPlaybackRate 1.25 (recupera 25% = 15s/min)
+// - maxBufferLength max(6, sd), backBufferLength 10
 //
-// DA v10.41 (stabilità):
-//   - No clone/tee su body (buffer unico)
-//   - DISCONTINUITY solo su seq<lastSeq (non <=)
-//   - Timeout provider 14s
-//   - Validate solo su attempt >= 2
+// DELAY ATTESO: 3-6s dal live edge con recupero attivo
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 60;
 const subFree = n => SUB_BUDGET >= n;
@@ -125,17 +123,17 @@ const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const PROV_TIMEOUT_MS = 14000;
 const LIVE_DEADLINE_MS = 20000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.42';
+const VER = 'TVNOW-CF v10.43';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const FREEZE_TTL = 20 * 1000;
 
-// DA v10.33: segsMin 3 (compromesso), runwayBase 2s
+// DELAY MINIMO: segsMin 2, runwayBase 1
 const PROV_CFG = {
-  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 },
-  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 },
-  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 3, plFresh: 500,  plStale: 2000 }
+  ntv:   { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  vavoo: { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  daddy: { runwayBase: 1, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
 };
 
 const HOST_WHITELIST = [
@@ -320,7 +318,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'segsMin 3 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'DELAY MINIMO: segsMin 2, runway 1s | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -1642,7 +1640,7 @@ async function why(u,env) {
       } else {
         if (!p.segs.length) { L.push('  >>> zero segmenti',''); continue; }
         const plan=pickWindow(p.segs.map(s=>s.dur||p.upTarget),prov,c.slug,0,false);
-        L.push('  media '+p.segs.length+' seg | target '+p.upTarget+'s | servirei '+plan.count+' = '+plan.sum.toFixed(1)+'s (runway '+plan.runway.toFixed(2)+'s)');
+        L.push('  media '+p.segs.length+' seg | target '+p.upTarget+'s | servirei '+plan.count+' = '+plan.sum.toFixed(1)+'s');
         const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
         const t0=Date.now();
         try {
@@ -1757,7 +1755,7 @@ async function codecScan(u) {
   return L.join('\n');
 }
 
-// DA v10.33: parametri delay basso
+// PLAYER: DELAY MINIMO CONFIGURAZIONE
 async function player(u,P) {
   const ch=u.searchParams.get('ch')||'sky-sport-f1';
   const c=findCh(ch);
@@ -1768,8 +1766,11 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(4,Math.round(sd-2));  // v10.33: 4s
-  const maxLat=Math.max(sync+6,Math.round(sd*2));  // v10.33
+  
+  // DELAY MINIMO: sync più basso possibile, tolleranza stretta, recupero aggressivo
+  const sync=Math.max(3,Math.round(sd));           // target 3s o segDur
+  const maxLat=sync+3;                             // tollera max 3s (era sync+6)
+  
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -1778,19 +1779,22 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s | buffer 8s | delay ~28-32s</div>
-<div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div></div>
+<div>${VER} | DELAY MIN: sync ${sync}s max ${maxLat}s | 1.25x</div>
+<div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
 var v=document.getElementById('v'),st=document.getElementById('st'),q=document.getElementById('q'),
-bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),
-ur=document.getElementById('ur'),dc=document.getElementById('dc');
+bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),ur=document.getElementById('ur');
 var src='${P}/live?ch=${qs}';
-var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
+var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1;
 if(Hls.isSupported()){
-  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
-    liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.1,
-    maxBufferLength:${Math.max(8,Math.round(sd))},maxMaxBufferLength:${MAX_BUFFER_SECS},
+  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,
+    backBufferLength:10,
+    liveSyncDuration:${sync},
+    liveMaxLatencyDuration:${maxLat},
+    maxLiveSyncPlaybackRate:1.25,
+    maxBufferLength:${Math.max(6,Math.round(sd))},
+    maxMaxBufferLength:${MAX_BUFFER_SECS},
     maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:12000,manifestLoadingMaxRetry:4,manifestLoadingRetryDelay:500,
     levelLoadingTimeOut:12000,levelLoadingMaxRetry:4,levelLoadingRetryDelay:500,
@@ -1803,17 +1807,11 @@ if(Hls.isSupported()){
     h.currentLevel=bi;var l=dd.levels[bi];q.textContent=l.width+'x'+l.height+' @'+Math.round((l.bitrate||0)/1000)+'kbps';}});
   h.on(Hls.Events.FRAG_CHANGED,function(){ if(tFirst<0){tFirst=Math.round(performance.now()-t0);
     st.textContent='Primo frame in '+tFirst+'ms';st.className=tFirst>5000?'load':'ok';} });
-  h.on(Hls.Events.FRAG_LOADED,function(e,dd){ frags++;
-    if(dd&&dd.frag&&dd.frag.stats){ bytes+=(dd.frag.stats.loaded||0); }
-    dc.textContent='frag '+frags+' | '+(bytes/1048576).toFixed(1)+'MB | disc '+disc;
-    dc.className=frags>0?'ok':'load'; });
   h.on(Hls.Events.LEVEL_LOADED,function(e,dd){var s=dd.details?dd.details.startSN:-1;
     if(s>=0){if(s===lastSN)stalls++;else{stalls=0;lastSN=s}
     sn.textContent='SN: '+s+(stalls>3?' FERMO x'+stalls:' avanza');sn.className=stalls>3?'err':'ok';}});
   h.on(Hls.Events.BUFFER_EMPTY,function(){underruns++;ur.textContent='Underrun: '+underruns;ur.className=underruns>2?'err':'load';});
-  h.on(Hls.Events.ERROR,function(e,dd){
-    if(dd&&dd.details&&String(dd.details).indexOf('iscont')>=0){disc++;}
-    if(dd.fatal){
+  h.on(Hls.Events.ERROR,function(e,dd){if(dd.fatal){
     if(dd.type===Hls.ErrorTypes.NETWORK_ERROR){st.textContent='Rete retry';st.className='load';setTimeout(function(){h.startLoad()},800);}
     else if(dd.type===Hls.ErrorTypes.MEDIA_ERROR){st.textContent='Media recovery '+dd.details;st.className='load';h.recoverMediaError();}
     else{st.textContent='Errore '+dd.type+' '+dd.details;st.className='err';h.destroy();}}});
@@ -1931,7 +1929,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segsMin 3 | runway 2s | freeze time-based '+STALE_FACTOR+'x target',
+    'DELAY MINIMO: segsMin 2, runway 1s, sync 3s, maxLat sync+3, playback 1.25x',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -1977,7 +1975,7 @@ function debug() {
     est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')');
   }
   return [VER,
-    'segsMin 3 | runway 2s | prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2',
+    'DELAY MIN: segsMin 2 runway 1s | prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2',
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | buffered='+segStat.buffered+' | big='+segStat.bigStream,
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'SWR='+segStat.swr+' | FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
@@ -1992,15 +1990,15 @@ function debug() {
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            delay 28-32s (segsMin 3, sync 4s, buffer 8s)',
+    '  /live?ch=<slug>            DELAY MINIMO (3-6s) | segsMin 2, runway 1s',
     '  /live?ch=<slug>&strict264=1  forza H264',
-    '  /player?ch=<slug>          player con metriche',
+    '  /player?ch=<slug>          player: sync 3s, maxLat sync+3, playback 1.25x',
     '  /why?ch=<slug>             diagnostica con tempi',
     '  /diag?ch=<slug>            mostra DISCONTINUITY',
     '  /probe?ch=<slug>           stato plState',
     '  /debug                     contatori completi',
     '',
-    'v10.42: delay basso (v10.33) + stabilità (v10.41)',''].join('\n'); }
+    'v10.43: delay minimo 3-6s con recupero attivo',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
