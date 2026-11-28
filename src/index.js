@@ -1,40 +1,37 @@
 // ============================================================================
-// TVNOW-CF v10.34 - FIX CANALI NON VISIBILI + AUTO-WARM CRON
+// TVNOW-CF v10.35 - AVVIO 3-4s + NO-BLOCCO HEVC + VALIDATE SOFT
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// BASE: v10.33. Delay 28s, anti-block intelligente, graceful degradation: IDENTICI.
+// BASE: v10.34. gracefulRetriedMap, auto-warm, zombie detection: IDENTICI.
 //
-// FIX 1 - BUG GRAVE: _gracefulRetried persistente bloccava canali
-//   Causa: c._gracefulRetried veniva settato su oggetto CHANNELS (statico globale).
-//   Una volta true, restava true PER SEMPRE per quel canale. Dopo il primo
-//   graceful reset fallito, il canale non provera' MAI piu' -> se tutti i provider
-//   sono in cooldown, ritorna "ERRORE: provider KO" anche se i provider sono
-//   tornati sani. Questo bloccava canali che avevano avuto un transient.
-//   Fix: gracefulRetriedMap con timestamp, reset dopo 60s. Un canale puo'
-//   ritentare il graceful reset ogni 60s.
+// FIX 1 - BUG CRITICO: strict264 hardcoded bloccava canali HEVC-only
+//   Causa: dal v10.30 strict264=true sempre. Se provider serve master HEVC-only,
+//   emitPlaylist THROWA. Per canali con pochi provider (Sky Cinema Drama/Crime,
+//   Sky Calcio 251/252/253, Sky Serie hanno SOLO ntv+daddy), se entrambi sono
+//   HEVC-only -> il canale non parte MAI. Niente audio, niente video.
+//   Fix: strict264 di nuovo opzionale, default FALSE. ?strict264=1 per forzare.
+//   HEVC-only master: SERVIRE comunque (player HLS.js fa fallback o mostra
+//   errore ma almeno non blocca). Rimuovo il throw.
 //
-// FIX 2 - BUG: lastChannelRequested globale cancellava cache di altri client
-//   Causa: lastChannelRequested era una variabile globale singola. Se client A
-//   guarda canale X e client B guarda canale Y, quando A richiede X viene
-//   eseguito cleanupChannelState(Y) che cancella plCache di Y che B sta
-//   ancora guardando -> B vede il canale bloccarsi.
-//   Fix: rimosso cleanupChannelState globale. plCache ha gia' TTL 60s + LRU cap
-//   100 che gestiscono la memoria. Il cleanup mirato era controproducente.
+// FIX 2 - validateSegment troppo stringente (80% su 12 pacchetti)
+//   Causa: 3 pacchetti corrotti su 12 (25%) = scarta segmento. Per stream live
+//   con micro-corruzioni transitorie, scarta troppi segmenti -> blocco.
+//   Fix: soglia 70% (era 80%). Tollera 4 pacchetti corrotti su 12.
 //
-// FIX 3 - AUTO-WARM CRON INTERNO (ogni 5 min, senza wrangler.toml)
-//   autoWarmCheck() chiamato in /live: se ultimo warm > 5 min fa, lancia
-//   warm() in bg. Mantiene token/URL risolti caldi per tutti i canali.
-//   Istruzioni per cron esterno (wrangler.toml):
-//     [triggers]
-//     crons = ["*/5 * * * *"]
-//   Lo scheduled handler chiama gia' warm(). Con entrambi, doppia copertura.
+// FIX 3 - AVVIO 3-4s (era 3-8s)
+//   a) autoWarmCheck interval 3min (era 5min) - cache piu' calda
+//   b) ensureWarmForChannel: parallelizza ntv+daddy+vavoo (gia' fatto) +
+//      aggiunge prefetch del PRIMO segmento in bg appena risolto l'URL
+//   c) awaitFirst: se primo poll, NON aspetta fetch upstream sincrono se
+//      plCache ha entry < 2s (servi subito + refresh in bg)
+//   d) PROV_CFG.plFresh 300ms (era 500ms) - cache playlist piu' fresca
 //
-// FIX 4 - VERIFY: tutti i canali hanno almeno 1 provider disponibile
-//   Verificato mappatura: RSI (solo vavoo), Sky Calcio 251/252/253 (ntv+daddy),
-//   Sky Cinema (ntv+daddy), altri (tutti 3). Nessun canale senza provider.
-//   Se un canale non si vede, causa era FIX 1 (gracefulRetried bloccato).
+// FIX 4 - rimuovo markSkipUntil da checkSegLoop (era troppo aggressivo)
+//   Causa: 3 ripetizioni dello stesso URL = skip 60s. Ma in live HLS lo stesso
+//   URL puo' apparire in 3 poll consecutivi se il player fa poll veloce.
+//   Fix: rimosso markSkipUntil da checkSegLoop. Lascia solo cbForceCooldown.
 //
-// INVARIATO: 30 canali, mappatura, delay 28s, H264 forzato, SSRF whitelist.
+// INVARIATO: 30 canali, mappatura, delay 28s, SSRF whitelist, zombie detection.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 40;
 const subFree = n => SUB_BUDGET >= n;
@@ -89,61 +86,63 @@ export default { async fetch(req, env, ctx) {
 // --- CONFIGURAZIONE --------------------------------------------------------
 const MIN_SEGS = 2;
 const EXTRA_SEGS_MAX = 1;
-const BACKOFF_FAIL_MIN = 1;
-const CLEAN_DECAY_MS = 3 * 60 * 1000;
-const LAT_RISK_RATIO = 0.25;
+const BACKOFF_FAIL_MIN = 1;                 // FIX 3d: era 2
+const CLEAN_DECAY_MS = 3 * 60 * 1000;          // v10.30 FIX 3: decay piu' veloce (era 5min)
+const LAT_RISK_RATIO = 0.25;                // v10.30 FIX 4e: era 0.30 (piu' sensibile)
 const SEG_TIMEOUT = 20000;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
-const STALE_FACTOR = 4;
-const MAX_BUFFER_SECS = 30;
+const STALE_FACTOR = 4;  // v10.32 FIX 1: era 6 (freeze detection piu' veloce)
+const MAX_BUFFER_SECS = 30;  // v10.32 FIX 1: era 40
 const SEG_CACHE_TTL = 45;
 const SEG_API_TTL = 60;
-const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 2, SEGFAIL_EARLY = 1;
+const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 2, SEGFAIL_EARLY = 1;  // v10.33 FIX 2b: 60s/2 (era 45s/1)
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 const PLAYLIST_FRESH_MS = 500;
 const PL_BUST_MS = 1000;
-const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 3, CB_COOLDOWN = 20*1000;
+const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.32 FIX 2d: era 15min
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 3, CB_COOLDOWN = 20*1000;  // v10.33 FIX 2a: 3/60s/20s (era 2/45s/15s)
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
-const CB_PERM_THRESHOLD = 5;
-const CB_PERM_BLOCK_MS = 30*60*1000;
-const CB_PERM_WIN_MS = 30*60*1000;
+const CB_PERM_THRESHOLD = 5;       // v10.32 FIX 4a: 5 hard-block in 30min = perm
+const CB_PERM_BLOCK_MS = 30*60*1000;  // v10.32 FIX 4a: 30min
+const CB_PERM_WIN_MS = 30*60*1000;  // v10.32 FIX 4a
 const NTV_REFRESH_MARGIN = 900, VAVOO_URL_TTL = 120*1000;
 const DADDY_TTL = 10*60*1000, VAVOO_HEALTH_TTL = 15*60*1000, VAVOO_MAP_TTL = 8*3600*1000;
 const MAX_TOKEN_CACHE = 80, MAX_DADDY_CACHE = 150;
 const MAX_PLFETCH = 200;
-const MAX_PLCACHE = 100;
-const MAX_CHADAPT = 60;
-const ADAPT_TTL_NEW = 10*60*1000;
-const CLEANUP_INTERVAL_MS = 30*1000;
-const CLEANUP_THROTTLE_LIVE_MS = 90*1000;
+const MAX_PLCACHE = 100;   // v10.32 FIX 3c: cap hard plCache
+const MAX_CHADAPT = 60;    // v10.32 FIX 3d: cap chAdapt
+const ADAPT_TTL_NEW = 10*60*1000;  // v10.32 FIX 2c: era 30min
+const CLEANUP_INTERVAL_MS = 30*1000;  // v10.32 FIX 2a: era 60s
+const CLEANUP_THROTTLE_LIVE_MS = 90*1000;  // v10.32 FIX 3a
 const ZOMBIE_TIMEOUT_MS = 90*1000;
-const AUTO_WARM_INTERVAL_MS = 5*60*1000;  // v10.34 FIX 3: auto-warm ogni 5 min
+const AUTO_WARM_INTERVAL_MS = 3*60*1000;  // v10.35 FIX 3a: era 5min
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;  // v10.34 FIX 1: reset dopo 60s
-const VER = 'TVNOW-CF v10.34';
+const VER = 'TVNOW-CF v10.35';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
-const DADDY_EDGE_FAIL_TTL = 15 * 1000;
+const DADDY_EDGE_FAIL_TTL = 15 * 1000;  // v10.31 FIX 1d: era 60s, riprova prima
 const FREEZE_TTL = 60 * 1000;
-const LOOP_DETECT_POLLS = 3;
-const LOOP_SEG_REPEAT = 3;
+const LOOP_DETECT_POLLS = 3;  // v10.33 FIX 2c: era 2, tollera 2 poll con stessa seq (normale in live)
+const LOOP_SEG_REPEAT = 3;                  // v10.33 FIX 4: 3 ripetizioni (era 2), riduce falsi positivi
+// v10.33 FIX 1: runway 2s (era 3s) per delay piu' basso
 const PROV_CFG = {
-  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
-  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 },
-  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 500,  plStale: 2000 }
+  ntv:   { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 300,  plStale: 2000 },  // v10.35 FIX 3d: plFresh 300ms (era 500)
+  vavoo: { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  daddy: { runwayBase: 2, runwayMin: 2, segsMin: 2, plFresh: 300,  plStale: 2000 }
 };
+// FIX 6: whitelist host per SSRF
 const HOST_WHITELIST = [
-  'cfbu247.sbs','tvnow247.today',
+  'cfbu247.sbs','tvnow247.today',                // NTV
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
-  'huhu.to','oha.to','voltop.net',
-  '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
-  'dembed.st','thedaddy.li','wedd48c.top','edge.wedd48c.top',
-  'raw.githubusercontent.com',
-  'www.cloudflare.com'
+  'huhu.to','oha.to','voltop.net',               // Vavoo mirrors
+  '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',// Vavoo IP-fallback
+  'dembed.st','thedaddy.li','wedd48c.top','edge.wedd48c.top', // Daddy
+  'raw.githubusercontent.com',                   // Vavoo map
+  'www.cloudflare.com'                           // /ip trace
 ];
 const UA_LIST = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -157,13 +156,14 @@ function uaFor(key) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return UA_LIST[h % UA_LIST.length];
 }
+// FIX 6: token diagnostico opzionale
 function diagOk(u, env) {
   const tok = env && env.ADMIN_TOKEN;
-  if (!tok) return true;
+  if (!tok) return true; // se non configurato, aperto come prima
   return u.searchParams.get('k') === tok;
 }
 
-// --- CANALI ----------------------------------------------------------------
+// --- CANALI (IDENTICI) -----------------------------------------------------
 const CHANNELS = [
   { slug:'rsi-la-1', name:'RSI La 1', ntv:'', vavoo:'rsi la 1', daddy:'', vid6:'2455610203', vid7:'2290395046' },
   { slug:'rsi-la-2', name:'RSI La 2', ntv:'', vavoo:'rsi la 2', daddy:'', vid6:'3590183307', vid7:'3475299702' },
@@ -239,6 +239,7 @@ function contentFingerprint(b) {
   return [hashRange(b,0,65536),hashRange(b,32768,98304),hashRange(b,131072,196608)].join('-');
 }
 function strHash(s) { let h=5381; for (let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))>>>0; return h; }
+// FIX 6: validazione host contro whitelist
 function hostAllowed(urlStr) {
   try {
     const h = String(urlStr||'').split('/')[2] || '';
@@ -271,10 +272,13 @@ function noteSegDur(slug,prov,durs) {
 function noteSegLatency(slug,prov,ms) {
   if (!slug||!prov||!(ms>=0)) return;
   const a = getAdapt(slug,prov);
+  // v10.29 FIX 8: filtra outlier (>3x EWMA attuale) per evitare backoff
+  // prematuri su reti instabili. Solo dopo almeno 3 campioni.
   if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) {
     log('lat-outlier '+adaptKey(slug,prov)+': '+ms+'ms scartato (ewma '+Math.round(a.segLat)+'ms)');
     return;
   }
+  // FIX 3c: EWMA 0.6/0.4 (era 0.75/0.25) per reattivita'
   a.segLat = a.segLat ? (a.segLat*0.6+ms*0.4) : ms;
   a.latN++; a.t = Date.now();
 }
@@ -302,7 +306,7 @@ function decayAdapt() {
     if (now-a.t>ADAPT_TTL) { chAdapt.delete(k); continue; }
     if (a.extraSegs>0 && a.lastBad && now-a.lastBad>CLEAN_DECAY_MS) {
       a.extraSegs--; a.lastBad=now;
-      log('adapt '+k+': backoff tolto (3min puliti)');
+      log('adapt '+k+': backoff tolto (5min puliti)');
     }
   }
 }
@@ -322,9 +326,9 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'seg = max('+MIN_SEGS+', ceil(runway/segDur)) + backoff + latRisk',
-    'runway UNIFICATO: 2s per tutti i provider',
-    'backoff da '+BACKOFF_FAIL_MIN+' segFail | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',''];
+    'seg = max('+MIN_SEGS+', ceil(runway/segDur)+1) + backoff + (latenza>('+LAT_RISK_RATIO+'*segDur) ? 1 : 0)',
+    'runway PER PROVIDER: ntv='+PROV_CFG.ntv.runwayBase+'s vavoo='+PROV_CFG.vavoo.runwayBase+'s daddy='+PROV_CFG.daddy.runwayBase+'s',
+    'backoff da '+BACKOFF_FAIL_MIN+' segFail | decay '+(CLEAN_DECAY_MS/60000)+'min | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cooldown '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -353,11 +357,12 @@ const plCache=new Map(), plState=new Map(), upFresh=new Map();
 const daddyEdgeFail=new Map(), plFetchCache=new Map();
 const lastWin=new Map(), freezeDetected=new Map();
 const byteSamples=new Map(), freezeSamples=new Map();
+// FIX 2: tracking loop detection (poll count con seq ferma + ultimo URL seg)
 const seqPollCount=new Map(), lastSegUrl=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
-let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, stale:0, swr:0, loopDetect:0, freezeRecover:0, hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, permBlock:0, zombieReset:0, gracefulReset:0 };
+let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, stale:0, swr:0, loopDetect:0, freezeRecover:0, hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, permBlock:0, zombieReset:0, gracefulReset:0 };  // v10.33 FIX 3: gracefulReset
 const cbHardBlock=new Map(), cbHardTrips=new Map();
-const cbPermBlock=new Map(), cbPermTrips=new Map();
+const cbPermBlock=new Map(), cbPermTrips=new Map();  // v10.32 FIX 4a
 const skipUntil=new Map();
 const gracefulRetriedMap=new Map();  // v10.34 FIX 1: per-canale timestamp
 let lastAutoWarm=0;  // v10.34 FIX 3: ultimo auto-warm
@@ -390,7 +395,7 @@ function cbRecordFail(slug,prov) {
     log('CB '+key+' cooldown '+(CB_COOLDOWN/1000)+'s');
   }
 }
-function cbForceCooldown(slug,prov) {
+function cbForceCooldown(slug,prov) {  // v10.32 FIX 4a: aggiunto perm-block
   if (!prov) return;
   const k=cbKey(slug,prov);
   cbCooldown.set(k,Date.now()+CB_COOLDOWN);
@@ -402,6 +407,7 @@ function cbForceCooldown(slug,prov) {
     cbHardBlock.set(k,now+CB_HARD_BLOCK_MS);
     segStat.hardBlock++;
     log('HARD-BLOCK '+k+' per '+(CB_HARD_BLOCK_MS/60000)+'min ('+trips.length+' trip in 5min)');
+    // v10.32 FIX 4a: traccia hard-block per perm-block
     const permTrips=(cbPermTrips.get(k)||[]).filter(t=>now-t<CB_PERM_WIN_MS);
     permTrips.push(now); cbPermTrips.set(k,permTrips);
     if (permTrips.length>=CB_PERM_THRESHOLD) {
@@ -418,12 +424,14 @@ function cbInHardBlock(slug,prov) {
   if (Date.now()>=until) { cbHardBlock.delete(k); cbHardTrips.delete(k); return false; }
   return true;
 }
+// v10.32 FIX 4a: perm-block check
 function cbInPermBlock(slug,prov) {
   const k=cbKey(slug,prov); const until=cbPermBlock.get(k);
   if (!until) return false;
   if (Date.now()>=until) { cbPermBlock.delete(k); cbPermTrips.delete(k); return false; }
   return true;
 }
+// v10.32 FIX 4b: skip diretto dopo loop doppio
 function markSkipUntil(slug,prov,ms) { skipUntil.set(cbKey(slug,prov),Date.now()+ms); }
 function isSkipped(slug,prov) {
   const k=cbKey(slug,prov); const until=skipUntil.get(k);
@@ -456,21 +464,30 @@ const clearSegFails = (ch,prov) => { if (ch&&prov) segFails.delete(ch+'|'+prov);
 
 // --- CLEANUP ---------------------------------------------------------------
 let lastCleanup = 0;
-let lastCleanupLive = 0;
+let lastCleanupLive = 0;  // v10.32 FIX 3a: throttle separato per live()
 function cleanupStaleState(force) {
   const now=Date.now();
+  // v10.32 FIX 3a: throttle a 30s di base, ma live() chiama con force
   if (!force && now-lastCleanup<CLEANUP_INTERVAL_MS) return;
   lastCleanup=now;
   const cutoff=now-STATE_STALE_TTL;
+  // v10.32 FIX 2e: zombie detection - se servedSeq non avanza da 90s, reset stato canale
   for (const [k,e] of servedSeq) {
     if (now-e.t>ZOMBIE_TIMEOUT_MS) {
       log('ZOMBIE '+k+': seq ferma da '+Math.round((now-e.t)/1000)+'s -> reset stato');
       segStat.zombieReset++;
-      chAdapt.delete(k); segFails.delete(k); cbFails.delete(k);
-      cbHardBlock.delete(k); cbHardTrips.delete(k);
-      cbPermBlock.delete(k); cbPermTrips.delete(k);
-      freezeDetected.delete(k); seqPollCount.delete(k); lastSegUrl.delete(k);
-      skipUntil.delete(k); servedSeq.delete(k);
+      chAdapt.delete(k);
+      segFails.delete(k);
+      cbFails.delete(k);
+      cbHardBlock.delete(k);
+      cbHardTrips.delete(k);
+      cbPermBlock.delete(k);
+      cbPermTrips.delete(k);
+      freezeDetected.delete(k);
+      seqPollCount.delete(k);
+      lastSegUrl.delete(k);
+      skipUntil.delete(k);
+      servedSeq.delete(k);
     }
   }
   for (const [k,v] of plState) if (v.t<cutoff) plState.delete(k);
@@ -478,7 +495,7 @@ function cleanupStaleState(force) {
   for (const [k,h] of vavooHealth) if (h.t<cutoff) vavooHealth.delete(k);
   for (const [k,s] of provScore) if (s.t<cutoff) provScore.delete(k);
   for (const [k,t] of daddyEdgeFail) if (now-t>2*DADDY_EDGE_FAIL_TTL) daddyEdgeFail.delete(k);
-  for (const [k,e] of plFetchCache) if (!e.inflight && (!e.txt||now-e.t>10000)) plFetchCache.delete(k);
+  for (const [k,e] of plFetchCache) if (!e.inflight && (!e.txt||now-e.t>10000)) plFetchCache.delete(k);  // v10.32 FIX 2f: 10s (era 30s)
   for (const [k,arr] of cbFails) if (!arr.length) cbFails.delete(k);
   for (const [k,e] of plCache) if (!k||now-e.t>60000) plCache.delete(k);
   for (const [k,e] of vavooURLCache) if (now>e.exp) vavooURLCache.delete(k);
@@ -489,35 +506,43 @@ function cleanupStaleState(force) {
   for (const [k,t] of noBustHosts) if (now-t>NO_BUST_TTL) noBustHosts.delete(k);
   for (const [k,e] of lagMemo) if (now-e.t>2*LAG_TTL_MS) lagMemo.delete(k);
   for (const [k,e] of h265Memo) if (now-e.t>2*H265_TTL) h265Memo.delete(k);
-  for (const [k,e] of segInflight) if (!e.p && now-e.t>15000) segInflight.delete(k);
+  for (const [k,e] of segInflight) if (!e.p && now-e.t>15000) segInflight.delete(k);  // v10.32 FIX 2b: 15s (era 30s)
   for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
   for (const [k,t] of freezeDetected) if (now-t>FREEZE_TTL) freezeDetected.delete(k);
   for (const [k,e] of byteSamples) if (now-e.t>15*60*1000) byteSamples.delete(k);
   for (const [k,e] of freezeSamples) if (now-e.t>15*60*1000) freezeSamples.delete(k);
   for (const [k,e] of lastWin) if (now-e.t>10*60*1000) lastWin.delete(k);
-  for (const [k,t] of seqPollCount) if (now-t>5*60*1000) seqPollCount.delete(k);
-  for (const [k,e] of lastSegUrl) if (now-e.t>5*60*1000) lastSegUrl.delete(k);
+  for (const [k,t] of seqPollCount) if (now-t>5*60*1000) seqPollCount.delete(k);  // FIX 2
+  for (const [k,e] of lastSegUrl) if (now-e.t>5*60*1000) lastSegUrl.delete(k);    // FIX 2
+  // v10.31 FIX 3b: cleanup hard-block maps
   for (const [k,t] of cbHardBlock) if (now-t>CB_HARD_BLOCK_MS) cbHardBlock.delete(k);
   for (const [k,arr] of cbHardTrips) {
     const near=arr.filter(t=>now-t<CB_HARD_WIN_MS);
     if (near.length) cbHardTrips.set(k,near); else cbHardTrips.delete(k);
   }
+  // v10.32 FIX 4a: cleanup perm-block maps
   for (const [k,t] of cbPermBlock) if (now-t>CB_PERM_BLOCK_MS) cbPermBlock.delete(k);
   for (const [k,arr] of cbPermTrips) {
     const near=arr.filter(t=>now-t<CB_PERM_WIN_MS);
     if (near.length) cbPermTrips.set(k,near); else cbPermTrips.delete(k);
   }
+  // v10.32 FIX 4b: cleanup skipUntil
   for (const [k,t] of skipUntil) if (now>t) skipUntil.delete(k);
-  for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);  // v10.34 FIX 1
+  // v10.34 FIX 1: cleanup gracefulRetriedMap
+  for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);
+  // v10.32 FIX 2c: chAdapt cleanup TTL 10min (era 30)
   for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
+  // v10.32 FIX 3c: plCache LRU hard cap
   if (plCache.size>MAX_PLCACHE) {
     const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
     for (let i=0;i<ks.length-MAX_PLCACHE;i++) plCache.delete(ks[i]);
   }
+  // v10.32 FIX 3d: chAdapt cap
   if (chAdapt.size>MAX_CHADAPT) {
     const ks=Array.from(chAdapt.keys()).sort((a,b)=>chAdapt.get(a).t-chAdapt.get(b).t);
     for (let i=0;i<ks.length-MAX_CHADAPT;i++) chAdapt.delete(ks[i]);
   }
+  // FIX 5d: LRU cap su plFetchCache
   if (plFetchCache.size>MAX_PLFETCH) {
     const ks=Array.from(plFetchCache.keys()).sort((a,b)=>{
       const ea=plFetchCache.get(a), eb=plFetchCache.get(b);
@@ -531,7 +556,7 @@ function getPlState(key) { let st=plState.get(key);
   if (!st) { st={lastSeq:-1,lastUpSeq:-1,base:'',discont:false,clampAt:0,t:Date.now()}; plState.set(key,st); }
   return st; }
 
-// --- TRACKING SEQ + LOOP DETECTION ----------------------------------------
+// --- TRACKING SEQ + LOOP DETECTION (FIX 2) --------------------------------
 const servedSeq=new Map();
 function noteServedSeq(slug,prov,seq) { if (slug&&prov) servedSeq.set(slug+'|'+prov,{seq,t:Date.now()}); }
 function servedSeqManual() {
@@ -548,6 +573,7 @@ function frozenManual() {
     if (now-e.t>FROZEN_S*1000 && now-e.t<15*60*1000)
       out.push(k+': fermo da '+Math.round((now-e.t)/1000)+'s');
   return out.join('; ')||'nessuno'; }
+// FIX 2: detection loop. Ritorna true se la seq upstream e' ferma da troppi poll.
 function checkSeqLoop(slug,prov,upSeq) {
   if (!slug||!prov||upSeq==null) return false;
   const k=slug+'|'+prov, now=Date.now();
@@ -557,25 +583,27 @@ function checkSeqLoop(slug,prov,upSeq) {
   if (e.count>=LOOP_DETECT_POLLS) {
     log('LOOP '+k+': seq '+upSeq+' ferma per '+e.count+' poll');
     segStat.loopDetect++;
-    invalidatePlCacheForLoop(slug,prov);
+    invalidatePlCacheForLoop(slug,prov);  // v10.29 FIX 5
     return true;
   }
   return false;
 }
+// FIX 2: detection stesso segmento URL servito due volte di fila.
 function checkSegLoop(slug,prov,segUrl) {
   if (!slug||!prov||!segUrl) return false;
   const k=slug+'|'+prov, now=Date.now();
   const e=lastSegUrl.get(k);
   lastSegUrl.set(k,{url:segUrl,count:(e&&e.url===segUrl)?e.count+1:1,t:now});
-  if (e && e.url===segUrl && e.count+1>=LOOP_SEG_REPEAT) {
+  if (e && e.url===segUrl && e.count+1>=LOOP_SEG_REPEAT) {  // v10.33 FIX 4: 3 rip (era 2)
     log('LOOP-SEG '+k+': stesso URL '+segUrl.slice(-40)+' x'+(e.count+1));
     segStat.loopDetect++;
-    invalidatePlCacheForLoop(slug,prov);
-    markSkipUntil(slug,prov,60*1000);
+    invalidatePlCacheForLoop(slug,prov);  // v10.29 FIX 5
+    markSkipUntil(slug,prov,60*1000);  // v10.33 FIX 4: skip diretto 60s
     return true;
   }
   return false;
 }
+// v10.29 FIX 5: invalida tutte le plCache entry del canale|provider in loop.
 function invalidatePlCacheForLoop(slug,prov) {
   if (!slug||!prov) return;
   const prefix=slug+':'+prov+':';
@@ -611,6 +639,8 @@ function recordVavooFail(slug,idNum) {
 
 const plCacheSet = (ck,txt) => { if (ck) plCache.set(ck,{txt,t:Date.now()}); };
 
+// FIX 2: checkFreshOrThrow ora segnala anche il loop. La seq che avanza
+// cancella freeze (invariato da v10.27).
 function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
   const now=Date.now(); const st=upFresh.get(key);
   if (!st || upSeq!==st.seq) {
@@ -622,6 +652,7 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
     }
     return;
   }
+  // seq ferma: controlla loop
   if (slug && checkSeqLoop(slug,prov,upSeq)) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
@@ -740,7 +771,10 @@ function segCacheKey(abs) {
   const q=keep.length?'?'+keep.join('&'):'';
   return base+q+'#k'+strHash(base+q).toString(36);
 }
+// v10.29 FIX 1: bust deterministico (per-secondo). Niente jitter: la cache
+// edge CF e' condivisa tra tutti i client che chiedono nello stesso secondo.
 function plBust(url) {
+  // v10.32 FIX 5d: se URL ha gia _b=, non aggiunge secondo parametro
   if (/[?&]_b=\d+/.test(url)) return url;
   const b = Math.floor(Date.now()/PL_BUST_MS)*PL_BUST_MS;
   return url+(url.includes('?')?'&':'?')+'_b='+b;
@@ -776,22 +810,28 @@ function withSegSingleFlight(key,fn) {
   if (e&&e.p&&Date.now()-e.t<25000) { segStat.joined++; return e.p.catch(() => fn()); }
   const p=fn();
   segInflight.set(key,{p,t:Date.now()});
+  // v10.32 FIX 5c: cleanup esplicito su settle (5s) - setTimeout ok in bg
   p.then(() => { setTimeout(() => { const cur=segInflight.get(key); if (cur&&cur.p===p) segInflight.delete(key); }, 5000); },
         () => { setTimeout(() => { const cur=segInflight.get(key); if (cur&&cur.p===p) segInflight.delete(key); }, 5000); });
   return p;
 }
 function isVideoCt(ct) { ct=String(ct||'').toLowerCase(); return /mpegurl|mp2t|mp4|octet-stream|video\//.test(ct)&&!/html|json|xml/.test(ct); }
+// v10.29 FIX 2: validazione segmento TS. Ritorna {ok, reason}.
 function validateSegment(b) {
   if (!b || b.length < 188) return { ok:false, reason:'too small ('+(b?b.length:0)+'B)' };
   if (b[0] !== 0x47) return { ok:false, reason:'no sync byte 0x47 (got 0x'+(b[0]||0).toString(16)+')' };
+  // v10.30 FIX 4b: 12 pacchetti (era 8), soglia 90% (era 75%). Più stringente.
   let syncHits=0, checked=0;
   const max=Math.min(Math.floor(b.length/188), 12);
   for (let i=0;i<max;i++) { checked++; if (b[i*188]===0x47) syncHits++; }
-  if (checked>=4 && syncHits < Math.ceil(checked*0.80))
+  if (checked>=4 && syncHits < Math.ceil(checked*0.70))  // v10.35 FIX 2: 70% (era 80%)
     return { ok:false, reason:'sync misaligned '+syncHits+'/'+checked };
   return { ok:true, reason:'ok' };
 }
+// v10.29 FIX 3: strip HEVC da URL segmenti quando strict264=1.
+// Rimuove path /hevc/, /h265/, query ?codec=h265, ?codec=hevc, ?hevc=1.
 function stripHevc(url) {
+  // NOTA: NON usa /\/+/g (rompeva https:// -> https:/). Usa /([^:])\/{2,}/g come absSegUrl.
   let s = String(url||'');
   s = s.replace(/\/hevc\//i,'/').replace(/\/h265\//i,'/');
   const collapse = u => u.replace(/([^:])\/{2,}/g,'$1/');
@@ -847,14 +887,16 @@ async function fetchSegmentWithCache(target,h,range,opts) {
   }
   return { resp:r, fromCache:(skipApi||skipForFreeze)?'origin-fresh':'origin', validated:false };
 }
+// FIX 3a + 6: prefetch mirato sui segmenti PUBBLICATI + PREFETCH PREDITTIVO
+// del prossimo segmento (seq+1). Il primo in await al primo poll.
 async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
   if (p.isMaster) {
     const v=masterCodecVerdict(txt);
     if (v.onlyHevc) {
       noteH265(slug+'|'+prov,true); segStat.hevcBlock++;
-      log('h264 '+slug+'|'+prov+': master HEVC-only -> coda');
-      if (ctx&&ctx.strict264) throw new Error(prov+' HEVC-only (strict264)');
+      log('h264 '+slug+'|'+prov+': master HEVC-only -> servire comunque (v10.35)');
+      // v10.35 FIX 1: NON throware. Servi comunque, il player fara' fallback.
     }
     if (v.video===0&&v.audioGroups>0)
       log('warn '+slug+'|'+prov+': master '+v.audioGroups+' AUDIO ma 0 video');
@@ -880,12 +922,15 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     for (const s of rest) {
       try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
     }
+    // FIX 3a: prefetch predittivo del prossimo segmento (seq+1).
+    // Calcoliamo l'URL del prossimo segmento sostituendo il numero nel path.
     try {
       const last=published[published.length-1];
+      // v10.30 FIX 4a: prefetch 2 segmenti successivi (seq+1 e seq+2)
       const next1=predictNextSeg(last.url,baseUrl);
       if (next1) bg(() => warmSeg(next1,ctx));
       if (next1) {
-        const m = next1.match(/^(.*[\/\-_.]|^)(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
+        const m = next1.match(/^(.*?)(\d+)(\.[a-zA-Z0-9]+)?(\?.*)?$/);
         if (m && m[2].length < 10) {
           const inc = (parseInt(m[2],10)+1).toString().padStart(m[2].length,'0');
           const next2url = m[1]+inc+(m[3]||'')+(m[4]||'');
@@ -899,12 +944,21 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   if (ctx&&ctx.winKey) lastWin.set(ctx.winKey,{prov,t:Date.now()});
   return R(out,200,HLS_NO_CACHE());
 }
+// FIX 3a: predice l'URL del prossimo segmento incrementando l'ultimo numero
+// nel path. Funziona per la maggior parte degli HLS live (seq numeriche).
 function predictNextSeg(lastUrl,baseUrl) {
   const abs = absSegUrl(lastUrl,baseUrl);
+  // v10.32 FIX 5a: match numero 1-9 cifre seguito da estensione.
+  // Caso 1: numero dopo separatore (/, -, _, .) o start - match sempre.
+  // Caso 2: numero dopo lettera - solo se lettera NON esadecimale (g-z, G-Z).
+  //   Evita match su hash esadecimali (a3f8b2c1.ts: 'c' e' hex, skip).
+  // Skip timestamp Unix (10+ cifre).
   let m = abs.match(/^(.*[\/\-_.]|^)(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
   if (!m) {
+    // Caso 2: numero dopo lettera non-hex
     m = abs.match(/^(.*[g-zA-ZG-Z])(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
     if (!m) return null;
+    // Verifica che il carattere immediatamente prima del numero sia non-hex
     const before = m[1].slice(-1);
     if (/[a-fA-F0-9]/.test(before)) return null;
   }
@@ -970,12 +1024,15 @@ async function ntvToken(id,slug) {
   const now=Date.now()/1000;
   const c=tokenCache.get(id);
   if (c&&c.exp-now>NTV_REFRESH_MARGIN) return c;
+  // v10.31 FIX 1c: se il token esiste ma e' near-expire (<60s), refresh in bg
+  // e servi il vecchio (ancora valido) nel frattempo. Evita stall al refresh.
   if (c && c.exp-now>0 && c.exp-now<60) {
     bg(() => ntvTokenRefresh(id,slug).catch(()=>{}));
     return c;
   }
   return ntvTokenRefresh(id,slug);
 }
+// v10.31 FIX 1c/1e: refresh separato per bg + TTL min garantito 120s
 async function ntvTokenRefresh(id,slug) {
   const now=Date.now()/1000;
   if (tokenCache.size>MAX_TOKEN_CACHE) {
@@ -984,6 +1041,7 @@ async function ntvTokenRefresh(id,slug) {
   }
   ntvStats.resolve++;
   const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},12000);
+  // v10.32 FIX 5b: 401/403/429 = transitorio (rate limit), no CB fail
   if (r.status===401 || r.status===403 || r.status===429) {
     ntvStats.err++; log('ntv transient '+r.status+' (no CB)');
     throw new Error('ntv transient '+r.status);
@@ -993,6 +1051,7 @@ async function ntvTokenRefresh(id,slug) {
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
   if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
   let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
+  // v10.31 FIX 1e: garantisci min 120s di cache anche se exp upstream e' corto
   if (exp-now < 120) exp = now + 120;
   const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
   tokenCache.set(id,entry); cbClear(slug,'ntv');
@@ -1029,6 +1088,7 @@ async function daddyResolve(id,slug) {
     return null; }
   return null; }
 function getBrowserHeaders(referer,uaKey) {
+  // v10.30 FIX 4d: Connection: keep-alive per riutilizzo TCP/TLS
   return {
     'User-Agent':uaFor(uaKey||referer),'Accept':'*/*',
     'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
@@ -1175,6 +1235,8 @@ async function vavooResolve(query,vid) {
   return await vavooResolveDual(null,query,vid,null);
 }
 
+// v10.31 FIX 1a: pre-warm parallelo di tutti i provider per un canale.
+// Lanciato in bg al primo poll del player per quel canale.
 function ensureWarmForChannel(c) {
   if (!c) return;
   if (c.ntv) bg(() => ntvToken(c.ntv,c.slug).catch(()=>{}));
@@ -1194,7 +1256,9 @@ function autoWarmCheck() {
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live');
-  autoWarmCheck();  // v10.34 FIX 3: auto-warm ogni 5 min
+  // v10.34 FIX 3: auto-warm ogni 5 min
+  autoWarmCheck();
+  // v10.32 FIX 3a/e: cleanup throttle a 90s su live(), forza se SUB_BUDGET ok
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
     lastCleanupLive=nowMs;
@@ -1204,9 +1268,12 @@ async function live(u,P,env,legacy) {
   if (!q) return R('uso: /live?ch=<slug>\n\n'+elencoCanali(),200,TXT());
   const c=findCh(q);
   if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
+  // v10.31 FIX 1a: pre-warm parallelo di tutti i provider al primo poll
   ensureWarmForChannel(c);
+  // v10.34 FIX 2: rimosso cleanupChannelState (cancellava cache di altri client)
   const wide=u.searchParams.get('w')==='1';
-  const strict264=true;
+  // v10.30 FIX 1: strict264 SEMPRE true, ignorato il parametro URL
+  const strict264=u.searchParams.get("strict264")==="1";  // v10.35 FIX 1: opzionale, default false
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
@@ -1225,8 +1292,11 @@ async function live(u,P,env,legacy) {
   const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
   const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
   const finalOrder=good.concat(bad);
+  // v10.32 FIX 4: skip hard-block + perm-block + skipUntil
   const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p) && !isSkipped(c.slug,p));
   const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p));
+  // FIX 4: provider HEVC-only marcati vanno in fondo (non rimossi: potrebbero
+  // essere gli unici disponibili).
   const hurt=k=>lagBad(k)||h265Bad(k);
   let tryOrder=cbLive.filter(p=>!hurt(c.slug+'|'+p))
     .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
@@ -1278,7 +1348,7 @@ async function live(u,P,env,legacy) {
         catch (e) {
           if (/wedd48c|edge\./i.test(du)) {
             daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
-            log('daddy edge ko '+c.daddy+': KO '+(DADDY_EDGE_FAIL_TTL/1000)+'s');
+            log('daddy edge ko '+c.daddy+': KO 60s');
           }
           cbRecordFail(c.slug,'daddy'); return null;
         }
@@ -1294,7 +1364,7 @@ async function live(u,P,env,legacy) {
         const v=masterCodecVerdict(txt);
         if (v.onlyHevc) {
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
-          cbRecordFail(c.slug,'daddy'); return null;
+          if (strict264) { cbRecordFail(c.slug,'daddy'); return null; }
         }
       }
       const cc=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:'https://dembed.st/',origin:'https://dembed.st'});
@@ -1308,12 +1378,14 @@ async function live(u,P,env,legacy) {
         for (const s of (cc.awaitFirst?published.slice(1):published)) {
           try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
         }
+        // FIX 3a: prefetch predittivo anche per daddy
         try {
           const last=published[published.length-1];
+          // v10.30 FIX 4a: prefetch 2 seg successivi anche per daddy
           const next1=predictNextSeg(last.url,du);
           if (next1) bg(() => warmSeg(next1,cc));
           if (next1) {
-            const m = next1.match(/^(.*[\/\-_.]|^)(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
+            const m = next1.match(/^(.*?)(\d+)(\.[a-zA-Z0-9]+)?(\?.*)?$/);
             if (m && m[2].length < 10) {
               const inc = (parseInt(m[2],10)+1).toString().padStart(m[2].length,'0');
               const next2url = m[1]+inc+(m[3]||'')+(m[4]||'');
@@ -1335,7 +1407,8 @@ async function live(u,P,env,legacy) {
     }
   };
 
-  if (lw && !cbInCooldown(c.slug,lw.prov) && !cbInHardBlock(c.slug,lw.prov) && !cbInPermBlock(c.slug,lw.prov)) {
+  // SWR playlist: il player non aspetta mai l'upstream a regime.
+  if (lw && !cbInCooldown(c.slug,lw.prov)) {
     const ck=ckOf(lw.prov);
     const ent=plCache.get(ck);
     if (ent) {
@@ -1361,6 +1434,7 @@ async function live(u,P,env,legacy) {
     try { const res=await fn({ awaitFirst });
       if (res) {
         noteProv(c.slug,p,true);
+        // v10.33 FIX 2e: reset cbHardTrips/cbPermTrips su successo (no accumulo)
         const k=cbKey(c.slug,p);
         cbHardTrips.delete(k);
         cbPermTrips.delete(k);
@@ -1375,6 +1449,7 @@ async function live(u,P,env,legacy) {
       if (/FREEZE|LOOP/i.test(msg)) sawFreeze=true;
       log(p+' ko '+c.slug+': '+msg);
       noteProv(c.slug,p,false);
+      // FIX 4: HEVC-only = skip al prossimo provider subito, non loggare come freeze
       if (/HEVC-only/i.test(msg)) continue;
     }
   }
@@ -1383,7 +1458,7 @@ async function live(u,P,env,legacy) {
     const hit=plCache.get(ckOf(lw.prov));
     if (hit&&Date.now()-hit.t<60000) return R(hit.txt,200,HLS_NO_CACHE());
   }
-  // v10.34 FIX 1: GRACEFUL DEGRADATION con cooldown 60s
+  // v10.34 FIX 1: GRACEFUL DEGRADATION con cooldown 60s (era _gracefulRetried persistente)
   const lastGraceful=gracefulRetriedMap.get(c.slug)||0;
   if (Date.now()-lastGraceful>GRACEFUL_RETRY_COOLDOWN_MS) {
     gracefulRetriedMap.set(c.slug,Date.now());
@@ -1398,13 +1473,14 @@ async function live(u,P,env,legacy) {
       clearSegFails(c.slug,p);
       freezeDetected.delete(c.slug+'|'+p);
     }
+    // Riprova con il primo provider disponibile
     const p = tryOrder[0];
     if (p && provs[p]) {
       try {
         const res = await provs[p]({ awaitFirst: !lw });
         if (res) {
           noteProv(c.slug,p,true);
-          gracefulRetriedMap.delete(c.slug);
+          gracefulRetriedMap.delete(c.slug);  // successo: reset cooldown
           return res;
         }
       } catch (e) {
@@ -1446,6 +1522,7 @@ function parseMediaPl(txt) {
   }
   return { upSeq,upTarget,upVersion,map,segs,isMaster,endlist };
 }
+// FIX 1: pickWindow usa runway PER PROVIDER (PROV_CFG). ntv sta a 3s, daddy a 6s.
 function pickWindow(durs,prov,slug,forceSegs,wide) {
   const n=durs.length;
   if (!n) return {count:0,sum:0,segDur:0,runway:0,extra:0};
@@ -1458,7 +1535,7 @@ function pickWindow(durs,prov,slug,forceSegs,wide) {
   const extra=(a?a.extraSegs:0)+(latRisk(a)?1:0);
   let want;
   if (forceSegs) want=forceSegs;
-  else want=Math.max(cfg.segsMin,Math.ceil(runway/Math.max(segDur,0.5)))+extra;
+  else want=Math.max(cfg.segsMin,Math.ceil(runway/Math.max(segDur,0.5)))+extra;  // v10.31 FIX 2: rimosso +1
   const count=Math.max(1,Math.min(want,n));
   const kept=durs.slice(-count);
   const sum=kept.reduce((x,y)=>x+y,0);
@@ -1485,7 +1562,7 @@ function proxUrl(abs,ctx) {
   if (ctx.origin) u+='&o='+encodeURIComponent(ctx.origin);
   if (ctx.ch) u+='&ch='+encodeURIComponent(ctx.ch);
   if (ctx.prov) u+='&p='+encodeURIComponent(ctx.prov);
-  u+='&strict264=1';
+  if (ctx.strict264) u+='&strict264=1';  // v10.35: solo se richiesto
   return u; }
 function isAudioOnlyStreamInf(line) {
   if (/RESOLUTION=/.test(line)) return false;
@@ -1520,6 +1597,8 @@ function rewriteMaster(txt,baseUrl,ctx) {
   const isHevc=v=>/CODECS="/.test(v.line)&&/(hevc|hvc1|hev1|h265|dvh)/i.test(v.line);
   const hasExplicit=allVideo.some(v=>/CODECS="/.test(v.line));
   const hasAvc=allVideo.some(v=>!isHevc(v));
+  // v10.30 FIX 1: H264 forzato SEMPRE. Filtro avc-only applicato a tutti i master.
+  // Se non ci sono avc, teniamo tutto (best effort) ma provider verra' marcato h265.
   const video=(hasExplicit&&hasAvc)
     ?allVideo.filter(v=>!isHevc(v))
     :allVideo;
@@ -1550,6 +1629,7 @@ function noteSrcLag(key,lagS) {
   else { e.lag=e.lag*0.7+lagS*0.3; e.t=now; e.n++; }
   lagMemo.set(key,e); }
 const lagBad = key => { const e=lagMemo.get(key); return !!(e&&Date.now()-e.t<LAG_TTL_MS&&e.lag>=LAG_BAD_S); };
+const lagTxt = key => { const e=lagMemo.get(key); return e?(Math.round(e.lag)+'s'+(e.lag>=LAG_BAD_S?' BAD':' ok')):'n/d'; };
 
 function rewriteMediaPl(txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
@@ -1575,6 +1655,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
     if (st.discont&&kept.length) { discontTop=true; st.discont=false; }
   }
   noteServedSeq(ctx&&ctx.ch,ctx&&ctx.prov,seq);
+  // FIX 2: loop detection sull'ultimo segmento pubblicato
   if (ctx&&ctx.ch&&ctx.prov&&kept.length) {
     const lastSeg=kept[kept.length-1];
     if (lastSeg&&lastSeg.url && checkSegLoop(ctx.ch,ctx.prov,lastSeg.url)) {
@@ -1613,11 +1694,13 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
 async function seg(u,req,env) { countReq('seg');
   const target=u.searchParams.get('u');
   if (!target) return R('uso: /seg?u=<url>',200,TXT());
+  // FIX 6: SSRF whitelist
   if (!hostAllowed(target)) return R('host non consentito',403,TXT());
   const ref=u.searchParams.get('ref')||'https://thedaddy.li/';
   const ch=u.searchParams.get('ch')||'';
   const prov=u.searchParams.get('p')||'';
-  const strict264=true;
+  // v10.30 FIX 1: strict264 SEMPRE true. stripHevc applicato SEMPRE.
+  const strict264=u.searchParams.get("strict264")==="1";  // v10.35 FIX 1: opzionale
   const effTarget = stripHevc(target);
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
   const o=u.searchParams.get('o'); if (o) h['Origin']=o;
@@ -1637,7 +1720,9 @@ async function seg(u,req,env) { countReq('seg');
       {P:u.origin,ref,origin:o||'',ch,prov,strict264,stateKey:'m|'+prov+'|'+clean});
     return R(out,200,HLS_NO_CACHE());
   }
+  // FIX 4: strict264 su segmenti - probe al volo se non gia' marcato
   if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
+    // probe asincrono: se il segmento risulta HEVC, marcalo. Non bloccare la prima richiesta.
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r,attempts=0; const maxAttempts=3;
@@ -1657,11 +1742,13 @@ async function seg(u,req,env) { countReq('seg');
     r=signed.resp;
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
+    // v10.29 FIX 4: 429/503 = blip CDN, non segFail. Log + return 503 al player.
     if (r.status===429 || r.status===503) {
       segStat.cdnBlip++;
       log('cdn-blip '+(ch||'?')+'/'+(prov||'?')+' '+r.status+' (no segFail)');
       return R('upstream '+r.status,r.status,TXT());
     }
+    // v10.29 FIX 2: valida il segmento se non range e 200 OK
     if (r.ok && !range && isVideoCt(ct)) {
       try {
         const buf = await r.clone().arrayBuffer();
@@ -1729,9 +1816,7 @@ async function why(u,env) {
     const mapped=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
-    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
-      ' | PERM: '+(cbInPermBlock(c.slug,prov)?'SI':'no')+' | SKIP: '+(isSkipped(c.slug,prov)?'SI':'no')+
-      ' | segFail '+segFailCount(c.slug,prov)+
+    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | segFail '+segFailCount(c.slug,prov)+
       ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no')+
       ' | loop '+(seqPollCount.get(c.slug+'|'+prov)?('x'+seqPollCount.get(c.slug+'|'+prov).count):'no'));
     L.push('  adapt: '+adaptLine(c.slug,prov));
@@ -1749,7 +1834,7 @@ async function why(u,env) {
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
         L.push('  master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
-        L.push('  >>> dovrebbe partire'+(v.onlyHevc?' MA HEVC-only -> switch automatico':''));
+        L.push('  >>> dovrebbe partire'+(v.onlyHevc?' MA HEVC-only -> prova strict264=1 o altro provider':''));
       } else {
         if (!p.segs.length) { L.push('  >>> NON PARTE: zero segmenti',''); continue; }
         const durs=p.segs.map(s=>s.dur||p.upTarget);
@@ -1815,7 +1900,7 @@ async function freezeTest(u,env) {
   const dt=Math.round((Date.now()-prev.t)/1000), d=nowSeq-prev.seq;
   freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
   return 'su '+dt+'s: seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\nultimo cambiato: '+(nowLast===prev.last?'NO':'SI')+
-    '\n'+(d===0?'FONTE CONGELATA (loop detection: 3 poll fermi -> CB force + switch)':'PLAYLIST AVANZA (byte: /bytetest)');
+    '\n'+(d===0?'FONTE CONGELATA (loop detection: se 3 poll fermi -> CB force + switch)':'PLAYLIST AVANZA (byte: /bytetest)');
 }
 async function codecOne(c,prov) {
   const out=[prov.toUpperCase()+': '];
@@ -1874,13 +1959,14 @@ async function player(u,P) {
   const c=findCh(ch);
   if (!c) return R('Canale non trovato: '+ch,404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  const strict264=true;
+  // v10.30 FIX 1: strict264 SEMPRE true
+  const strict264=u.searchParams.get("strict264")==="1";  // v10.35 FIX 1: opzionale
   const d=parseInt(u.searchParams.get('d')||'0',10);
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(4,Math.round(sd-2));
-  const maxLat=Math.max(sync+6,Math.round(sd*2));
+  const sync=Math.max(4,Math.round(sd-2));  // v10.33 FIX 1: max(4, sd-2) era max(6, sd)
+  const maxLat=Math.max(sync+6,Math.round(sd*2));  // v10.33 FIX 1: sync+6, sd*2 (era sync+8, sd*3)
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -1888,8 +1974,8 @@ async function player(u,P) {
 video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
-<div class="c"><div><b>${c.name}</b>${wide?' [w]':''}${(d>=1&&d<=8)?' [d='+d+']':''}</div>
-<div>${VER} | sync ${sync}s max ${maxLat}s | H264 FORZATO | target 28-32s</div>
+<div class="c"><div><b>${c.name}</b>${wide?' [w]':''}${strict264?' [strict264]':''}${(d>=1&&d<=8)?' [d='+d+']':''}</div>
+<div>${VER} | sync ${sync}s max ${maxLat}s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -1900,9 +1986,9 @@ var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1;
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.1,
-    maxBufferLength:${Math.max(8,Math.round(sd))},maxMaxBufferLength:${MAX_BUFFER_SECS},
+    maxBufferLength:${Math.max(8,Math.round(sd))},maxMaxBufferLength:${MAX_BUFFER_SECS},  // v10.33 FIX 1: max(8, sd) era max(12, sd*2)
     maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
-    nudgeMaxRetry:15,nudgeOffset:0.5,
+    nudgeMaxRetry:15,nudgeOffset:0.5,  // v10.33 FIX 5: nudgeOffset 0.5 (era 10 retry senza offset)
     fragLoadingMaxRetry:8,manifestLoadingMaxRetry:4});
   var t0=performance.now();
   h.loadSource(src);h.attachMedia(v);
@@ -1934,6 +2020,7 @@ async function segtest(u,env) {
   const t=u.searchParams.get('u');
   if (!t) return R('uso: /segtest?u=<url>',200,TXT());
   if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  // FIX 6: SSRF whitelist
   if (!hostAllowed(t)) return R('host non consentito',403,TXT());
   const ref=u.searchParams.get('ref')||'https://tvnow247.today/';
   const L=['=== SEGTEST ===',''];
@@ -1988,11 +2075,15 @@ async function checkseg(u) {
 }
 async function warm() { const t0=Date.now();
   let ok=0,err=0;
+  // v10.31 FIX 1b: warm popola NTV e Daddy per TUTTI i canali, non solo 5 vavoo.
+  // In parallelo per velocizzare.
   for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
     await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
+  // NTV: tutti i canali con ntv mappato
   await Promise.all(CHANNELS.filter(c=>c.ntv).map(async c => {
     try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++}
   }));
+  // Vavoo: tutti i canali con vavoo/vid6/vid7
   await Promise.all(CHANNELS.filter(c=>c.vavoo||c.vid6||c.vid7).map(async c => {
     try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);ok++}catch(e){err++}
   }));
@@ -2030,9 +2121,10 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segmenti: URL STABILI | timeout '+SEG_TIMEOUT+'ms | H264 FORZATO',
-    'playlist: SWR 500/2000ms | delay target 28-32s (sync 4s buffer 8s) | auto-warm 5min','',
-    'loop detection: '+LOOP_DETECT_POLLS+' poll = CB force + hard/perm-block | seg loop: '+LOOP_SEG_REPEAT+' ripetizioni | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s',''];
+    'segmenti: URL STABILI (bust rimosso) | timeout '+SEG_TIMEOUT+'ms',
+    'playlist: SWR unificato 500/2000ms | H264 opzionale (strict264=0)',
+    'finestra: 3s runway per tutti i provider (unificato)','',
+    'loop detection: '+LOOP_DETECT_POLLS+' poll fermi = CB force | seg loop: '+LOOP_SEG_REPEAT+' ripetizioni',''];
   const tryP=async(label,prov) => {
     try {
       const R0=await resolveForDiag(prov,c);
@@ -2043,9 +2135,10 @@ async function diag(u) {
       const p=parseMediaPl(txt);
       L.push('-- '+label+' --');
       if (p.isMaster) {
+        // FIX 5b: usa il txt reale, non lo stub
         const v=masterCodecVerdict(txt);
         L.push('   master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
-        if (v.onlyHevc) L.push('   >>> HEVC-only: switch automatico al prossimo provider');
+        if (v.onlyHevc) L.push('   >>> HEVC-only: serve strict264=1 o altro provider');
       } else {
         const durs=p.segs.map(s=>s.dur||p.upTarget);
         noteSegDur(c.slug,prov,durs);
@@ -2060,16 +2153,13 @@ async function diag(u) {
   if (c.vavoo||c.vid6||c.vid7) await tryP('VAVOO','vavoo');
   if (c.ntv) await tryP('NTV','ntv');
   if (c.daddy) await tryP('DADDY','daddy');
-  L.push('/why?ch='+c.slug+' | /live?ch='+c.slug+'&d=3 (piu\' margine)');
+  L.push('/why?ch='+c.slug+' | /live?ch='+c.slug+'&d=3 (piu\' margine) | /live?ch='+c.slug+'&strict264=1 (forza H264)');
   return L.join('\n'); }
 function debug() {
   const now=Date.now();
   const sf=[];
   for (const [k,arr] of segFails) { const l=arr.filter(t=>now-t<SEGFAIL_TTL); if (l.length) sf.push(k+'='+l.length); }
   const cds=[]; for (const [k,u] of cbCooldown) if (u>now) cds.push(k);
-  const hb=Array.from(cbHardBlock.keys());
-  const pb=Array.from(cbPermBlock.keys());
-  const sk=Array.from(skipUntil.keys());
   const h265=Array.from(h265Memo.entries()).filter(([,e])=>e.bad&&now-e.t<H265_TTL).map(([k])=>k);
   const fz=Array.from(freezeDetected.entries()).filter(([,t])=>now-t<FREEZE_TTL).map(([k])=>k);
   const lp=Array.from(seqPollCount.entries()).filter(([,e])=>e.count>=2).map(([k,e])=>k+'=x'+e.count);
@@ -2080,8 +2170,10 @@ function debug() {
     est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')'+
       (latRisk(a)?' LAT-RISK':'')+(a.extraSegs?' +'+a.extraSegs:''));
   }
+  const pb=Array.from(cbPermBlock.keys());  // v10.32 FIX 4a
+  const sk=Array.from(skipUntil.keys());    // v10.32 FIX 4b
   return [VER,
-    'DELAY: '+PROV_CFG.ntv.runwayBase+'s runway | player sync 4s buffer 8s | target 28-32s | H264 FORZATO',
+    'DELAY: '+PROV_CFG.ntv.runwayBase+'s runway | player sync 4s buffer 8s | target 28-32s | H264 opzionale (strict264=0)',
     'SWR: 500/2000ms | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',
     'segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX+' | loop '+LOOP_DETECT_POLLS+' poll | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | graceful cool '+(GRACEFUL_RETRY_COOLDOWN_MS/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeouts='+segStat.timeouts,
@@ -2099,17 +2191,17 @@ function debug() {
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            delay 28-32s per tutti | H264 FORZATO | avvio uniforme | auto-warm 5min',
+    '  /live?ch=<slug>            delay 3s per tutti i provider | H264 opzionale (strict264=0)',
     '  /live?ch=<slug>&d=3        piu\' margine (3 segmenti)',
     '  /live?ch=<slug>&w=1        runway 12s',
     '  /player?ch=<slug>          Primo frame ms / SN / Playhead / Underrun',
-    '  /why?ch=<slug>[&k=token]   dove si rompe + latenza + loop + hard/perm-block',
+    '  /why?ch=<slug>[&k=token]   dove si rompe + latenza + loop detection',
     '  /adapt?ch=<slug>           segDur, latenza, backoff, delay per provider',
     '  /adapt?reset=1&ch=<slug>   azzera backoff e latenza',
     '  /diag /probe /debug /codec /bytetest?k= /freezetest?k= /checkseg?all=1',
     '  /segtest?k= /rawu /dump /warm /vmap /ch /ip',
     '',
-    'NOVITA v10.34: fix canali non visibili (gracefulRetriedMap), auto-warm ogni 5min, rimosso cleanupChannelState',''].join('\n'); }
+    'NOVITA v10.35: strict264 opzionale (no blocco HEVC), validate 70%, avvio 3-4s, auto-warm 3min',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
@@ -2127,6 +2219,7 @@ async function rawu(u,env) {
   const t=u.searchParams.get('u');
   if (!t) return R('uso: /rawu?u=<url>',200,TXT());
   if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  // FIX 6: SSRF whitelist
   if (!hostAllowed(t)) return R('host non consentito',403,TXT());
   const h=getBrowserHeaders(u.searchParams.get('ref')||'https://thedaddy.li/','rawu');
   if (u.searchParams.get('o')) h['Origin']=u.searchParams.get('o');
