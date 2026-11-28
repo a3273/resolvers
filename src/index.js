@@ -1,33 +1,18 @@
 // ============================================================================
-// TVNOW-CF v10.36 - AVVIO 3s (no awaitFirst) + NO-BLOCCO (STALE_FACTOR 8, validate 60%)
+// TVNOW-CF v10.37 - v10.35 + FIX ANTI-BLOCCO (awaitFirst mantenuto)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// BASE: v10.35. strict264 opzionale, auto-warm 3min, gracefulRetriedMap: IDENTICI.
+// BASE: v10.35 (che partiva). awaitFirst INTATTO: primo segmento prefetchato
+// in await al primo poll = partenza garantita.
 //
-// FIX 1 - AVVIO 3s (era 6-7s): rimosso awaitFirst blocking
-//   Causa: emitPlaylist faceva 'await warmSeg(first segment)' al primo poll.
-//   Questo bloccava la response /live per 2-4s aspettando il segmento in cache.
-//   Il player non ha bisogno del segmento pre-cachato: lo richiede via /seg
-//   50-200ms dopo, e nel frattempo il bg prefetch lo sta gia' scaricando.
-//   Fix: awaitFirst sempre false. Tutti i prefetch in bg, non bloccanti.
+// FIX ANTI-BLOCCO (solo tolleranza, senza toccare avvio):
+//   1) STALE_FACTOR=8 (era 4): freeze dopo 32s non 16s (no falsi freeze)
+//   2) validateSegment 60% (era 70%): tollera 5 corrotti su 12
+//   3) CB_FAIL_TH=4, CB_COOLDOWN=10s (era 3, 20s): recovery piu' veloce
+//   4) SEGFAIL_MAX=3 (era 2): un fail in piu' tollerato
 //
-// FIX 2 - NO-BLOCCO: STALE_FACTOR=8 (era 4)
-//   Causa: STALE_FACTOR=4 = freeze dopo 16s di seq ferma. In live HLS la seq
-//   puo' restare ferma 15-20s tra un segmento e l'altro. Falso freeze = switch.
-//   Fix: STALE_FACTOR=8 = freeze dopo 32s (era 16s). Tolleranza realistica.
-//
-// FIX 3 - validateSegment soglia 60% (era 70%)
-//   Causa: 4 pacchetti corrotti su 12 (33%) = scarta. Stream live con micro-
-//   corruzioni costanti ma riproducibili vengono scartati troppo spesso.
-//   Fix: 60% = tollera 5 corrotti su 12. Il player HLS.js gestisce il recovery.
-//
-// FIX 4 - CB meno sensibile: CB_FAIL_TH=4 (era 3), CB_COOLDOWN=10s (era 20s)
-//   Causa: 3 fail transitori in 60s = skip 20s. Durante lo switch il player
-//   vede un buco. Fix: 4 fail = skip 10s. Piu' tollerante, recovery piu' veloce.
-//
-// FIX 5 - SEGFAIL_MAX=3 (era 2): un fail in piu' tollerato prima del backoff
-//
-// INVARIATO: 30 canali, delay 28s, strict264 opzionale, SSRF, zombie detection.
+// INVARIATO RISPETTO v10.35: awaitFirst, strict264 opzionale, auto-warm 3min,
+// delay 28s, HEVC non bloccante, gracefulRetriedMap, zombie detection.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 40;
 const subFree = n => SUB_BUDGET >= n;
@@ -88,17 +73,17 @@ const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 20000;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
-const STALE_FACTOR = 8;  // v10.36 FIX 2: era 4 (freeze dopo 32s non 16s)
+const STALE_FACTOR = 8;  // v10.37: era 4 (freeze dopo 32s non 16s)
 const MAX_BUFFER_SECS = 30;
 const SEG_CACHE_TTL = 45;
 const SEG_API_TTL = 60;
-const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;  // v10.36 FIX 5: MAX 3 (era 2)
+const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;  // v10.37: MAX 3 (era 2)
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 const PLAYLIST_FRESH_MS = 500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 10*1000;  // v10.36 FIX 4: 4/60s/10s (era 3/60s/20s)
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 10*1000;  // v10.37: 4/60s/10s (era 3/20s)
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
@@ -117,7 +102,7 @@ const CLEANUP_THROTTLE_LIVE_MS = 90*1000;
 const ZOMBIE_TIMEOUT_MS = 90*1000;
 const AUTO_WARM_INTERVAL_MS = 3*60*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
-const VER = 'TVNOW-CF v10.36';
+const VER = 'TVNOW-CF v10.37';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
@@ -316,8 +301,8 @@ function adaptReport(u) {
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
     'seg = max('+MIN_SEGS+', ceil(runway/segDur)) + backoff + latRisk',
-    'runway UNIFICATO: 2s per tutti i provider',
-    'backoff da '+BACKOFF_FAIL_MIN+' segFail | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',''];
+    'runway UNIFICATO: 2s | STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+    'backoff da '+BACKOFF_FAIL_MIN+' segFail | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -394,16 +379,16 @@ function cbForceCooldown(slug,prov) {
   if (trips.length>=CB_HARD_THRESHOLD) {
     cbHardBlock.set(k,now+CB_HARD_BLOCK_MS);
     segStat.hardBlock++;
-    log('HARD-BLOCK '+k+' per '+(CB_HARD_BLOCK_MS/60000)+'min ('+trips.length+' trip in 5min)');
+    log('HARD-BLOCK '+k+' per '+(CB_HARD_BLOCK_MS/60000)+'min');
     const permTrips=(cbPermTrips.get(k)||[]).filter(t=>now-t<CB_PERM_WIN_MS);
     permTrips.push(now); cbPermTrips.set(k,permTrips);
     if (permTrips.length>=CB_PERM_THRESHOLD) {
       cbPermBlock.set(k,now+CB_PERM_BLOCK_MS);
       segStat.permBlock++;
-      log('PERM-BLOCK '+k+' per '+(CB_PERM_BLOCK_MS/60000)+'min ('+permTrips.length+' hard in 30min)');
+      log('PERM-BLOCK '+k+' per '+(CB_PERM_BLOCK_MS/60000)+'min');
     }
   }
-  log('CB FORCE '+k+' (freeze/loop)');
+  log('CB FORCE '+k);
 }
 function cbInHardBlock(slug,prov) {
   const k=cbKey(slug,prov); const until=cbHardBlock.get(k);
@@ -457,7 +442,7 @@ function cleanupStaleState(force) {
   const cutoff=now-STATE_STALE_TTL;
   for (const [k,e] of servedSeq) {
     if (now-e.t>ZOMBIE_TIMEOUT_MS) {
-      log('ZOMBIE '+k+': seq ferma da '+Math.round((now-e.t)/1000)+'s -> reset stato');
+      log('ZOMBIE '+k+': reset');
       segStat.zombieReset++;
       chAdapt.delete(k); segFails.delete(k); cbFails.delete(k);
       cbHardBlock.delete(k); cbHardTrips.delete(k);
@@ -610,7 +595,7 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
     if (freezeDetected.has(key)) {
       freezeDetected.delete(key);
       segStat.freezeRecover++;
-      log('FREEZE rientrato '+key+': seq '+upSeq+' -> cache riattivata');
+      log('FREEZE rientrato '+key);
     }
     return;
   }
@@ -716,7 +701,7 @@ async function probeH265(slug,prov,absUrl,ctx) {
     if (!r.ok) return;
     const ab=await r.arrayBuffer();
     const codec=tsParseVideoCodec(new Uint8Array(ab.slice(0,131072)));
-    if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; log('h265 '+key+': HEVC -> coda (non bloccante)'); }
+    if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; log('h265 '+key+': HEVC'); }
   } catch (e) {}
 }
 
@@ -779,7 +764,7 @@ function validateSegment(b) {
   let syncHits=0, checked=0;
   const max=Math.min(Math.floor(b.length/188), 12);
   for (let i=0;i<max;i++) { checked++; if (b[i*188]===0x47) syncHits++; }
-  if (checked>=4 && syncHits < Math.ceil(checked*0.60))  // v10.36 FIX 3: 60% (era 70%)
+  if (checked>=4 && syncHits < Math.ceil(checked*0.60))  // v10.37: 60% (era 70%)
     return { ok:false, reason:'sync misaligned '+syncHits+'/'+checked };
   return { ok:true, reason:'ok' };
 }
@@ -837,7 +822,7 @@ async function fetchSegmentWithCache(target,h,range,opts) {
       bg(() => SEGCACHE.put(key,stored));
     } catch (e) {}
   }
-  return { resp:r, fromCache:(skipApi||skipForFreeze)?'origin-fresh':'origin', validated:false };
+  return { resp:r, fromCache:(skipApi||skipForFreeze)?'origin-fresh':'origin' };
 }
 async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
@@ -845,7 +830,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     const v=masterCodecVerdict(txt);
     if (v.onlyHevc) {
       noteH265(slug+'|'+prov,true); segStat.hevcBlock++;
-      log('h264 '+slug+'|'+prov+': master HEVC-only -> servire comunque (v10.35)');
+      log('h264 '+slug+'|'+prov+': master HEVC-only -> servire comunque');
     }
     if (v.video===0&&v.audioGroups>0)
       log('warn '+slug+'|'+prov+': master '+v.audioGroups+' AUDIO ma 0 video');
@@ -863,7 +848,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   if (published.length) {
     const first=published[0];
     const rest=published.slice(1);
-    if (false) {  // v10.36 FIX 1: sempre bg, mai blocking
+    if (ctx&&ctx.awaitFirst) {  // v10.37: MANTENUTO - parte garantita
       try { await warmSeg(absSegUrl(first.url,baseUrl),ctx,true); } catch (e) {}
     } else {
       try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
@@ -976,7 +961,7 @@ async function ntvTokenRefresh(id,slug) {
   ntvStats.resolve++;
   const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},12000);
   if (r.status===401 || r.status===403 || r.status===429) {
-    ntvStats.err++; log('ntv transient '+r.status+' (no CB)');
+    ntvStats.err++; log('ntv transient '+r.status);
     throw new Error('ntv transient '+r.status);
   }
   if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
@@ -1116,7 +1101,7 @@ function noteVavooHostResult(ok) {
   if (ok) { vavooHostFails=0; return; }
   vavooHostFails++;
   if (vavooHostFails>=3&&vavooGoodHost!==VAVOO_HOST_DEFAULT) {
-    log('vavoo host fallito 3x -> reset default');
+    log('vavoo host fallito 3x -> reset');
     vavooGoodHost=VAVOO_HOST_DEFAULT; vavooHostFails=0;
   }
 }
@@ -1177,7 +1162,7 @@ function autoWarmCheck() {
   const now=Date.now();
   if (now-lastAutoWarm<AUTO_WARM_INTERVAL_MS) return;
   lastAutoWarm=now;
-  log('AUTO-WARM: lancio warm() in bg');
+  log('AUTO-WARM');
   bg(() => warm().catch(()=>{}));
 }
 
@@ -1268,7 +1253,7 @@ async function live(u,P,env,legacy) {
         catch (e) {
           if (/wedd48c|edge\./i.test(du)) {
             daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
-            log('daddy edge ko '+c.daddy+': KO '+(DADDY_EDGE_FAIL_TTL/1000)+'s');
+            log('daddy edge ko '+c.daddy);
           }
           cbRecordFail(c.slug,'daddy'); return null;
         }
@@ -1284,7 +1269,6 @@ async function live(u,P,env,legacy) {
         const v=masterCodecVerdict(txt);
         if (v.onlyHevc) {
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
-          cbRecordFail(c.slug,'daddy'); return null;
         }
       }
       const cc=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:'https://dembed.st/',origin:'https://dembed.st'});
@@ -1292,10 +1276,10 @@ async function live(u,P,env,legacy) {
       if (!pchk.isMaster&&pchk.segs.length) {
         const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
         published=pchk.segs.slice(-plan.count);
-        if (false) {  // v10.36 FIX 1: sempre bg
+        if (cc.awaitFirst && published.length) {
           try { await warmSeg(absSegUrl(published[0].url,du),cc,true); } catch (e) {}
         }
-        for (const s of published) {  // v10.36 FIX 1: sempre bg
+        for (const s of (cc.awaitFirst?published.slice(1):published)) {
           try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
         }
         try {
@@ -1352,9 +1336,7 @@ async function live(u,P,env,legacy) {
       if (res) {
         noteProv(c.slug,p,true);
         const k=cbKey(c.slug,p);
-        cbHardTrips.delete(k);
-        cbPermTrips.delete(k);
-        cbHardBlock.delete(k);
+        cbHardTrips.delete(k); cbPermTrips.delete(k); cbHardBlock.delete(k);
         return res;
       }
       lastErr=lastErr||(p+': null');
@@ -1365,7 +1347,6 @@ async function live(u,P,env,legacy) {
       if (/FREEZE|LOOP/i.test(msg)) sawFreeze=true;
       log(p+' ko '+c.slug+': '+msg);
       noteProv(c.slug,p,false);
-      if (/HEVC-only/i.test(msg)) continue;
     }
   }
   for (const p of tryOrder) { cbClear(c.slug,p); clearSegFails(c.slug,p); }
@@ -1377,28 +1358,21 @@ async function live(u,P,env,legacy) {
   if (Date.now()-lastGraceful>GRACEFUL_RETRY_COOLDOWN_MS) {
     gracefulRetriedMap.set(c.slug,Date.now());
     segStat.gracefulReset++;
-    log('GRACEFUL RESET '+c.slug+': tutti provider KO, reset CB e riprova');
+    log('GRACEFUL RESET '+c.slug);
     for (const p of tryOrder) {
       const k=cbKey(c.slug,p);
       cbCooldown.delete(k); cbFails.delete(k);
       cbHardBlock.delete(k); cbHardTrips.delete(k);
       cbPermBlock.delete(k); cbPermTrips.delete(k);
-      skipUntil.delete(k);
-      clearSegFails(c.slug,p);
+      skipUntil.delete(k); clearSegFails(c.slug,p);
       freezeDetected.delete(c.slug+'|'+p);
     }
     const p = tryOrder[0];
     if (p && provs[p]) {
       try {
         const res = await provs[p]({ awaitFirst: !lw });
-        if (res) {
-          noteProv(c.slug,p,true);
-          gracefulRetriedMap.delete(c.slug);
-          return res;
-        }
-      } catch (e) {
-        lastErr = p+': '+(e&&e.message?e.message:String(e));
-      }
+        if (res) { noteProv(c.slug,p,true); gracefulRetriedMap.delete(c.slug); return res; }
+      } catch (e) { lastErr = p+': '+(e&&e.message?e.message:String(e)); }
     }
   }
   return R('ERRORE: provider KO ('+tryOrder.join(' -> ')+') per '+c.name+'. Ultimo: '+lastErr+
@@ -1556,7 +1530,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
       const farBack=(st.lastSeq-seq)>50;
       const clampedTooLong=st.clampAt&&(Date.now()-st.clampAt>30000);
       if (farBack||clampedTooLong) {
-        log('sorgente riavviata '+(ctx&&ctx.ch)+'/'+(ctx&&ctx.prov)+': seq rinumerata');
+        log('sorgente riavviata '+(ctx&&ctx.ch)+'/'+(ctx&&ctx.prov));
         seq=p.upSeq+dropped; st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.discont=true; st.clampAt=0;
       } else { seq=st.lastSeq; st.discont=true; st.clampAt=st.clampAt||Date.now(); }
     } else { st.clampAt=0; }
@@ -1569,7 +1543,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
     if (lastSeg&&lastSeg.url && checkSegLoop(ctx.ch,ctx.prov,lastSeg.url)) {
       freezeDetected.set(ctx.ch+'|'+ctx.prov,Date.now());
       cbForceCooldown(ctx.ch,ctx.prov);
-      throw new Error(ctx.prov+' LOOP-SEG (stesso URL)');
+      throw new Error(ctx.prov+' LOOP-SEG');
     }
   }
   let version=p.upVersion||1;
@@ -1648,7 +1622,7 @@ async function seg(u,req,env) { countReq('seg');
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
     if (r.status===429 || r.status===503) {
       segStat.cdnBlip++;
-      log('cdn-blip '+(ch||'?')+'/'+(prov||'?')+' '+r.status+' (no segFail)');
+      log('cdn-blip '+(ch||'?')+'/'+(prov||'?')+' '+r.status);
       return R('upstream '+r.status,r.status,TXT());
     }
     if (r.ok && !range && isVideoCt(ct)) {
@@ -1719,8 +1693,7 @@ async function why(u,env) {
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
     L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOLDOWN':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
-      ' | PERM: '+(cbInPermBlock(c.slug,prov)?'SI':'no')+' | SKIP: '+(isSkipped(c.slug,prov)?'SI':'no')+
-      ' | segFail '+segFailCount(c.slug,prov)+
+      ' | PERM: '+(cbInPermBlock(c.slug,prov)?'SI':'no')+' | segFail '+segFailCount(c.slug,prov)+
       ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no')+
       ' | loop '+(seqPollCount.get(c.slug+'|'+prov)?('x'+seqPollCount.get(c.slug+'|'+prov).count):'no'));
     L.push('  adapt: '+adaptLine(c.slug,prov));
@@ -1738,12 +1711,11 @@ async function why(u,env) {
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
         L.push('  master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
-        L.push('  >>> dovrebbe partire'+(v.onlyHevc?' MA HEVC-only -> switch automatico':''));
       } else {
         if (!p.segs.length) { L.push('  >>> NON PARTE: zero segmenti',''); continue; }
         const durs=p.segs.map(s=>s.dur||p.upTarget);
         const plan=pickWindow(durs,prov,c.slug,0,false);
-        L.push('  media '+p.segs.length+' seg | servirei '+plan.count+' seg = '+plan.sum.toFixed(1)+'s (runway '+plan.runway+'s)');
+        L.push('  media '+p.segs.length+' seg | servirei '+plan.count+' seg = '+plan.sum.toFixed(1)+'s');
         const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
         const t0=Date.now();
         try {
@@ -1753,8 +1725,7 @@ async function why(u,env) {
           if (rs.ok) {
             const b=new Uint8Array(await rs.arrayBuffer());
             L.push('  size '+b.length+(b[0]===0x47?' codec '+tsParseVideoCodec(b.slice(0,131072)):''));
-            const sd=durs[durs.length-1]||6;
-            if (ms>sd*1000*LAT_RISK_RATIO) L.push('  >>> LATENZA ALTA: '+ms+'ms su segDur '+sd.toFixed(1)+'s: rischio scatti');
+            if (ms>sd*1000*LAT_RISK_RATIO) L.push('  >>> LATENZA ALTA');
             else L.push('  >>> dovrebbe partire fluido');
           } else L.push('  >>> NON PARTE: segmento '+rs.status);
         } catch (e) { L.push('  >>> segmento timeout'); }
@@ -1783,7 +1754,7 @@ async function byteTest(u,env) {
   const fA=contentFingerprint(bA), fB=contentFingerprint(bB);
   byteSamples.set(c.slug+'|'+prov,{same:fA===fB,t:Date.now()});
   return ['=== BYTETEST '+R0.label+' ===','A '+bA.length+'B fp '+fA,'B '+bB.length+'B fp '+fB,'',
-    fA===fB?'BYTE IDENTICI: contenuto congelato al relay':'BYTE DIVERSI: flusso sano (segmenti immutabili)'].join('\n');
+    fA===fB?'BYTE IDENTICI: congelato':'BYTE DIVERSI: sano'].join('\n');
 }
 async function freezeTest(u,env) {
   if (!diagOk(u,env)) return 'token richiesto';
@@ -1799,12 +1770,12 @@ async function freezeTest(u,env) {
   const key=c.slug+'|'+prov, prev=freezeSamples.get(key);
   if (!prev||Date.now()-prev.t>5*60*1000) {
     freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
-    return 'PRIMO CAMPIONE seq '+nowSeq+' | ENDLIST '+(p.endlist?'SI':'no')+'\n>>> richiama tra 30-60s';
+    return 'PRIMO CAMPIONE seq '+nowSeq+'\n>>> richiama tra 30-60s';
   }
   const dt=Math.round((Date.now()-prev.t)/1000), d=nowSeq-prev.seq;
   freezeSamples.set(key,{seq:nowSeq,last:nowLast,t:Date.now()});
-  return 'su '+dt+'s: seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\nultimo cambiato: '+(nowLast===prev.last?'NO':'SI')+
-    '\n'+(d===0?'FONTE CONGELATA (loop detection: 3 poll fermi -> CB force + switch)':'PLAYLIST AVANZA (byte: /bytetest)');
+  return 'su '+dt+'s: seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\n'+
+    (d===0?'FONTE CONGELATA':'PLAYLIST AVANZA');
 }
 async function codecOne(c,prov) {
   const out=[prov.toUpperCase()+': '];
@@ -1817,14 +1788,14 @@ async function codecOne(c,prov) {
     if (!r.ok) { out.push('HTTP '+r.status); return out.join(''); }
     const txt=await r.text(); const p=parseMediaPl(txt);
     if (p.isMaster) { const v=masterCodecVerdict(txt);
-      out.push('master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':'')); return out.join(''); }
+      out.push('master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':'')); return out.join(''); }
     if (!p.segs.length) { out.push('vuota'); return out.join(''); }
     const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
     const hh=Object.assign({},R0.headers); hh['Range']='bytes=0-32767';
     const rs=await fetchT(su+(su.includes('?')?'&':'?')+'_p265=1',{headers:hh},8000);
     if (!rs.ok) { out.push('seg HTTP '+rs.status); return out.join(''); }
     const b=new Uint8Array(await rs.arrayBuffer());
-    out.push('media segDur '+(p.segs[p.segs.length-1].dur||0).toFixed(1)+'s codec '+(b[0]===0x47?tsParseVideoCodec(b.slice(0,131072)):'non-TS'));
+    out.push('segDur '+(p.segs[p.segs.length-1].dur||0).toFixed(1)+'s codec '+(b[0]===0x47?tsParseVideoCodec(b.slice(0,131072)):'non-TS'));
     return out.join('');
   } catch (e) { out.push('ERR'); return out.join(''); }
 }
@@ -1843,7 +1814,7 @@ async function codecScan(u) {
     }
     return L.join('\n');
   }
-  if (!all) return L.concat(['/codec?ch=<slug> | /codec?all=1&page=N (pagine '+Math.ceil(CHANNELS.length/2)+')']).join('\n');
+  if (!all) return L.concat(['/codec?ch=<slug> | /codec?all=1&page=N']).join('\n');
   const per=2, start=(page-1)*per, slice=CHANNELS.slice(start,start+per);
   L.push('pagina '+page+'/'+Math.ceil(CHANNELS.length/per),'');
   for (const c of slice) {
@@ -1877,8 +1848,8 @@ async function player(u,P) {
 video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
-<div class="c"><div><b>${c.name}</b>${wide?' [w]':''}${(d>=1&&d<=8)?' [d='+d+']':''}</div>
-<div>${VER} | sync ${sync}s max ${maxLat}s | target 3-4s avvio | H264 opzionale</div>
+<div class="c"><div><b>${c.name}</b></div>
+<div>${VER} | sync ${sync}s | STALE_FACTOR ${STALE_FACTOR} | validate 60%</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -1948,8 +1919,8 @@ async function checksegOne(source,ch) {
     const r=await fetchPlaylistSmart(R0.url,R0.headers,10000);
     if (!r.ok) return L.concat(['HTTP '+r.status]);
     const txt=await r.text(); const p=parseMediaPl(txt);
-    L.push('seq '+p.upSeq+' | segs '+p.segs.length+' | ENDLIST '+(p.endlist?'SI':'no'));
-    if (p.isMaster) { const v=masterCodecVerdict(txt); L.push('master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':'')); return L; }
+    L.push('seq '+p.upSeq+' | segs '+p.segs.length);
+    if (p.isMaster) { const v=masterCodecVerdict(txt); L.push('master avc '+v.avc+' hevc '+v.hevc); return L; }
     if (!p.segs.length) return L.concat(['nessun segmento']);
     const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
     const t0=Date.now();
@@ -1998,8 +1969,6 @@ async function probe(u) {
     L.push(pv+': '+adaptLine(c.slug,pv));
     const s=servedSeq.get(c.slug+'|'+pv);
     if (s) L.push('   seq '+s.seq+' ('+Math.round((Date.now()-s.t)/1000)+'s fa)');
-    const lp=seqPollCount.get(c.slug+'|'+pv);
-    if (lp) L.push('   loop poll count: '+lp.count);
   }
   L.push('');
   for (const pv of ['ntv','vavoo','daddy']) {
@@ -2019,9 +1988,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segmenti: URL STABILI | timeout '+SEG_TIMEOUT+'ms | H264 opzionale',
-    'playlist: SWR 500/2000ms | delay target 28-32s | avvio 3s (no awaitFirst) | STALE_FACTOR '+STALE_FACTOR,'',
-    'loop: '+LOOP_DETECT_POLLS+' poll | seg loop: '+LOOP_SEG_REPEAT+' rip | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | validate 60% | segFail MAX '+SEGFAIL_MAX,''];
   const tryP=async(label,prov) => {
     try {
       const R0=await resolveForDiag(prov,c);
@@ -2034,13 +2001,11 @@ async function diag(u) {
       if (p.isMaster) {
         const v=masterCodecVerdict(txt);
         L.push('   master avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
-        if (v.onlyHevc) L.push('   >>> HEVC-only: servire comunque (v10.35+)');
       } else {
         const durs=p.segs.map(s=>s.dur||p.upTarget);
         noteSegDur(c.slug,prov,durs);
         const plan=pickWindow(durs,prov,c.slug,0,false);
-        L.push('   fonte '+p.segs.length+' seg | segDur medio '+(durs.reduce((a,b)=>a+b,0)/Math.max(durs.length,1)).toFixed(2)+'s');
-        L.push('   PUBBLICO '+plan.count+' seg = '+plan.sum.toFixed(1)+'s (extra '+plan.extra+', runway '+plan.runway+'s)');
+        L.push('   fonte '+p.segs.length+' seg | PUBBLICO '+plan.count+' seg = '+plan.sum.toFixed(1)+'s');
       }
       L.push('   adapt: '+adaptLine(c.slug,prov));
     } catch(e){ L.push('-- '+label+' --','   ERR '+(e&&e.message)); }
@@ -2049,7 +2014,7 @@ async function diag(u) {
   if (c.vavoo||c.vid6||c.vid7) await tryP('VAVOO','vavoo');
   if (c.ntv) await tryP('NTV','ntv');
   if (c.daddy) await tryP('DADDY','daddy');
-  L.push('/why?ch='+c.slug+' | /live?ch='+c.slug+'&d=3 (piu\' margine)');
+  L.push('/why?ch='+c.slug);
   return L.join('\n'); }
 function debug() {
   const now=Date.now();
@@ -2070,36 +2035,28 @@ function debug() {
       (latRisk(a)?' LAT-RISK':'')+(a.extraSegs?' +'+a.extraSegs:''));
   }
   return [VER,
-    'DELAY: '+PROV_CFG.ntv.runwayBase+'s runway | player sync 4s buffer 8s | target 3-4s avvio | H264 opzionale',
-    'SWR: 500/2000ms | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min | PERM '+CB_PERM_THRESHOLD+'='+(CB_PERM_BLOCK_MS/60000)+'min',
-    'segFail TTL '+(SEGFAIL_TTL/1000)+'s max '+SEGFAIL_MAX+' | loop '+LOOP_DETECT_POLLS+' poll | STALE_FACTOR '+STALE_FACTOR+' | zombie '+(ZOMBIE_TIMEOUT_MS/1000)+'s | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | validate 60%',
+    'STALE_FACTOR '+STALE_FACTOR+' | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s | validate 60% | segFail MAX '+SEGFAIL_MAX,
+    'SWR: '+PROV_CFG.ntv.plFresh+'/'+PROV_CFG.ntv.plStale+'ms | auto-warm '+(AUTO_WARM_INTERVAL_MS/60000)+'min | HARD '+CB_HARD_THRESHOLD+'='+(CB_HARD_BLOCK_MS/60000)+'min',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' join='+segStat.joined+' timeouts='+segStat.timeouts,
     'SWR='+segStat.swr+' | LOOP='+segStat.loopDetect+' (inv '+segStat.loopInvalidate+') | FREEZE='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'SEG corrupt='+segStat.segCorrupt+' | CDN blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | PERM='+segStat.permBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
-    'DELAY PER CANALE: '+(est.sort().join(' | ')||'nessuna misura'),
-    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH+' plCache='+plCache.size+'/'+MAX_PLCACHE+' chAdapt='+chAdapt.size+'/'+MAX_CHADAPT+' graceful='+gracefulRetriedMap.size,
-    'Vavoo host '+vavooGoodHost.replace('https://','')+' (fail '+vavooHostFails+')',
-    'H265 coda: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
-    'LOOP poll: '+(lp.join(', ')||'nessuno'),
+    'DELAY: '+(est.sort().join(' | ')||'nessuna misura'),
+    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plFetch='+plFetchCache.size+'/'+MAX_PLFETCH+' plCache='+plCache.size+'/'+MAX_PLCACHE+' chAdapt='+chAdapt.size+'/'+MAX_CHADAPT,
+    'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'LOOP: '+(lp.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
-    'FREEZE >90s: '+frozenManual(),
-    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno')+' | HARD: '+(hb.join(', ')||'nessuno')+' | PERM: '+(pb.join(', ')||'nessuno')+' | SKIP: '+(sk.join(', ')||'nessuno'),
+    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno')+' | HARD: '+(hb.join(', ')||'nessuno')+' | PERM: '+(pb.join(', ')||'nessuno'),
     'Richieste live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            avvio 3s | delay 28-32s | H264 opzionale | auto-warm 3min',
-    '  /live?ch=<slug>&d=3        piu\' margine (3 segmenti)',
-    '  /live?ch=<slug>&w=1        runway 12s',
-    '  /live?ch=<slug>&strict264=1  forza H264 (se video corrotto)',
-    '  /player?ch=<slug>          Primo frame ms / SN / Playhead / Underrun',
-    '  /why?ch=<slug>[&k=token]   dove si rompe + latenza + loop + hard/perm-block',
-    '  /adapt?ch=<slug>           segDur, latenza, backoff, delay per provider',
-    '  /adapt?reset=1&ch=<slug>   azzera backoff e latenza',
-    '  /diag /probe /debug /codec /bytetest?k= /freezetest?k= /checkseg?all=1',
-    '  /segtest?k= /rawu /dump /warm /vmap /ch /ip',
+    '  /live?ch=<slug>            avvio garantito (awaitFirst) | anti-blocco | H264 opzionale',
+    '  /live?ch=<slug>&strict264=1  forza H264',
+    '  /player?ch=<slug>          player con metriche',
+    '  /why?ch=<slug>             diagnostica per-provider',
+    '  /debug                     stato completo',
     '',
-    'NOVITA v10.36: avvio 3s (no awaitFirst), STALE_FACTOR 8, validate 60%, CB 4/60s/10s, segFail 3',''].join('\n'); }
+    'NOVITA v10.37: anti-blocco (STALE_FACTOR 8, validate 60%, CB 4/10s, segFail 3), awaitFirst mantenuto',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
