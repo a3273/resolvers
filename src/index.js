@@ -2040,24 +2040,28 @@ function R(body,status,headers) {
   if (status===302) delete h['content-type'];
   return new Response(body,{status:status||200,headers:h});
 }
-async function rawu(u, env) {
-const t=u.searchParams.get('u');
-if (!t) return R('uso: /rawu?u=<url>',200, TXT())
-if (!diagok(u, env)) return R('token richiesto',2 if (!hostAllowed(t)) return R('host non consenti const h=getBrowserHeaders(u.searchParams.get('re
-if (u.searchParams.get('o')) h['Origin']=u.searc
-let r; try i
-r=/\.m3u8(\?|$)/i.test(t)?await fetchPlaylists
-: await fetchTt,{headers:h, cf:{cacheTt1:0, ca
-} catch(e){ return R'ERR: '+(e&&e.message), 200,
-let body=''; try{body=await r.text)}catch(e) {bo
-const p=/\.m3u8(\?|$)/i.test(t)?parseMediaPl(bod
-const head=p?('SEQ '+p.upSeq+' | segs '+p.segs.]
-return R'status '+r.status+' | len '+body.lengt
-async function fetchT(url, opt, ms) f const o=Object.assign({},opt||{]);
-if (ms&&typeof AbortController!=='undefined') {
-const ac=new AbortController ();
-const t=setTimeout(()=>{try{ac.abort()}catch(e
-o.signal=ac.signal;
-try { return await fetch(url,o); } finally { c
+async function rawu(u,env) {
+  const t=u.searchParams.get('u');
+  if (!t) return R('uso: /rawu?u=<url>',200,TXT());
+  if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  if (!hostAllowed(t)) return R('host non consentito',403,TXT());
+  const h=getBrowserHeaders(u.searchParams.get('ref')||'https://thedaddy.li/','rawu');
+  if (u.searchParams.get('o')) h['Origin']=u.searchParams.get('o');
+  let r; try {
+    r=/\.m3u8(\?|$)/i.test(t)?await fetchPlaylistSmart(t,h,12000)
+      :await fetchT(t,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},12000);
+  } catch(e){ return R('ERR: '+(e&&e.message),200,TXT()); }
+  let body=''; try{body=await r.text()}catch(e){body='(no body)'}
+  const p=/\.m3u8(\?|$)/i.test(t)?parseMediaPl(body):null;
+  const head=p?('SEQ '+p.upSeq+' | segs '+p.segs.length+'\n\n'):'';
+  return R('status '+r.status+' | len '+body.length+'\n'+head+body.slice(0,3000),200,TXT());
 }
-return fetch(url,o); }
+async function fetchT(url,opt,ms) {
+  const o=Object.assign({},opt||{});
+  if (ms&&typeof AbortController!=='undefined') {
+    const ac=new AbortController();
+    const t=setTimeout(()=>{try{ac.abort()}catch(e){}},ms);
+    o.signal=ac.signal;
+    try { return await fetch(url,o); } finally { clearTimeout(t); }
+  }
+  return fetch(url,o); }
