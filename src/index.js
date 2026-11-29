@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.41 - FIX AUDIO/VIDEO SU BASE v10.40
+// TVNOW-CF v10.42 - FIX AUDIO/VIDEO SU BASE v10.40
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // A) DISCONTINUITY: la condizione era seq<=lastSeq. In HLS meta' dei poll ha
