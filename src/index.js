@@ -98,17 +98,17 @@ const SEG_TIMEOUT = 10000;
 const SEG_BUFFER_MAX = 8 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
-const STALE_FACTOR = 4;
+const STALE_FACTOR = 4;  // v10.46: era 6
 const MAX_BUFFER_SECS = 30;
 const SEG_CACHE_TTL = 120;
 const SEG_API_TTL = 120;
 const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
-const PLAYLIST_FRESH_MS = 1200;
+const PLAYLIST_FRESH_MS = 1200;  // v10.46: era 1500
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
@@ -128,14 +128,14 @@ const ZOMBIE_TIMEOUT_MS = 90*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const AUTO_WARM_INTERVAL_MS = 3*60*1000;
 let lastAutoWarm = 0;
-const PROV_TIMEOUT_MS = 20000;
-const LIVE_DEADLINE_MS = 22000;
+const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s
+const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s
 const CLAMP_RELEASE_MS = 30000;
 const VER = 'TVNOW-CF v10.46';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
-const FREEZE_TTL = 20 * 1000;
+const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s
 const PROV_CFG = {
   ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
@@ -1282,10 +1282,6 @@ async function live(u,P,env,legacy) {
       if (!pchk.isMaster&&pchk.segs.length) {
         checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug);
         noteSegDur(c.slug,'daddy',pchk.segs.map(s=>s.dur||pchk.upTarget));
-              const pchk=parseMediaPl(txt);
-      if (!pchk.isMaster&&pchk.segs.length) {
-        checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug);
-        noteSegDur(c.slug,'daddy',pchk.segs.map(s=>s.dur||pchk.upTarget));
         noteServedSeq(c.slug,'daddy',pchk.upSeq);
       }
       if (pchk.isMaster) {
@@ -1297,7 +1293,6 @@ async function live(u,P,env,legacy) {
       if (!pchk.isMaster&&pchk.segs.length) {
         const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
         published=pchk.segs.slice(-plan.count);
-        // v10.46: awaitFirst sync RIMOSSO (causa scatti). Solo bg warm.
         if (published.length) {
           try { bg(() => warmSeg(absSegUrl(published[0].url,du),cc)); } catch (e) {}
         }
@@ -1323,21 +1318,16 @@ async function live(u,P,env,legacy) {
     }
   };
 
-  // v10.46: SWR solo per modalita' auto. In modalita' esclusiva, se la stanza
-  // e' attiva, serviamo cache del provider della stanza (max 2s, no cache stale).
-  // In modalita' auto, SWR come prima ma con window 2s (era 5s).
   if (lw && !cbInCooldown(c.slug,lw.prov) && !cbInHardBlock(c.slug,lw.prov) && !cbInPermBlock(c.slug,lw.prov) && !freezeDetected.has(c.slug+'|'+lw.prov)) {
     const ck=ckOf(lw.prov);
     const ent=plCache.get(ck);
-    if (ent && Date.now()-ent.t < 2000) {  // v10.46: 2s (era 5s). No cache stale.
+    if (ent && Date.now()-ent.t < 2000) {
       return R(ent.txt,200,HLS_NO_CACHE());
     }
   }
 
   if (!lw && !exclusiveMode) { for (let i=1;i<tryOrder.length;i++) { const pp=tryOrder[i]; if (pp) bg(()=>preWarmProv(pp,c)); } }
 
-  // v10.46: awaitFirst RIMOSSO. Era la causa degli scatti iniziali: il worker
-  // attendeva 2.5s il primo segmento sync prima di rispondere. Ora solo bg warm.
   const awaitFirst = false;
   let lastErr='', sawFreeze=false;
   for (const p of tryOrder) {
@@ -1369,9 +1359,6 @@ async function live(u,P,env,legacy) {
     const hit=plCache.get(ckOf(lw.prov));
     if (hit&&Date.now()-hit.t<60000) return R(hit.txt,200,HLS_NO_CACHE());
   }
-  // v10.46: in modalita' esclusiva, niente graceful retry su altri provider.
-  // Se il provider scelto fallisce, errore chiaro (cosi' l'utente vede che
-  // daddy davvero non parte, non viene "salvato" da vavoo).
   if (exclusiveMode) {
     return R('ERRORE: stanza '+prefList[0].toUpperCase()+' KO per '+c.name+'. Ultimo: '+lastErr+
       '\nProvider esclusivo, nessun cascade. Riprova o cambia provider.'+
@@ -1541,8 +1528,6 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   if (st) {
     if (st.base&&st.base!==baseUrl) { st.base=baseUrl; st.discont=true; }
     else if (!st.base) st.base=baseUrl;
-    // v10.43: RIMOSSO clamp. Se la fonte restart con seq piu' bassa,
-    // serviamo la nuova seq. Il clamp bloccava la playlist indietro -> delay crescente.
     st.clampAt=0;
     st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.t=Date.now();
     if (st.discont&&kept.length) { discontTop=true; st.discont=false; segStat.discont++; }
@@ -1551,7 +1536,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
-  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');  // v10.44: forza player al live edge
+  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
   if (p.map) {
     const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
@@ -1624,7 +1609,6 @@ async function seg(u,req,env) { countReq('seg');
       segStat.cdnBlip++;
       return R('upstream '+r.status,r.status,TXT());
     }
-    // validazione solo sul retry, riusa il buffer gia' letto
     if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
       try {
         const ab = signed.buf || await r.arrayBuffer();
