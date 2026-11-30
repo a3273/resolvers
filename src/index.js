@@ -1,33 +1,16 @@
 // ============================================================================
-// TVNOW-CF v10.49 - DADDY MULTI-SORGENTE + PROVIDER ROOM + DELAY REALE
+// TVNOW-CF v10.48 - DADDY WATCH.PHP RESOLVER
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.49 - Diagnosi sorgenti live (test 26 canali, Nov 2026):
-//    Daddy edge 403 su TUTTI gli id (blocco deliberato a monte, non aggirabile
-//    da worker: le basi altern. non hostano /premiumXXX). NTV: 10/26 OK,
-//    14/26 con API 502 persistente = sorgente spenta a monte. Novita':
-//    memo ntvDown (TTL 10min): i canali con API 502 compaiono come [NTV GIU]
-//    in /ch e nella riga "NTV GIU (502)" in /debug; spariscono da soli
-//    quando la sorgente torna. Nessun cambiamento di delay né routing.
+// v10.48 - Daddy usa watch.php?id=<id> su thedaddy.li/thedaddy.pk/dlive.sx.
+//    L'edge relay edge.wedd48c.top/premium<id>/index.m3u8 e' 403, ma il sito
+//    sorgente thedaddy.li funziona con pattern watch.php -> iframe -> m3u8.
+//    daddyResolveWatch() parsa l'HTML, estrae iframe, cerca m3u8 nel JS.
+//    Fix errore "stanza DADDY KO: daddy: null" del 403 di edge.wedd48c.top.
 //
-// v10.48 - Delay per provider NON uniforme, alla prova dei numeri (/diag, 8 canali):
-//    la finestra pubblicata e' segsMin=2 segmenti DEL PROVIDER: il delay
-//    risultante e' 2 x durata segmento, quindi diverso per provider per
-//    costruzione: NTV ~8s (2x4s, IL PIU' BASSO), Vavoo ~16-28s (2x8-14s:
-//    pavimento fisico della fonte), Daddy KO (edge 403 nei test).
-//    Corretti i testi "segsMin 6" (era la config reale 2: misure confuse).
-//    Minimo assoluto sperimentale: /live?ch=<slug>&d=1 (1 segmento: NTV ~4s,
-//    ma buffer < 1 segmento = rischio micro-scatti: NON per uso quotidiano).
-//
-// v10.47 - Daddy multi-sorgente: daddyResolve prova edge.wedd48c.top,
-//    dembed.st, thedaddy.li in sequenza. Tieni il primo che risponde 200.
-//    Cosi' se un edge e' 403, gli altri subentrano automaticamente.
-//    Fix errore "stanza DADDY KO per Sky Sport Uno: daddy: null".
-//
-// EREDITA DA v10.46: ProviderRoom (stanza esclusiva per provider), awaitFirst
-//    RIMOSSO, STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
-// EREDITA DA v10.45: timeout 10s token / 8s playlist, prefList strettamente
-// rispettato, CB reset su cold-start, SWR cache, provider indipendenti.
+// EREDITA DA v10.47: multi-sorgente edge relay.
+// EREDITA DA v10.46: ProviderRoom (stanza esclusiva), awaitFirst RIMOSSO,
+//    STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
 // EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 60;
@@ -144,15 +127,22 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.49';
-// v10.47: DADDY multi-sorgente. L'edge principale (edge.wedd48c.top) spesso
-//    ritorna 403. Ora daddyResolve prova piu' mirror in sequenza e tiene il
-//    primo che risponde 200. Aggiunto anche NTV fallback URL.
+const VER = 'TVNOW-CF v10.48';
+// v10.48: DADDY usa watch.php?id=<id> su thedaddy.li/thedaddy.pk (pattern reale).
+//    L'edge relay edge.wedd48c.top/premium<id>/index.m3u8 e' 403, ma il sito
+//    sorgente thedaddy.li funziona con watch.php -> iframe -> m3u8.
+//    Aggiunto daddyResolveWatch() che parsa l'HTML e estrae l'm3u8.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
   'https://dembed.st',
-  'https://thedaddy.li'
+  'https://thedaddy.li',
+  'https://thedaddy.pk'
+];
+const DADDY_WATCH_BASES = [
+  'https://thedaddy.li',
+  'https://thedaddy.pk',
+  'https://dlive.sx'
 ];
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
@@ -169,7 +159,7 @@ const HOST_WHITELIST = [
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
   'huhu.to','oha.to','voltop.net',
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
-  'dembed.st','thedaddy.li','wedd48c.top','edge.wedd48c.top',
+  'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
 ];
@@ -243,12 +233,9 @@ function findCh(q) {
   return BY_KEY.get(k) || null;
 }
 function elencoCanali() {
-  const now=Date.now();
   const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>'];
-  for (const c of CHANNELS) {
-    const downNtv = c.ntv && ntvDown.has(c.ntv) && (now-(ntvDown.get(c.ntv)||0)<NTV_DOWN_TTL);
-    L.push('  '+c.slug.padEnd(24)+' ntv='+String(c.ntv||'-').padEnd(4)+' vavoo='+(c.vavoo||'-').padEnd(18)+' daddy='+(c.daddy||'-').padEnd(4)+(downNtv?' [NTV GIU]':''));
-  }
+  for (const c of CHANNELS)
+    L.push('  '+c.slug.padEnd(24)+' ntv='+String(c.ntv||'-').padEnd(4)+' vavoo='+(c.vavoo||'-').padEnd(18)+' daddy='+(c.daddy||'-').padEnd(4));
   return L.join('\n'); }
 function stripBust(url) {
   const s = String(url); const qi = s.indexOf('?');
@@ -349,7 +336,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'segsMin 2 (delay = 2 seg x durata provider: NTV ~8s, VAVOO ~16-28s) | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -372,10 +359,6 @@ function adaptReport(u) {
 
 // --- STATO GLOBALE ---------------------------------------------------------
 const tokenCache=new Map(), daddyCache=new Map(), vavooURLCache=new Map();
-// v10.49: memo canali NTV giu' (API 502 = sorgente spenta). TTL 10min: quando
-// la sorgente torna, sparisce da /ch e /debug da solo.
-const ntvDown=new Map();
-const NTV_DOWN_TTL=10*60*1000;
 const vavooHealth=new Map(), segFails=new Map();
 const cbFails=new Map(), cbCooldown=new Map();
 const plCache=new Map(), plState=new Map(), upFresh=new Map();
@@ -587,7 +570,6 @@ function cleanupStaleState(force) {
   for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
   // v10.47: cleanup daddyEdgeWorking
   for (const [k,t] of daddyEdgeWorking) if (now-t>DADDY_WORKING_TTL) daddyEdgeWorking.delete(k);
-  for (const [k,t] of ntvDown) if (now-t>NTV_DOWN_TTL) ntvDown.delete(k);   // v10.49
   if (plCache.size>MAX_PLCACHE) {
     const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
     for (let i=0;i<ks.length-MAX_PLCACHE;i++) plCache.delete(ks[i]);
@@ -1034,12 +1016,7 @@ async function ntvTokenRefresh(id,slug) {
   if (r.status===401 || r.status===403 || r.status===429) {
     ntvStats.err++; throw new Error('ntv transient '+r.status);
   }
-  if (!r.ok) {
-    ntvStats.err++; cbRecordFail(slug,'ntv');
-    if (r.status===502||r.status===503||r.status===404) ntvDown.set(String(id),Date.now());  // v10.49
-    throw new Error('ntv api '+r.status);
-  }
-  ntvDown.delete(String(id));  // v10.49: sorgente tornata
+  if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
   const j=await r.json().catch(() => null);
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
   if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
@@ -1063,9 +1040,67 @@ async function ntvPlaylist(id,slug) {
 }
 
 // --- PROVIDER DADDY --------------------------------------------------------
-// v10.47: multi-sorgente. Prova ogni base in DADDY_EDGE_BASES, tiene il primo
-// che risponde 200 alla playlist. Cachea il base funzionante per 5 min.
+// v10.48: due strategie di resolve:
+//  1) Edge relay: edge.wedd48c.top/premium<id>/index.m3u8 (diretto, backward compat)
+//  2) Watch.php: thedaddy.li/watch.php?id=<id> -> parsa iframe -> m3u8
+// Prova prima l'edge (piu' veloce se funziona), poi watch.php su piu' mirror.
 const DADDY_WORKING_TTL = 5 * 60 * 1000;
+
+// v10.48: risolve watch.php -> iframe -> m3u8
+async function daddyResolveWatch(id, slug) {
+  const h = getBrowserHeaders('https://thedaddy.li/', (slug||'')+'|daddy');
+  for (const base of DADDY_WATCH_BASES) {
+    const watchUrl = base + '/watch.php?id=' + id;
+    try {
+      const r = await fetchT(watchUrl, {headers: h, cf: {cacheTtl: 0, cacheEverything: false}}, 6000);
+      if (!r.ok) { log('daddy watch '+base+' HTTP '+r.status); continue; }
+      const html = await r.text();
+      // Cerca iframe src (player servers)
+      const iframeMatches = html.match(/<iframe[^>]+src=["']([^"']+)["']/gi) || [];
+      const iframes = iframeMatches
+        .map(m => (m.match(/src=["']([^"']+)["']/i)||[])[1])
+        .filter(src => src && !src.includes('google') && !src.includes('facebook') && !src.includes('twitter'));
+      if (!iframes.length) { log('daddy watch '+base+' nessun iframe'); continue; }
+      // Prova ogni iframe (max 3)
+      for (const iframeSrc of iframes.slice(0, 3)) {
+        let absIframe = iframeSrc;
+        if (iframeSrc.startsWith('//')) absIframe = 'https:' + iframeSrc;
+        else if (iframeSrc.startsWith('/')) absIframe = base + iframeSrc;
+        else if (!/^https?:/.test(iframeSrc)) continue;
+        try {
+          const ir = await fetchT(absIframe, {headers: h, cf: {cacheTtl: 0, cacheEverything: false}}, 5000);
+          if (!ir.ok) continue;
+          const iframeHtml = await ir.text();
+          // Cerca m3u8 nel JS: source, file, hls, stream
+          const m3u8Match = iframeHtml.match(/(?:source|file|src|hls|stream|url)["'\s:=]+["'](https?:[^"']+\.m3u8[^"']*)["']/i);
+          if (m3u8Match && m3u8Match[1]) {
+            log('daddy watch '+base+' iframe OK -> '+m3u8Match[1].slice(0,80));
+            return m3u8Match[1];
+          }
+          // Cerca anche pattern eval/atob con m3u8
+          const evalMatch = iframeHtml.match(/atob\(["']([A-Za-z0-9+/=]+)["']\)/);
+          if (evalMatch) {
+            try {
+              const decoded = atob(evalMatch[1]);
+              if (decoded.includes('.m3u8')) {
+                const m3u8 = (decoded.match(/https?:[^"'\s]+\.m3u8[^"'\s]*/)||[])[0];
+                if (m3u8) return m3u8;
+              }
+            } catch (e) {}
+          }
+        } catch (e) {}
+      }
+      // Se nessun iframe ha dato m3u8, prova a cercare m3u8 direttamente nell'HTML della pagina watch
+      const directM3u8 = html.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/);
+      if (directM3u8) return directM3u8[0];
+    } catch (e) {
+      log('daddy watch '+base+' err: '+(e&&e.message));
+      continue;
+    }
+  }
+  return null;
+}
+
 async function daddyResolve(id,slug) {
   if (!id) return null; const now=Date.now();
   const cached=daddyCache.get(id);
@@ -1077,36 +1112,37 @@ async function daddyResolve(id,slug) {
   if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
     const failedAt=daddyEdgeFail.get(String(id))||0;
     if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
-    // v10.47: ordina i base per preferenza (working prima)
+    // Strategia 1: edge relay (backward compat, piu' veloce)
     const bases = DADDY_EDGE_BASES.slice().sort((a,b) => {
       const wa = daddyEdgeWorking.get(a)||0;
       const wb = daddyEdgeWorking.get(b)||0;
-      return wb - wa;  // working piu' recente prima
+      return wb - wa;
     });
     const h = getBrowserHeaders('https://dembed.st/', (slug||'')+'|daddy');
     for (const base of bases) {
       const eu = base + '/premium' + id + '/index.m3u8';
       try {
-        // HEAD-like: fetch veloce per testare
         const r = await fetchT(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
         if (r.status === 200) {
-          daddyEdgeWorking.set(base, now);
-          daddyCache.set(id,{url:eu,exp:now+DADDY_TTL});
-          return eu;
-        }
-        // 403/401 = base bloccato, prova il prossimo
-        if (r.status === 403 || r.status === 401 || r.status === 429) {
-          log('daddy base '+base+' HTTP '+r.status+' per id '+id+', provo prossimo');
+          // Verifica che sia davvero un m3u8, non HTML 404
+          const ct = r.headers.get('content-type')||'';
+          if (/mpegurl|mp2t|octet-stream|video\//.test(ct) || /x-mpegurl/.test(ct)) {
+            daddyEdgeWorking.set(base, now);
+            daddyCache.set(id,{url:eu,exp:now+DADDY_TTL});
+            return eu;
+          }
+          // Se e' HTML, non e' un m3u8 valido
           continue;
         }
-        // 404 = path sbagliato su questo base, prova prossimo
-        if (r.status === 404) continue;
-        // altri status (5xx): prova prossimo
+        if (r.status === 403 || r.status === 401 || r.status === 429 || r.status === 404) continue;
         continue;
-      } catch (e) {
-        log('daddy base '+base+' err: '+(e&&e.message));
-        continue;
-      }
+      } catch (e) { continue; }
+    }
+    // Strategia 2: watch.php -> iframe -> m3u8 (v10.48)
+    const watchM3u8 = await daddyResolveWatch(id, slug);
+    if (watchM3u8) {
+      daddyCache.set(id,{url:watchM3u8,exp:now+Math.min(DADDY_TTL, 2*60*1000)});  // cache piu' corta per watch
+      return watchM3u8;
     }
     // Tutti i base hanno fallito
     daddyEdgeFail.set(String(id), now);
@@ -2098,7 +2134,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segsMin 2 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -2145,7 +2181,7 @@ function debug() {
   }
   return [VER,
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s | cache '+SEG_CACHE_TTL+'s',
-    'segsMin 2 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+    'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
@@ -2153,16 +2189,13 @@ function debug() {
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
-    'NTV GIU (502, sorgente spenta): '+(Array.from(ntvDown.entries()).filter(([,t])=>now-t<NTV_DOWN_TTL).map(([id])=>{
-      const c=CHANNELS.find(x=>x.ntv===id); return (c?c.slug:'id'+id);
-    }).join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            segsMin 2 (delay minimo per provider: NTV ~8s, Vavoo ~16-28s)',
+    '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
     '  /live?ch=<slug>&strict264=1  forza H264',
     '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>             tempi playlist e segmento + validazione',
@@ -2170,7 +2203,7 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.47: Daddy multi-sorgente (edge.wedd48c.top + dembed.st + thedaddy.li), ProviderRoom, awaitFirst RIMOSSO, STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s',''].join('\n'); }
+    'v10.48: Daddy watch.php resolver (thedaddy.li/thedaddy.pk/dlive.sx), fallback edge relay, ProviderRoom, awaitFirst RIMOSSO, STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
