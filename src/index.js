@@ -1,6 +1,19 @@
 // ============================================================================
-// TVNOW-CF v10.49 - DADDY DLHD RESOLVER COMPLETO
+// TVNOW-CF v10.50 - DADDY: FLUSSO DIRETTO + BUDGET SUBREQUEST
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.50 - Test live 30 nov: la catena v10.49 moriva per "Too many
+//    subrequests" (limite Cloudflare 50/invocazione: 3 basi x 2 pagine x 8
+//    strategie x iframe annidati). Inoltre le pagine embed/player sono
+//    ingombrate dal blob pubblicitario Adcash (~660KB,
+//    window['ZpQw9XkLmN8c3vR3']: solo ads, NON contiene lo stream).
+//    Fix: (1) budget fetch esplicito per la catena daddy; (2) nuovo flusso
+//    DIRETTO senza parsing delle pagine: JWT da newkso.ru/premiumtv/
+//    daddyhd.php?id= -> server_lookup -> playlist mono (server_key +
+//    pattern proxy/hls su domini noti); (3) blob ads rimosso prima del
+//    parsing; (4) /rawu con offset e nuovo /grep (regex con contesto) per
+//    la diagnostica delle pagine; (5) whitelist estesa ai domini stream
+//    DLHD attuali (newkso.ru, hitsplay.fun, dvalna.ru, ecc).
 //
 // v10.49 - Daddy: catena DLHD completa su thedaddy.pk (embed/stream-<id>.php ->
 //    iframe thatframe -> estrattori multipli: m3u8 diretta, data-config JSON,
@@ -23,7 +36,7 @@
 //    STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
 // EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
 // ============================================================================
-let MODULE_CTX = null; let SUB_BUDGET = 60;
+let MODULE_CTX = null; let SUB_BUDGET = 60; let DADDY_FETCHES = 0;  // v10.50: budget subrequest daddy
 const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); } catch (e) {} };
@@ -35,7 +48,7 @@ function withTimeout(p, ms, label) {
 
 export default { async fetch(req, env, ctx) {
     MODULE_CTX = ctx || null;
-    SUB_BUDGET = 60;
+    SUB_BUDGET = 60; DADDY_FETCHES = 0;
     const u = new URL(req.url);
     const P = u.origin; const path = u.pathname;
     if (path === '/' || path === '/player') heartbeat();
@@ -60,6 +73,7 @@ export default { async fetch(req, env, ctx) {
         case '/vavoo': return await live(u, P, env, 'vavoo');
         case '/daddy': return await live(u, P, env, 'daddy');
         case '/seg':   return await seg(u, req, env);
+        case '/grep':  return await grepEp(u, env);
         case '/player': return await player(u, P);
         case '/warm':  return await warm();
         case '/rawu':  return await rawu(u, env);
@@ -137,10 +151,9 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.49';
-// v10.49: catena DLHD completa (vedi commento in testa). Basi attive:
-//    thedaddy.pk (vivo, verificato 30 nov 2026); thedaddy.li e dlive.sx rimasti
-//    in lista come mirror di riserva (oggi morti).
+const VER = 'TVNOW-CF v10.50';
+// v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
+//    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -150,13 +163,20 @@ const DADDY_EDGE_BASES = [
 ];
 const DADDY_WATCH_BASES = [
   'https://thedaddy.pk',
-  'https://thedaddy.li',
-  'https://dlive.sx'
+  'https://thedaddy.li'
 ];
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
 const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
+// v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
+const DADDY_FETCH_MAX = 38;  // sotto il limite Cloudflare di 50 subrequest/invocazione
+const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
+const DADDY_JWT_REF = 'https://dlstreams.top/';
+const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
+const DADDY_STREAM_REF = 'https://www.newkso.ru/';
+const DADDY_STREAM_DOMAINS = ['newkso.ru', 'enviromentalanimal.horse', 'soyspace.cyou'];
+const DADDY_KNOWN_SERVERS = ['ddy6', 'zeko', 'wind', 'dokko1', 'nfs', 'wiki', 'x4'];
 const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
@@ -172,6 +192,7 @@ const HOST_WHITELIST = [
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'iosplayer.ru','ilovetoplay.xyz',
+  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
 ];
@@ -755,7 +776,8 @@ async function probeH265(slug,prov,absUrl,ctx) {
     const ref=(ctx&&ctx.ref)||'https://thedaddy.li/';
     const h=getBrowserHeaders(ref,slug+'|'+prov);
     const o=ctx&&ctx.origin; if (o) h['Origin']=o;
-    if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+    if (/newkso|ksohls/i.test(absUrl)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+    else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
     h['Range']='bytes=0-32767';
     const r=await fetchT(absUrl+(absUrl.includes('?')?'&':'?')+'_p265=1',{headers:h},7000);
     if (!r.ok) return;
@@ -961,7 +983,8 @@ async function warmSeg(abs,ctx,force) {
   const ch=(ctx&&ctx.ch)||'', prov=(ctx&&ctx.prov)||'';
   const h=getBrowserHeaders(ref,ch+'|'+prov);
   const o=ctx&&ctx.origin; if (o) h['Origin']=o;
-  if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+  if (/newkso|ksohls/i.test(abs)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+  else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
   try {
     await withSegSingleFlight(segCacheKey(abs)+'|r1',
       () => fetchSegmentWithCache(abs,h,null,{ch,prov,timeoutMs:SEG_TIMEOUT}));
@@ -1062,6 +1085,17 @@ async function ntvPlaylist(id,slug) {
 //     VERIFICATA (risponde #EXTM3U) prima di essere usata.
 //  2) Edge relay edge.wedd48c.top/premium<id>/index.m3u8 (fallback storico).
 const DADDY_WORKING_TTL = 5 * 60 * 1000;
+// v10.50: budget subrequest esplicito (Cloudflare: max 50 fetch/invocazione).
+// La catena v10.49 bruciava il budget con pagine shell e iframe pubblicitari.
+function fetchD(url,opt,ms) {
+  if (DADDY_FETCHES >= DADDY_FETCH_MAX) throw new Error('daddy: budget subrequest esaurito');
+  DADDY_FETCHES++;
+  return fetchT(url,opt,ms); }
+// v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
+function dlhdCleanHtml(html) {
+  return String(html)
+    .replace(/window\[['"][A-Za-z0-9]{8,24}['"]\]\s*=\s*['"][^'"]{500,}['"]/g, '')
+    .replace(/<script[^>]*>[^<]*aclib\.run[^<]*<\/script>/gi, ''); }
 const dlhdOriginOf = u => { const m=String(u||'').match(/^https?:\/\/[^/]+/); return m?m[0]:''; };
 function dlhdAbsUrl(src,base) {
   if (src.startsWith('//')) return 'https:'+src;
@@ -1074,7 +1108,9 @@ function dlhdIframes(html) {
   for (const m of String(html).matchAll(/<iframe[^>]*>/gi)) {
     const tag=m[0];
     const src=(tag.match(/src=["']([^"']+)["']/i)||[])[1];
-    if (!src||/google|facebook|twitter|histats|doubleclick/i.test(src)) continue;
+    if (!src) continue;
+    // v10.50: filtra gli iframe pubblicitari (bruciano subrequest)
+    if (/google|facebook|twitter|histats|doubleclick|adcash|aclib|googlesyndication|amazon-adsystem|criteo|outbrain|taboola|scorecard|adnxs|rubicon|pubmatic|openx|smartadserver|adservice|propellerads|adsterra|popads|zedo|recaptcha|\/ads\/|\bad\b/i.test(src)) continue;
     const fid=(tag.match(/id=["']([^"']+)["']/i)||[])[1]||'';
     const fcls=(tag.match(/class=["']([^"']+)["']/i)||[])[1]||'';
     out.push({src,fid,fcls});
@@ -1117,7 +1153,7 @@ function xorDecodeScript(html) {
 }
 async function dlhdVerify(url,h) {
   try {
-    const r=await fetchT(url,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},6000);
+    const r=await fetchD(url,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},6000);
     if (!r.ok) return null;
     const t=await r.text();
     return t.includes('#EXTM3U')?t:null;
@@ -1127,7 +1163,7 @@ async function dlhdTokenMint(edge,channelSlug,ticket,embOrigin) {
   try {
     let tu=edge.replace(/\/$/,'')+'/api/playlist-token?slug='+encodeURIComponent(channelSlug);
     if (ticket) tu+='&tk='+encodeURIComponent(ticket);
-    const r=await fetchT(tu,{headers:{'User-Agent':uaFor('daddy'),'Accept':'*/*','Origin':embOrigin,'Referer':embOrigin+'/'}},6000);
+    const r=await fetchD(tu,{headers:{'User-Agent':uaFor('daddy'),'Accept':'*/*','Origin':embOrigin,'Referer':embOrigin+'/'}},6000);
     if (!r.ok) return null;
     const t=await r.text();
     let tk=null;
@@ -1136,6 +1172,7 @@ async function dlhdTokenMint(edge,channelSlug,ticket,embOrigin) {
   } catch (e) { return null; }
 }
 async function dlhdChain(html,pageUrl,id,depth) {
+  html=dlhdCleanHtml(html);  // v10.50: via il blob ads prima di tutto
   const embOrigin=dlhdOriginOf(pageUrl);
   const hp=() => getBrowserHeaders(pageUrl,(id||'')+'|daddy');
   const wref={ref:pageUrl,origin:embOrigin};
@@ -1144,7 +1181,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
   if (dc) {
     try {
       const cu=dlhdAbsUrl(dc[1],pageUrl);
-      const cr=await fetchT(cu,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},6000);
+      const cr=await fetchD(cu,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},6000);
       if (cr.ok) {
         const cj=await cr.json().catch(() => null);
         const srcs=(cj&&Array.isArray(cj.sources))?cj.sources:[];
@@ -1190,7 +1227,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
       try {
         const tu=dlhdAbsUrl(link[1].replace(/\\\//g,'/'),pageUrl);
         const token=tu.split('?')[0].replace(/\/+$/,'').split('/').pop();
-        const tr=await fetchT(tu,{headers:hp()},6000);
+        const tr=await fetchD(tu,{headers:hp()},6000);
         if (tr.ok) {
           const b=new Uint8Array(await tr.arrayBuffer());
           if (b.length>2&&token) {
@@ -1226,7 +1263,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
     if (/premiumtv/i.test(abs)) {
       try {
         const parent=abs.split('/premiumtv')[0];
-        const lr=await fetchT(parent+'/server_lookup.php?channel_id='+id,{headers:hp()},6000);
+        const lr=await fetchD(parent+'/server_lookup.php?channel_id='+id,{headers:hp()},6000);
         if (lr.ok) {
           const j=await lr.json().catch(() => null);
           const sk=j&&(j.server_key||j.key);
@@ -1246,7 +1283,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
       const abs=dlhdAbsUrl(f.src,pageUrl);
       if (!/^https?:/i.test(abs)) continue;
       try {
-        const ir=await fetchT(abs,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        const ir=await fetchD(abs,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},7000);
         if (!ir.ok) continue;
         const ihtml=await ir.text();
         const w=await dlhdChain(ihtml,abs,id,depth-1);
@@ -1260,7 +1297,7 @@ async function daddyResolveWatch(id, slug) {
     const pages=[base+'/embed/stream-'+id+'.php', base+'/watch.php?id='+id];
     for (const pageUrl of pages) {
       try {
-        const r=await fetchT(pageUrl,{headers:getBrowserHeaders(pageUrl,(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        const r=await fetchD(pageUrl,{headers:getBrowserHeaders(pageUrl,(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
         if (!r.ok) { log('daddy pagina '+base+' HTTP '+r.status); continue; }
         const html=await r.text();
         const w=await dlhdChain(html,pageUrl,id,2);
@@ -1268,6 +1305,45 @@ async function daddyResolveWatch(id, slug) {
       } catch (e) { log('daddy '+base+' err: '+(e&&e.message)); }
     }
   }
+  return null; }
+
+// v10.50: flusso DIRETTO senza parsing delle pagine (dal reverse di flyx, mag 2026):
+// JWT su newkso.ru/premiumtv/daddyhd.php?id= -> server_lookup -> playlist mono.
+// 3-5 subrequest invece di decine; se newkso e' morto fallisce in 2 fetch.
+async function daddyResolveDirect(id, slug) {
+  if (!id || !/^\d+$/.test(String(id))) return null;
+  const sk2 = (slug || '') + '|daddy';
+  const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
+  if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
+  const jh = await jr.text();
+  const jm = jh.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+  if (!jm) { log('daddy-direct: JWT non trovato'); return null; }
+  const jwt = jm[0];
+  let exp = Date.now() + 30 * 60 * 1000;
+  try {
+    const pb = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pj = JSON.parse(atob(pb + '='.repeat((4 - pb.length % 4) % 4)));
+    if (pj && pj.exp) exp = Math.max(Date.now() + 60000, Math.min(pj.exp * 1000 - 45000, Date.now() + 6 * 3600 * 1000));
+  } catch (e) {}
+  let sk = null;
+  try {
+    const lr = await fetchD(DADDY_LOOKUP_URL + '?channel_id=premium' + id, { headers: getBrowserHeaders(DADDY_STREAM_REF, sk2) }, 7000);
+    if (lr.ok) { const lj = await lr.json().catch(() => null); sk = lj && (lj.server_key || lj.key); }
+  } catch (e) {}
+  const servers = (sk ? [sk] : []).concat(DADDY_KNOWN_SERVERS.filter(s => !sk || s !== sk)).slice(0, 3);
+  const dom0 = DADDY_STREAM_DOMAINS[0];
+  const hh = getBrowserHeaders(DADDY_STREAM_REF, sk2);
+  for (const sv of servers) {
+    for (const bu of ['https://chevy.' + dom0 + '/proxy/' + sv + '/premium' + id + '/mono.css',
+                      'https://' + sv + '.' + dom0 + '/hls/premium' + id + '/mono.m3u8']) {
+      const t1 = await dlhdVerify(bu, hh);
+      if (t1) {
+        log('daddy-direct ' + id + ' OK ' + sv + ' (' + (t1.includes('#EXT-X-KEY') ? 'con KEY' : 'plain') + ')');
+        return { url: bu, ref: DADDY_STREAM_REF, origin: DADDY_STREAM_REF.replace(/\/$/, ''), exp };
+      }
+    }
+  }
+  log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
   return null; }
 
 async function daddyResolve(id,slug,noWatch) {
@@ -1278,8 +1354,13 @@ async function daddyResolve(id,slug,noWatch) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
-  // v10.49: catena DLHD completa PRIMA dell'edge (l'edge oggi e' 403)
-  if (!noWatch) {
+  // v10.50: flusso diretto PRIMA di tutto (economico, senza parsing)
+  const dd = await daddyResolveDirect(id, slug).catch(() => null);
+  if (dd) {
+    daddyCache.set(id,{url:dd.url,ref:dd.ref,origin:dd.origin,exp:dd.exp});
+    return dd.url; }
+  // v10.49: catena DLHD completa, ma solo se il budget lo consente
+  if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 12) {
     const w=await daddyResolveWatch(id,slug);
     if (w) {
       const eS=(w.url.match(/[?&]e=(\d+)/)||[])[1];
@@ -1301,7 +1382,7 @@ async function daddyResolve(id,slug,noWatch) {
     for (const base of bases) {
       const eu = base + '/premium' + id + '/index.m3u8';
       try {
-        const r = await fetchT(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
+        const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
         if (r.status === 200) {
           // Verifica che sia davvero un m3u8, non HTML 404
           const ct = r.headers.get('content-type')||'';
@@ -1882,7 +1963,8 @@ async function seg(u,req,env) { countReq('seg');
   if (rangeParam) h['Range']=rangeParam;
   else if (playerRange) h['Range']=playerRange;
   const range=h['Range']||null;
-  if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+  if (/newkso|ksohls/i.test(effTarget)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+  else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
   if (/\.m3u8(\?|$)/i.test(effTarget)) {
     const clean=stripBust(effTarget);
     let txt;
@@ -2373,9 +2455,9 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.49: Daddy = catena DLHD completa su thedaddy.pk (embed/watch -> iframe ->',
-    '  server_lookup -> mono.m3u8, 8 strategie con verifica #EXTM3U), edge relay',
-    '  solo come fallback. ProviderRoom, SWR 2s, CB cool 3s, FREEZE_TTL 20s.',''].join('\n'); }
+    'v10.50: Daddy = flusso DIRETTO (JWT newkso -> server_lookup -> playlist mono)',
+    '  con budget subrequest; catena pagine thedaddy.pk solo come riserva;',
+    '  blob ads Adcash rimosso prima del parsing; /grep e /rawu?off= per diag.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
@@ -2408,7 +2490,35 @@ async function rawu(u,env) {
   let body=''; try{body=await r.text()}catch(e){body='(no body)'}
   const p=/\.m3u8(\?|$)/i.test(t)?parseMediaPl(body):null;
   const head=p?('SEQ '+p.upSeq+' | segs '+p.segs.length+'\n\n'):'';
-  return R('status '+r.status+' | len '+body.length+'\n'+head+body.slice(0,3000),200,TXT());
+  const off=Math.max(0,parseInt(u.searchParams.get('off')||'0',10)||0);
+  const lim=Math.min(20000,Math.max(100,parseInt(u.searchParams.get('l')||'3000',10)||3000));
+  return R('status '+r.status+' | len '+body.length+' | offset '+off+'\n'+head+body.slice(off,off+lim),200,TXT());
+}
+// v10.50: /grep?u=<url>&pat=<regex>&ref=&o=&n= : cerca pattern nel corpo della
+// pagina e restituisce i match con contesto (indispensabile per le pagine DLHD)
+async function grepEp(u,env) {
+  if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  const t=u.searchParams.get('u');
+  const pat=u.searchParams.get('pat')||'';
+  if (!t||!pat) return R('uso: /grep?u=<url>&pat=<regex>&ref=<referer>',200,TXT());
+  if (!hostAllowed(t)) return R('host non consentito',403,TXT());
+  const h=getBrowserHeaders(u.searchParams.get('ref')||'https://thedaddy.pk/','grep');
+  if (u.searchParams.get('o')) h['Origin']=u.searchParams.get('o');
+  let body; try {
+    const r=await fetchT(t,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},15000);
+    if (!r.ok) return R('status '+r.status,200,TXT());
+    body=await r.text();
+  } catch(e){ return R('ERR: '+(e&&e.message),200,TXT()); }
+  if (u.searchParams.get('strip')!=='0') body=dlhdCleanHtml(body);
+  let re; try { re=new RegExp(pat,'gi'); } catch(e){ return R('regex non valida',200,TXT()); }
+  const nMax=Math.min(60,Math.max(1,parseInt(u.searchParams.get('n')||'20',10)||20));
+  const outL=[]; let m; let n=0;
+  while ((m=re.exec(body))!==null && n<nMax) {
+    const at=m.index;
+    outL.push('@'+at+': '+body.slice(Math.max(0,at-50),at+180).replace(/\s+/g,' '));
+    n++; if (!m[0].length) re.lastIndex++;
+  }
+  return R('len '+body.length+' | match '+outL.length+'\n\n'+outL.join('\n\n'),200,TXT());
 }
 async function fetchT(url,opt,ms) {
   const o=Object.assign({},opt||{});
