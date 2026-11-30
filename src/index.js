@@ -1,6 +1,15 @@
 // ============================================================================
-// TVNOW-CF v10.47 - DADDY MULTI-SORGENTE + PROVIDER ROOM
+// TVNOW-CF v10.48 - DADDY MULTI-SORGENTE + PROVIDER ROOM + DELAY REALE
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.48 - Delay per provider NON uniforme, alla prova dei numeri (/diag, 8 canali):
+//    la finestra pubblicata e' segsMin=2 segmenti DEL PROVIDER: il delay
+//    risultante e' 2 x durata segmento, quindi diverso per provider per
+//    costruzione: NTV ~8s (2x4s, IL PIU' BASSO), Vavoo ~16-28s (2x8-14s:
+//    pavimento fisico della fonte), Daddy KO (edge 403 nei test).
+//    Corretti i testi "segsMin 6" (era la config reale 2: misure confuse).
+//    Minimo assoluto sperimentale: /live?ch=<slug>&d=1 (1 segmento: NTV ~4s,
+//    ma buffer < 1 segmento = rischio micro-scatti: NON per uso quotidiano).
 //
 // v10.47 - Daddy multi-sorgente: daddyResolve prova edge.wedd48c.top,
 //    dembed.st, thedaddy.li in sequenza. Tieni il primo che risponde 200.
@@ -127,7 +136,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.47';
+const VER = 'TVNOW-CF v10.48';
 // v10.47: DADDY multi-sorgente. L'edge principale (edge.wedd48c.top) spesso
 //    ritorna 403. Ora daddyResolve prova piu' mirror in sequenza e tiene il
 //    primo che risponde 200. Aggiunto anche NTV fallback URL.
@@ -329,7 +338,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'segsMin 2 (delay = 2 seg x durata provider: NTV ~8s, VAVOO ~16-28s) | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -2068,7 +2077,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'segsMin 2 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -2115,7 +2124,7 @@ function debug() {
   }
   return [VER,
     'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s | cache '+SEG_CACHE_TTL+'s',
-    'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+    'segsMin 2 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
@@ -2129,7 +2138,7 @@ function debug() {
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 function uso(P) { return [VER,'',
-    '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
+    '  /live?ch=<slug>            segsMin 2 (delay minimo per provider: NTV ~8s, Vavoo ~16-28s)',
     '  /live?ch=<slug>&strict264=1  forza H264',
     '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>             tempi playlist e segmento + validazione',
