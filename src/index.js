@@ -1,6 +1,14 @@
 // ============================================================================
-// TVNOW-CF v10.48 - DADDY MULTI-SORGENTE + PROVIDER ROOM + DELAY REALE
+// TVNOW-CF v10.49 - DADDY MULTI-SORGENTE + PROVIDER ROOM + DELAY REALE
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.49 - Diagnosi sorgenti live (test 26 canali, Nov 2026):
+//    Daddy edge 403 su TUTTI gli id (blocco deliberato a monte, non aggirabile
+//    da worker: le basi altern. non hostano /premiumXXX). NTV: 10/26 OK,
+//    14/26 con API 502 persistente = sorgente spenta a monte. Novita':
+//    memo ntvDown (TTL 10min): i canali con API 502 compaiono come [NTV GIU]
+//    in /ch e nella riga "NTV GIU (502)" in /debug; spariscono da soli
+//    quando la sorgente torna. Nessun cambiamento di delay né routing.
 //
 // v10.48 - Delay per provider NON uniforme, alla prova dei numeri (/diag, 8 canali):
 //    la finestra pubblicata e' segsMin=2 segmenti DEL PROVIDER: il delay
@@ -136,7 +144,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.48';
+const VER = 'TVNOW-CF v10.49';
 // v10.47: DADDY multi-sorgente. L'edge principale (edge.wedd48c.top) spesso
 //    ritorna 403. Ora daddyResolve prova piu' mirror in sequenza e tiene il
 //    primo che risponde 200. Aggiunto anche NTV fallback URL.
@@ -235,9 +243,12 @@ function findCh(q) {
   return BY_KEY.get(k) || null;
 }
 function elencoCanali() {
+  const now=Date.now();
   const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>'];
-  for (const c of CHANNELS)
-    L.push('  '+c.slug.padEnd(24)+' ntv='+String(c.ntv||'-').padEnd(4)+' vavoo='+(c.vavoo||'-').padEnd(18)+' daddy='+(c.daddy||'-').padEnd(4));
+  for (const c of CHANNELS) {
+    const downNtv = c.ntv && ntvDown.has(c.ntv) && (now-(ntvDown.get(c.ntv)||0)<NTV_DOWN_TTL);
+    L.push('  '+c.slug.padEnd(24)+' ntv='+String(c.ntv||'-').padEnd(4)+' vavoo='+(c.vavoo||'-').padEnd(18)+' daddy='+(c.daddy||'-').padEnd(4)+(downNtv?' [NTV GIU]':''));
+  }
   return L.join('\n'); }
 function stripBust(url) {
   const s = String(url); const qi = s.indexOf('?');
@@ -361,6 +372,10 @@ function adaptReport(u) {
 
 // --- STATO GLOBALE ---------------------------------------------------------
 const tokenCache=new Map(), daddyCache=new Map(), vavooURLCache=new Map();
+// v10.49: memo canali NTV giu' (API 502 = sorgente spenta). TTL 10min: quando
+// la sorgente torna, sparisce da /ch e /debug da solo.
+const ntvDown=new Map();
+const NTV_DOWN_TTL=10*60*1000;
 const vavooHealth=new Map(), segFails=new Map();
 const cbFails=new Map(), cbCooldown=new Map();
 const plCache=new Map(), plState=new Map(), upFresh=new Map();
@@ -572,6 +587,7 @@ function cleanupStaleState(force) {
   for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
   // v10.47: cleanup daddyEdgeWorking
   for (const [k,t] of daddyEdgeWorking) if (now-t>DADDY_WORKING_TTL) daddyEdgeWorking.delete(k);
+  for (const [k,t] of ntvDown) if (now-t>NTV_DOWN_TTL) ntvDown.delete(k);   // v10.49
   if (plCache.size>MAX_PLCACHE) {
     const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
     for (let i=0;i<ks.length-MAX_PLCACHE;i++) plCache.delete(ks[i]);
@@ -1018,7 +1034,12 @@ async function ntvTokenRefresh(id,slug) {
   if (r.status===401 || r.status===403 || r.status===429) {
     ntvStats.err++; throw new Error('ntv transient '+r.status);
   }
-  if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
+  if (!r.ok) {
+    ntvStats.err++; cbRecordFail(slug,'ntv');
+    if (r.status===502||r.status===503||r.status===404) ntvDown.set(String(id),Date.now());  // v10.49
+    throw new Error('ntv api '+r.status);
+  }
+  ntvDown.delete(String(id));  // v10.49: sorgente tornata
   const j=await r.json().catch(() => null);
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
   if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
@@ -2132,6 +2153,9 @@ function debug() {
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'NTV GIU (502, sorgente spenta): '+(Array.from(ntvDown.entries()).filter(([,t])=>now-t<NTV_DOWN_TTL).map(([id])=>{
+      const c=CHANNELS.find(x=>x.ntv===id); return (c?c.slug:'id'+id);
+    }).join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
