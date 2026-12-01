@@ -1,6 +1,18 @@
 // ============================================================================
-// TVNOW-CF v10.53 - DADDY: FALLBACK PROFILO FETCH + MASTER IN CHIARO + CHAIN
+// TVNOW-CF v10.54 - DADDY: BUDGET REALE + DEDUPE PROVIDER
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.54 - Test live v10.53: i 3 fix funzionano (player raggiunto col
+//    profilo fetch, master "const SRC" estratto), ma la catena di fallback
+//    su 3 player che puntano allo stesso edge morto (dembed.st ->
+//    edge.wedd48c.top 403) ha esaurito i subrequest VERI di Cloudflare
+//    ("Too many subrequests", limite 50/invocazione): SUB_BUDGET partiva a
+//    60 (sopra il limite), fetchD contava solo i fetch daddy (38) e il warm
+//    concorrente aggiunge fetch fuori dal contatore. Fix: SUB_BUDGET 45,
+//    DADDY_FETCH_MAX 30, fetchD blocca anche con SUB_BUDGET basso; i player
+//    dello stesso provider morto vengono saltati (memo per resolve); la
+//    catena di fallback sui player premiumtv parte solo se la pagina
+//    contiene marker di catena (data-config/_econfig/loadStreamUrl).
 //
 // v10.53 - Test live v10.52 (1 dic): l'enumerazione dei player funziona
 //    (watch.php 200, 7 data-url, iframe estratti), ma: (1) dembed.st/
@@ -69,7 +81,7 @@
 //    STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
 // EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
 // ============================================================================
-let MODULE_CTX = null; let SUB_BUDGET = 60; let DADDY_FETCHES = 0;  // v10.50: budget subrequest daddy
+let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.54: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); } catch (e) {} };
@@ -81,7 +93,7 @@ function withTimeout(p, ms, label) {
 
 export default { async fetch(req, env, ctx) {
     MODULE_CTX = ctx || null;
-    SUB_BUDGET = 60; DADDY_FETCHES = 0;
+    SUB_BUDGET = 45; DADDY_FETCHES = 0;
     const u = new URL(req.url);
     const P = u.origin; const path = u.pathname;
     if (path === '/' || path === '/player') heartbeat();
@@ -184,7 +196,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.53';
+const VER = 'TVNOW-CF v10.54';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -203,7 +215,7 @@ const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
 const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
 // v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
-const DADDY_FETCH_MAX = 38;  // sotto il limite Cloudflare di 50 subrequest/invocazione
+const DADDY_FETCH_MAX = 30;  // v10.54: il warm e gli altri provider consumano il resto dei 50 subrequest CF
 const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
 const DADDY_JWT_REF = 'https://dlstreams.top/';
 const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
@@ -1121,8 +1133,9 @@ const DADDY_WORKING_TTL = 5 * 60 * 1000;
 // v10.50: budget subrequest esplicito (Cloudflare: max 50 fetch/invocazione).
 // La catena v10.49 bruciava il budget con pagine shell e iframe pubblicitari.
 function fetchD(url,opt,ms) {
-  if (DADDY_FETCHES >= DADDY_FETCH_MAX) throw new Error('daddy: budget subrequest esaurito');
-  DADDY_FETCHES++;
+  // v10.54: blocca anche se il budget TOTALE dell'invocazione e' quasi esaurito
+  if (DADDY_FETCHES >= DADDY_FETCH_MAX || SUB_BUDGET < 10) throw new Error('daddy: budget subrequest esaurito');
+  DADDY_FETCHES++; SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
   return fetchT(url,opt,ms); }
 // v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
 function dlhdCleanHtml(html) {
@@ -1363,6 +1376,7 @@ function extractMasterFromPlayer(html) {
 async function daddyPlayersResolve(id, slug) {
   const sk2 = (slug || '') + '|daddy';
   const navRef = b => getNavHeaders(b + '/', sk2);
+  const deadProv = new Set();  // v10.54: provider gia' falliti in questo resolve, non bruciare budget
   for (const base of DADDY_WATCH_BASES.slice(0, 2)) {
     let players = [];
     try {
@@ -1385,6 +1399,8 @@ async function daddyPlayersResolve(id, slug) {
         if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
         if (pm) {
           const po = dlhdOriginOf(pm) + '/';
+          if (deadProv.has(po)) continue;  // v10.54: stesso provider gia' morto poco fa
+          deadProv.add(po);
           let r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
           if (!r2.ok && r2.status === 403) {
             // v10.53: dembed.st accetta il profilo fetch ma 403 col profilo navigate
@@ -1404,9 +1420,12 @@ async function daddyPlayersResolve(id, slug) {
             }
             log('daddy-players master HTTP ' + r3.status + ' su ' + dlhdOriginOf(mu));
           }
-          // v10.53: master morto o assente -> catena completa sulla pagina player
-          const w2 = await dlhdChain(h2, pm, id, 1);
-          if (w2) { log('daddy-players ' + id + ' OK chain ' + dlhdOriginOf(w2.url)); return w2; }
+          // v10.54: catena completa solo con marker reali di catena (su dembed
+          // l'unica via e' l'edge, morto: non bruciare 8+ fetch a vuoto)
+          if (/data-config|_econfig|loadStreamUrl|window\._/.test(h2)) {
+            const w2 = await dlhdChain(h2, pm, id, 1);
+            if (w2) { log('daddy-players ' + id + ' OK chain ' + dlhdOriginOf(w2.url)); return w2; }
+          }
           if (!mu) log('daddy-players: nessun master in ' + dlhdOriginOf(pm));
           continue;
         }
@@ -2581,9 +2600,11 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.53: Daddy = fallback profilo fetch() sul 403 del player, master in',
-    '  chiaro (const SRC) oltre al base64, catena completa se il master non',
-    '  verifica; v10.52: watch.php -> 7 player (provider che ruotano), header',
+    'v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy, fetchD',
+    '  blocca anche sul budget totale), player dello stesso provider morto',
+    '  saltati, catena di fallback solo con marker reali; v10.53: fallback',
+    '  profilo fetch() sul 403 del player, master in chiaro (const SRC);',
+    '  v10.52: watch.php -> 7 player (provider che ruotano), header',
     '  da navigazione per le pagine, budget subrequest, blob ads rimosso;',
     '  /grep e /rawu?off= per diag.',''].join('\n'); }
 
