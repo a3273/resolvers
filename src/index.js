@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.55 - RICERCA: ENDPOINT /test PER I NUOVI PROVIDER
+// TVNOW-CF v10.56 - RICERCA: ENDPOINT /test PER I NUOVI PROVIDER
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
