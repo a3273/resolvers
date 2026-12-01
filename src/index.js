@@ -1,6 +1,20 @@
 // ============================================================================
-// TVNOW-CF v10.54 - DADDY: BUDGET REALE + DEDUPE PROVIDER
+// TVNOW-CF v10.55 - RICERCA: ENDPOINT /test PER I NUOVI PROVIDER
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
+//    invariato. Aggiunto endpoint diagnostico /test?name=<p>&ch=<canale>
+//    che esegue la catena COMPLETA di risoluzione dei candidati nuovi
+//    trovati nella ricerca (quarta ondata) e stampa ogni step:
+//    matchora (search API + play API con polling ready/url),
+//    mediahosting (cc3/cc1.screenistream.xyz:8080 token fisso),
+//    freeshot (popcdn.day/go.php -> iframe -> index.fmp4.m3u8),
+//    timstreams (catalogo API -> embed -> XOR o meta tu/tk -> ticket),
+//    famelack (Eurosport 1/2 IT diretti), damitv (solo ricerca canale su
+//    ondemand.st/papi/matches/all: i canali /c/ sono rest TikTok e NON
+//    sono servibili direttamente dal worker). Output testo, VERDETTO
+//    finale basato sulla presenza di una playlist valida (#EXTM3U).
+//    Gated da diagOk come /diag e /grep.
 //
 // v10.54 - Test live v10.53: i 3 fix funzionano (player raggiunto col
 //    profilo fetch, master "const SRC" estratto), ma la catena di fallback
@@ -132,6 +146,7 @@ export default { async fetch(req, env, ctx) {
         case '/codec':      return R(await codecScan(u), 200, TXT());
         case '/adapt':      return R(adaptReport(u), 200, TXT());
         case '/diag':  return R(await diag(u), 200, TXT());
+        case '/test':  return R(await testEp(u, env), 200, TXT());
         case '/debug': return R(debug(), 200, TXT());
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
@@ -196,7 +211,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.54';
+const VER = 'TVNOW-CF v10.55';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -2599,8 +2614,12 @@ function uso(P) { return [VER,'',
     '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
+    '  /test?name=<p>&ch=<c>      catena completa di risoluzione dei candidati',
+    '                             nuovi (matchora, mediahosting, freeshot,',
+    '                             timstreams, famelack, damitv); k= se token',
     '',
-    'v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy, fetchD',
+    'v10.55: endpoint /test per i provider candidati della ricerca (nessun',
+    '  cambio a /live: Vavoo primario, Daddy invariato); v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy, fetchD',
     '  blocca anche sul budget totale), player dello stesso provider morto',
     '  saltati, catena di fallback solo con marker reali; v10.53: fallback',
     '  profilo fetch() sul 403 del player, master in chiaro (const SRC);',
@@ -2678,3 +2697,174 @@ async function fetchT(url,opt,ms) {
     try { return await fetch(url,o); } finally { clearTimeout(t); }
   }
   return fetch(url,o); }
+
+// ============================================================================
+// v10.55: /test?name=<provider>&ch=<canale>
+// Catena completa di risoluzione dei candidati nuovi (solo diagnostica: non
+// tocca plCache ne /live). Output testo, una riga per step, VERDETTO finale.
+// Provider: matchora, mediahosting, freeshot, timstreams, famelack, damitv.
+// ============================================================================
+const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TEST_CF = { cacheTtl: 0, cacheEverything: false };
+const MH_TOKEN = 'T4Nz6WCt2Uwlqma4';
+const MH_HOSTS = { cc3: 'https://cc3.screenistream.xyz:8080', cc1: 'https://cc1.screenistream.xyz:8080' };
+const MH_ID_BY_NAME = {
+  'dazn 1': 325, 'sky sport uno': 326, 'sky sport f1': 327, 'sky sport calcio': 328,
+  'sky sport tennis': 329, 'sky sport motogp': 330, 'sky sport arena': 331,
+  'sky sport max': 332, 'sky sport golf': 333, 'sky sport 24': 334,
+  'sky sport basket': 335, 'sky sport nba': 335, 'sky sport legend': 336, 'sky sport mix': 337
+};
+const FAMELACK_URLS = {
+  'eurosport 1': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_1_it/live.livx/playlist.m3u8',
+  'eurosport 2': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_2_it/live.livx/playlist.m3u8'
+};
+async function testEp(u, env) {
+  if (!diagOk(u, env)) return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT());
+  const name = (u.searchParams.get('name') || '').toLowerCase();
+  const chRaw = u.searchParams.get('ch') || '';
+  const ch = chRaw.toLowerCase();
+  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
+  const L = ['TVNOW-CF v10.55 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  try {
+    if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L);
+    else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
+    else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
+    else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
+    else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
+    else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
+    else return R('provider sconosciuto: ' + name, 200, TXT());
+  } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
+  L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
+  return R(L.join('\n'), 200, TXT());
+}
+async function testGet(url, headers, ms) {
+  return fetchT(url, { headers: headers, cf: TEST_CF, redirect: 'follow' }, ms || 12000);
+}
+async function probePl(url, ref, L, label) {
+  const h = { 'user-agent': UA_TEST };
+  if (ref) { h['referer'] = ref; h['origin'] = ref.replace(/\/+$/, ''); }
+  let r; try { r = await testGet(url, h); }
+  catch (e) { L.push(label + ': ERR fetch ' + (e && e.message ? e.message : String(e))); return null; }
+  let b = ''; try { b = await r.text(); } catch (e) { b = ''; }
+  const ok = r.status < 300 && b.indexOf('#EXTM3U') === 0;
+  if (ok) L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | OK m3u8: ' + b.split('\n').slice(0, 3).join(' / ').slice(0, 160));
+  else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
+  return ok ? url : null;
+}
+async function testMatchora(ch, L) {
+  const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), { 'user-agent': UA_TEST });
+  const sb = await r0.text();
+  L.push('search: HTTP ' + r0.status + ' | len ' + sb.length);
+  let pick = null;
+  const re = /\{"name":"([^"]+)","cc":"([A-Z]{2})"[\s\S]{0,300}?"id":"(\d+)"/g; let m;
+  while ((m = re.exec(sb)) !== null) { if (m[2] === 'IT') { pick = { name: m[1], cc: m[2], id: m[3] }; break; } if (!pick) pick = { name: m[1], cc: m[2], id: m[3] }; }
+  if (!pick) { const f = sb.match(/\{"id":"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
+  if (!pick) { L.push('nessun canale trovato per ' + ch + ' | head: ' + sb.slice(0, 160).replace(/\s+/g, ' ')); return; }
+  L.push('canale: ' + pick.name + ' [' + pick.cc + '] id=' + pick.id);
+  let url = await matchoraPlay(pick.id, null, L);
+  if (!url) {
+    const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', { 'user-agent': UA_TEST });
+    const eb = await ev.text();
+    const eid = (eb.match(/"id":"([\w-]+)"/) || [])[1];
+    L.push('schedule live: HTTP ' + ev.status + ' | evento: ' + (eid || 'nessuno'));
+    if (eid) url = await matchoraPlay(pick.id, eid, L);
+  }
+  if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
+}
+async function matchoraPlay(chId, fx, L) {
+  const r = await testGet('https://matchora.pro/api/play/' + chId + (fx ? '?fx=' + fx : ''), { 'user-agent': UA_TEST });
+  const b = await r.text();
+  L.push('play(' + chId + (fx ? ', fx=' + fx : '') + '): HTTP ' + r.status + ' | ' + b.slice(0, 200).replace(/\s+/g, ' '));
+  if (r.status >= 400) return null;
+  let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
+  return (j && j.ready && j.url) ? j.url : null;
+}
+async function testMediahosting(ch, L) {
+  let id = MH_ID_BY_NAME[ch];
+  if (!id && /^\d+$/.test(ch)) id = parseInt(ch, 10);
+  if (!id) { L.push('canale non in mappa: ' + ch + ' | mappa: ' + Object.keys(MH_ID_BY_NAME).join(', ')); return; }
+  const hosts = ['cc3', 'cc1'];
+  for (let i = 0; i < hosts.length; i++) {
+    const hid = hosts[i] === 'cc1' ? (id - 96) : id;
+    const base = MH_HOSTS[hosts[i]];
+    const ok = await probePl(base + '/stream/' + hid + '/index.m3u8?token=' + MH_TOKEN, base + '/', L, hosts[i] + ':' + hid);
+    if (ok) return;
+  }
+}
+async function testFreeshot(code, L) {
+  const go = 'https://popcdn.day/go.php?stream=' + encodeURIComponent(code);
+  const r0 = await testGet(go, { 'user-agent': UA_TEST, 'referer': 'https://thisnot.business/' });
+  const b0 = await r0.text();
+  L.push('go.php (' + code + '): HTTP ' + r0.status + ' | len ' + b0.length);
+  const m = b0.match(/frameborder="0"\s+src="([^"]+)"/i) || b0.match(/<iframe[^>]+src="([^"]+)"/i);
+  if (!m) { L.push('iframe non trovato | head: ' + b0.slice(0, 200).replace(/\s+/g, ' ')); return; }
+  L.push('iframe: ' + m[1].slice(0, 120));
+  await probePl(m[1].replace('embed.html', 'index.fmp4.m3u8'), 'https://thisnot.business/', L, 'playlist');
+}
+async function testTimstreams(ch, L) {
+  const r0 = await testGet('https://tim-streams.com/api/channels', { 'user-agent': UA_TEST }, 15000);
+  const b0 = await r0.text();
+  L.push('catalogo: HTTP ' + r0.status + ' | len ' + b0.length);
+  const q = ch.replace(/[-_]+/g, ' ').trim();
+  const parts = b0.split('},{');
+  let embed = null, nome = '';
+  for (let i = 0; i < parts.length; i++) {
+    const nm = (parts[i].match(/"name":"([^"]+)"/) || [])[1];
+    if (!nm) continue;
+    const nml = nm.toLowerCase();
+    if (nml.indexOf(q) >= 0 || q.indexOf(nml) >= 0 || nml.replace(/\s+/g, '-').indexOf(ch) >= 0) {
+      const us = parts[i].match(/"url":"(https?:\/\/[^"]+)"/g);
+      if (us && us.length) { embed = us[us.length - 1].slice(9, -1); nome = nm; break; }
+    }
+  }
+  if (!embed) { L.push('canale non trovato nel catalogo (API troncata?): cerca ' + ch); return; }
+  L.push('canale: ' + nome + ' | embed: ' + embed.slice(0, 100));
+  const org = embed.split('/').slice(0, 3).join('/');
+  const r1 = await testGet(embed, { 'user-agent': UA_TEST, 'referer': 'https://tim-streams.com/' });
+  const b1 = await r1.text();
+  L.push('embed: HTTP ' + r1.status + ' | len ' + b1.length);
+  let m3u8 = null;
+  const xm = b1.match(/var\s+\w+\s*=\s*\[([\d,]+)\]\s*,\s*\w+\s*=\s*(\d+)\s*,\s*\w+\s*=\s*(\d+)/);
+  if (xm) {
+    let dec = '';
+    const arr = xm[1].split(','), xo = parseInt(xm[2], 10), su = parseInt(xm[3], 10);
+    for (let i = 0; i < arr.length; i++) dec += String.fromCharCode(((parseInt(arr[i], 10) ^ xo) - su) % 256);
+    const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
+    if (um) { m3u8 = um[0]; L.push('XOR: decodificato'); }
+    else L.push('XOR: decodificato ma nessun m3u8 | head: ' + dec.slice(0, 120).replace(/\s+/g, ' '));
+  }
+  if (!m3u8) {
+    const tu = (b1.match(/name="tu"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tu"/i) || [])[1];
+    const tk = (b1.match(/name="tk"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tk"/i) || [])[1];
+    const tok = tu || (tk ? 'https://tims-001.servehttp.com/p/' + tk : null);
+    if (tok) {
+      L.push('ticket: ' + tok.slice(0, 90));
+      const r2 = await testGet(tok, { 'user-agent': UA_TEST, 'referer': embed, 'origin': org });
+      const buf = new Uint8Array(await r2.arrayBuffer());
+      L.push('ticket: HTTP ' + r2.status + ' | bytes ' + buf.length);
+      if (buf.length > 8) {
+        const tk2 = tok.slice(tok.lastIndexOf('/') + 1);
+        const s0 = buf[0]; let dec = '';
+        for (let i = 1; i < buf.length; i++) dec += String.fromCharCode(buf[i] ^ tk2.charCodeAt((i - 1) % tk2.length) ^ ((s0 + i - 1) & 255));
+        const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
+        if (um) m3u8 = um[0];
+      }
+    } else L.push('ne XOR ne meta tu/tk | head: ' + b1.slice(0, 200).replace(/\s+/g, ' '));
+  }
+  if (m3u8) await probePl(m3u8, org + '/', L, 'playlist');
+  else L.push('m3u8 non estratto');
+}
+async function testFamelack(ch, L) {
+  const url = FAMELACK_URLS[ch];
+  if (!url) { L.push('canali disponibili: ' + Object.keys(FAMELACK_URLS).join(', ')); return; }
+  await probePl(url, null, L, 'playlist ' + ch);
+}
+async function testDamitv(ch, L) {
+  const r0 = await testGet('https://ondemand.st/papi/matches/all', { 'user-agent': UA_TEST, 'referer': 'https://ondemand.st/' }, 15000);
+  const b0 = await r0.text();
+  L.push('matches/all: HTTP ' + r0.status + ' | len ' + b0.length);
+  const re = /\{"id":"([^"]+)","title":"([^"]+)"/g; let m; const hits = [];
+  while ((m = re.exec(b0)) !== null) { if (m[2].toLowerCase().indexOf(ch) >= 0) hits.push(m[1] + ' :: ' + m[2].trim()); }
+  L.push('canali trovati (' + hits.length + '): ' + (hits.length ? hits.slice(0, 6).join(' | ') : 'nessuno'));
+  L.push('NOTA: i canali /c/ di DamitV sono rest TikTok (segmenti PNG zlib decodificati dal browser): non servibili direttamente dal worker.');
+}
