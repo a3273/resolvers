@@ -2768,15 +2768,14 @@ async function testMatchora(ch, fxq, L) {
     const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', H, 15000);
     const eb = await ev.text();
     L.push('schedule live: HTTP ' + ev.status + ' | len ' + eb.length);
-    const parts = eb.split('},{'); const cands = [];
-    for (let i = 0; i < parts.length; i++) {
-      const idm = parts[i].match(/"id":\s*"(\d{5,})"/); if (!idm) continue;
-      const hasCh = /"channels":\s*\[\s*\{/.test(parts[i]);
-      const ccm = parts[i].match(/"channel_count":\s*(\d+)/);
-      if (hasCh || (ccm && parseInt(ccm[1], 10) > 0)) cands.push(idm[1]);
-    }
-    L.push('eventi live con canali (' + cands.length + '): ' + (cands.length ? cands.slice(0, 8).join(', ') : 'nessuno'));
-    for (let k = 0; k < cands.length && k < 3 && !url; k++) url = await matchoraPlay(pick.id, cands[k], H, L);
+    const evRe = /"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\])/g;
+    let em; const evs = [];
+    while ((em = evRe.exec(eb)) !== null) { if (em[2].replace(/[\s"[\]{}]/g, '').length > 2) evs.push({ id: em[1], chs: em[2] }); }
+    L.push('eventi live con canali (' + evs.length + '): ' + (evs.length ? evs.slice(0, 6).map(function (e) { const nm = (e.chs.match(/"name":\s*"([^"]+)"/) || [])[1] || '?'; return e.id + '=' + nm; }).join(' | ') : 'nessuno'));
+    let fx = fxq;
+    if (!fx) { for (let i = 0; i < evs.length; i++) { if (evs[i].chs.toLowerCase().indexOf(pick.name.toLowerCase()) >= 0) { fx = evs[i].id; break; } } }
+    if (fx) url = await matchoraPlay(pick.id, fx, H, L);
+    else if (evs.length) url = await matchoraPlay(pick.id, evs[0].id, H, L);
   }
   if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
 }
