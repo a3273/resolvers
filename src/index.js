@@ -146,7 +146,7 @@ export default { async fetch(req, env, ctx) {
         case '/codec':      return R(await codecScan(u), 200, TXT());
         case '/adapt':      return R(adaptReport(u), 200, TXT());
         case '/diag':  return R(await diag(u), 200, TXT());
-        case '/test':  return R(await testEp(u, env), 200, TXT());
+        case '/test':  return await testEp(u, env);
         case '/debug': return R(debug(), 200, TXT());
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
