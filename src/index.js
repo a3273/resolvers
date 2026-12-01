@@ -1,6 +1,18 @@
 // ============================================================================
-// TVNOW-CF v10.52 - DADDY: MULTI-PLAYER DA WATCH.PHP + HEADER NAVIGAZIONE
+// TVNOW-CF v10.53 - DADDY: FALLBACK PROFILO FETCH + MASTER IN CHIARO + CHAIN
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.53 - Test live v10.52 (1 dic): l'enumerazione dei player funziona
+//    (watch.php 200, 7 data-url, iframe estratti), ma: (1) dembed.st/
+//    premiumtv/daddy.php risponde 403 col profilo NAVIGAZIONE e 200 col
+//    profilo fetch() (verificato via /rawu con e senza Referer: il gate non
+//    e' il referer); (2) la pagina player dembed contiene const SRC =
+//    "https://...m3u8" IN CHIARO che extractMasterFromPlayer (solo base64)
+//    non vedeva; (3) se il master trovato e' morto (edge.wedd48c.top 403
+//    anche oggi, con e senza token) si proseguiva senza provare la catena.
+//    Fix: retry col profilo fetch() quando il player da' 403; SRC/quoted
+//    m3u8 in chiaro in extractMasterFromPlayer; se il master non verifica
+//    -> dlhdChain sulla pagina player prima di passare oltre.
 //
 // v10.52 - Test live v10.51: la catena 3-hop trova l'iframe del player
 //    (romponalis.st) ma il player risponde 403 "This content is not available
@@ -172,7 +184,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.52';
+const VER = 'TVNOW-CF v10.53';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1330,7 +1342,12 @@ async function daddyResolveWatch(id, slug) {
 
 // v10.51: blob base64 lungo che decodifica in m3u8 firmato (?md5=...&expires=...)
 function extractMasterFromPlayer(html) {
-  for (const m of String(html).matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
+  // v10.53: prima il chiaro (dembed.st: const SRC = "https://...m3u8"), poi base64
+  const s0 = String(html);
+  const srcM = s0.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i)
+           || s0.match(/["'](https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)["']/i);
+  if (srcM && /^https?:\/\//i.test(srcM[1])) return srcM[1].trim();
+  for (const m of s0.matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
     let d = null; try { d = atob(m[0]); } catch (e) { continue; }
     if (/^https?:\/\/\S+\.m3u8/i.test(d)) return d.trim();
   }
@@ -1367,19 +1384,31 @@ async function daddyPlayersResolve(id, slug) {
         let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
         if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
         if (pm) {
-          const r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-          if (!r2.ok) { log('daddy-players player HTTP ' + r2.status + ' (referer-gated)'); continue; }
-          const mu = extractMasterFromPlayer(await r2.text());
-          if (!mu) { log('daddy-players: nessun master in ' + dlhdOriginOf(pm)); continue; }
           const po = dlhdOriginOf(pm) + '/';
-          const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-          if (!r3.ok) { log('daddy-players master HTTP ' + r3.status); continue; }
-          const mt = await r3.text();
-          if (!mt.includes('#EXTM3U')) { log('daddy-players master non-HLS'); continue; }
-          const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
-          const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
-          log('daddy-players ' + id + ' OK ' + dlhdOriginOf(mu));
-          return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
+          let r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r2.ok && r2.status === 403) {
+            // v10.53: dembed.st accetta il profilo fetch ma 403 col profilo navigate
+            r2 = await fetchD(pm, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          }
+          if (!r2.ok) { log('daddy-players player HTTP ' + r2.status + ' ' + dlhdOriginOf(pm)); continue; }
+          const h2 = dlhdCleanHtml(await r2.text());
+          const mu = extractMasterFromPlayer(h2);
+          if (mu) {
+            const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+            const mt = r3.ok ? await r3.text() : '';
+            if (mt.includes('#EXTM3U')) {
+              const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
+              const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
+              log('daddy-players ' + id + ' OK ' + dlhdOriginOf(mu));
+              return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
+            }
+            log('daddy-players master HTTP ' + r3.status + ' su ' + dlhdOriginOf(mu));
+          }
+          // v10.53: master morto o assente -> catena completa sulla pagina player
+          const w2 = await dlhdChain(h2, pm, id, 1);
+          if (w2) { log('daddy-players ' + id + ' OK chain ' + dlhdOriginOf(w2.url)); return w2; }
+          if (!mu) log('daddy-players: nessun master in ' + dlhdOriginOf(pm));
+          continue;
         }
         // player non-premiumtv (waterera/wideiptv/livelive24/ecc.): catena completa
         const w = await dlhdChain(h1, pageUrl, id, 1);
@@ -2552,9 +2581,10 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.52: Daddy = watch.php -> 7 player (provider che ruotano) -> estrattore',
-    '  per host, header da navigazione (iframe/navigate) per le pagine;',
-    '  budget subrequest; blob ads Adcash rimosso prima del parsing;',
+    'v10.53: Daddy = fallback profilo fetch() sul 403 del player, master in',
+    '  chiaro (const SRC) oltre al base64, catena completa se il master non',
+    '  verifica; v10.52: watch.php -> 7 player (provider che ruotano), header',
+    '  da navigazione per le pagine, budget subrequest, blob ads rimosso;',
     '  /grep e /rawu?off= per diag.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
