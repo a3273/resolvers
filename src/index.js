@@ -2779,16 +2779,20 @@ async function testMatchora(ch, fxq, L) {
   }
   if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
 }
+const PLAY_ORIGINS = ['https://matchora.st', 'https://matchora.to', 'https://matchora.pro'];
 async function matchoraPlay(chId, fx, H, L) {
-  for (let t = 0; t < 4; t++) {
-    const r = await testGet('https://matchora.pro/api/play/' + chId + (fx ? '?fx=' + fx : ''), H);
-    const b = await r.text();
-    L.push('play(' + chId + (fx ? ', fx=' + fx : '') + ') t=' + t + ': HTTP ' + r.status + ' | ' + b.slice(0, 200).replace(/\s+/g, ' '));
-    if (r.status >= 400) return null;
-    let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
-    if (j && j.ready && j.url) return j.url;
-    if (j && j.reason === 'warming') { await new Promise(function (res) { setTimeout(res, 5000); }); continue; }
-    return null;
+  const deadline = Date.now() + 20000;
+  for (let oi = 0; oi < PLAY_ORIGINS.length; oi++) {
+    const base = PLAY_ORIGINS[oi];
+    for (let t = 0; t < 6 && Date.now() < deadline; t++) {
+      const r = await testGet(base + '/api/play/' + chId + (fx ? '?fx=' + fx : ''), H);
+      const b = await r.text();
+      let j = null; try { j = JSON.parse(b); } catch (e) {}
+      L.push('play[' + base.replace('https://', '') + '](ch=' + chId + ', fx=' + fx + ') t=' + t + ': HTTP ' + r.status + ' | ' + b.slice(0, 160).replace(/\s+/g, ' '));
+      if (j && j.ready && j.url) return j.url;
+      if (!j || (j.reason && j.reason !== 'warming')) break;
+      await new Promise(function (res) { setTimeout(res, 2000); });
+    }
   }
   return null;
 }
