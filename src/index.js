@@ -2726,7 +2726,7 @@ async function testEp(u, env) {
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
   const L = ['TVNOW-CF v10.55 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
-    if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L);
+    if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', u.searchParams.get('fx') || '', L);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
     else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
     else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
@@ -2751,24 +2751,32 @@ async function probePl(url, ref, L, label) {
   else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
   return ok ? url : null;
 }
-async function testMatchora(ch, L) {
+async function testMatchora(ch, fxq, L) {
   const H = { 'user-agent': UA_TEST, 'referer': 'https://matchora.st/', 'origin': 'https://matchora.st' };
   const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), H);
   const sb = await r0.text();
   L.push('search: HTTP ' + r0.status + ' | len ' + sb.length);
   let pick = null;
-  const re = /\{"name":"([^"]+)","cc":"([A-Z]{2})"[\s\S]{0,300}?"id":"(\d+)"/g; let m;
+  const re = /\{"name":\s*"([^"]+)",\s*"cc":\s*"([A-Z]{2})"[\s\S]{0,400}?"id":\s*"(\d+)"/g; let m;
   while ((m = re.exec(sb)) !== null) { if (m[2] === 'IT') { pick = { name: m[1], cc: m[2], id: m[3] }; break; } if (!pick) pick = { name: m[1], cc: m[2], id: m[3] }; }
-  if (!pick) { const f = sb.match(/\{"id":"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
+  if (!pick) { const f = sb.match(/"id":\s*"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
   if (!pick) { L.push('nessun canale trovato per ' + ch + ' | head: ' + sb.slice(0, 160).replace(/\s+/g, ' ')); return; }
   L.push('canale: ' + pick.name + ' [' + pick.cc + '] id=' + pick.id);
-  let url = await matchoraPlay(pick.id, null, H, L);
+  let url = null;
+  if (fxq) url = await matchoraPlay(pick.id, fxq, H, L);
   if (!url) {
     const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', H, 15000);
     const eb = await ev.text();
-    const eid = (eb.match(/"id":"(\d{5,})"/) || [])[1];
-    L.push('schedule live: HTTP ' + ev.status + ' | len ' + eb.length + ' | evento: ' + (eid || 'nessuno') + ' | head: ' + eb.slice(0, 100).replace(/\s+/g, ' '));
-    if (eid) url = await matchoraPlay(pick.id, eid, H, L);
+    L.push('schedule live: HTTP ' + ev.status + ' | len ' + eb.length);
+    const parts = eb.split('},{'); const cands = [];
+    for (let i = 0; i < parts.length; i++) {
+      const idm = parts[i].match(/"id":\s*"(\d{5,})"/); if (!idm) continue;
+      const hasCh = /"channels":\s*\[\s*\{/.test(parts[i]);
+      const ccm = parts[i].match(/"channel_count":\s*(\d+)/);
+      if (hasCh || (ccm && parseInt(ccm[1], 10) > 0)) cands.push(idm[1]);
+    }
+    L.push('eventi live con canali (' + cands.length + '): ' + (cands.length ? cands.slice(0, 8).join(', ') : 'nessuno'));
+    for (let k = 0; k < cands.length && k < 3 && !url; k++) url = await matchoraPlay(pick.id, cands[k], H, L);
   }
   if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
 }
