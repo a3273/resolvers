@@ -1,6 +1,18 @@
 // ============================================================================
-// TVNOW-CF v10.51 - DADDY: CATENA 3-HOP + BUDGET SUBREQUEST
+// TVNOW-CF v10.52 - DADDY: MULTI-PLAYER DA WATCH.PHP + HEADER NAVIGAZIONE
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.52 - Test live v10.51: la catena 3-hop trova l'iframe del player
+//    (romponalis.st) ma il player risponde 403 "This content is not available
+//    on your domain" (gate sul dominio, non aggirabile da solo il Referer);
+//    newkso 403 (Cloudflare); ksohls 530; edge.wedd48c 403; waterera giu'
+//    (502 anche dal proxy NTV); wideiptv/livelive24 irraggiungibili dal
+//    Worker. I 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano.
+//    Fix: daddyPlayersResolve: watch.php -> data-url (7 player) -> per ognuno
+//    l'estrattore giusto (3-hop atob per premiumtv/romponalis, catena
+//    completa per gli altri), header da NAVIGAZIONE browser per le pagine
+//    (Sec-Fetch-Dest iframe, Sec-Fetch-Mode navigate, Accept html, no Origin)
+//    invece del profilo fetch() (che i WAF riconoscono e bloccano).
 //
 // v10.51 - Test live v10.50: il flusso JWT newkso riceve 403 "Attention
 //    Required" (newkso.ru e' dietro Cloudflare e blocca l'uscita dei Worker).
@@ -160,7 +172,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.51';
+const VER = 'TVNOW-CF v10.52';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -201,7 +213,7 @@ const HOST_WHITELIST = [
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'iosplayer.ru','ilovetoplay.xyz',
-  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st',
+  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','wideiptv.top','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
 ];
@@ -1292,7 +1304,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
       const abs=dlhdAbsUrl(f.src,pageUrl);
       if (!/^https?:/i.test(abs)) continue;
       try {
-        const ir=await fetchD(abs,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        const ir=await fetchD(abs,{headers:getNavHeaders(pageUrl,(id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
         if (!ir.ok) continue;
         const ihtml=await ir.text();
         const w=await dlhdChain(ihtml,abs,id,depth-1);
@@ -1306,7 +1318,7 @@ async function daddyResolveWatch(id, slug) {
     const pages=[base+'/embed/stream-'+id+'.php', base+'/watch.php?id='+id];
     for (const pageUrl of pages) {
       try {
-        const r=await fetchD(pageUrl,{headers:getBrowserHeaders(pageUrl,(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        const r=await fetchD(pageUrl,{headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
         if (!r.ok) { log('daddy pagina '+base+' HTTP '+r.status); continue; }
         const html=await r.text();
         const w=await dlhdChain(html,pageUrl,id,2);
@@ -1316,12 +1328,7 @@ async function daddyResolveWatch(id, slug) {
   }
   return null; }
 
-// v10.51: catena 3-hop da masqueradarr/d-combine (nov 2026): pagina stream sul
-// mirror -> iframe premiumtv/daddy<n>.php su player che ruota (romponalis.st)
-// -> blob base64 che decodifica in m3u8 firmato (?md5=...&expires=...) ->
-// master col Referer dell'origine del player. 4-7 fetch, senza newkso.
-// v10.50 (ora 2° tentativo): flusso JWT newkso (dietro Cloudflare: da Worker
-// riceve 403 "Attention Required", costo 1 fetch).
+// v10.51: blob base64 lungo che decodifica in m3u8 firmato (?md5=...&expires=...)
 function extractMasterFromPlayer(html) {
   for (const m of String(html).matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
     let d = null; try { d = atob(m[0]); } catch (e) { continue; }
@@ -1331,42 +1338,65 @@ function extractMasterFromPlayer(html) {
   if (ab) { try { const u = atob(ab[1]); if (/^https?:\/\/\S+\.m3u8/i.test(u)) return u.trim(); } catch (e) {} }
   return null;
 }
-async function daddy3hopResolve(id, slug) {
+// v10.52: i 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano entro
+// ore (verificato live 1 dic 2026: P1/P3/P7=dembed.st, P2=waterera.net,
+// P4=livelive24, P6=wideiptv, P5=morto). Enumerazione dai data-url reali,
+// poi per ognuno l'estrattore giusto: premiumtv (romponalis/dembed) -> 3-hop
+// atob; gli altri -> dlhdChain. Header da navigazione per le pagine.
+async function daddyPlayersResolve(id, slug) {
   const sk2 = (slug || '') + '|daddy';
+  const navRef = b => getNavHeaders(b + '/', sk2);
   for (const base of DADDY_WATCH_BASES.slice(0, 2)) {
-    const pages = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
-    for (const pageUrl of pages) {
+    let players = [];
+    try {
+      const wr = await fetchD(base + '/watch.php?id=' + id, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
+      if (wr.ok) {
+        const seen = new Set();
+        for (const m of String(await wr.text()).matchAll(/data-url=["'][^"']*?(\/[a-z]+\/stream-\d+\.php)["']/gi)) {
+          const p = m[1].toLowerCase();
+          if (!seen.has(p)) { seen.add(p); players.push(base + p); }
+        }
+      } else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
+    } catch (e) { log('daddy-players watch err: ' + (e && e.message)); }
+    if (!players.length) players = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
+    for (const pageUrl of players.slice(0, 4)) {
       try {
-        const r1 = await fetchD(pageUrl, { headers: getBrowserHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
-        if (!r1.ok) { log('daddy-3hop pagina ' + base + ' HTTP ' + r1.status); continue; }
+        const r1 = await fetchD(pageUrl, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        if (!r1.ok) { log('daddy-players pagina HTTP ' + r1.status); continue; }
         const h1 = dlhdCleanHtml(await r1.text());
         let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
         if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
-        if (!pm) continue;
-        const r2 = await fetchD(pm, { headers: getBrowserHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-        if (!r2.ok) { log('daddy-3hop player HTTP ' + r2.status + ' (referer-gated)'); continue; }
-        const mu = extractMasterFromPlayer(await r2.text());
-        if (!mu) { log('daddy-3hop: nessun master in ' + dlhdOriginOf(pm)); continue; }
-        const po = dlhdOriginOf(pm) + '/';
-        const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-        if (!r3.ok) { log('daddy-3hop master HTTP ' + r3.status); continue; }
-        const mt = await r3.text();
-        if (!mt.includes('#EXTM3U')) { log('daddy-3hop master non-HLS'); continue; }
-        const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
-        const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
-        log('daddy-3hop ' + id + ' OK ' + dlhdOriginOf(mu));
-        return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
-      } catch (e) { log('daddy-3hop err: ' + (e && e.message)); }
+        if (pm) {
+          const r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r2.ok) { log('daddy-players player HTTP ' + r2.status + ' (referer-gated)'); continue; }
+          const mu = extractMasterFromPlayer(await r2.text());
+          if (!mu) { log('daddy-players: nessun master in ' + dlhdOriginOf(pm)); continue; }
+          const po = dlhdOriginOf(pm) + '/';
+          const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r3.ok) { log('daddy-players master HTTP ' + r3.status); continue; }
+          const mt = await r3.text();
+          if (!mt.includes('#EXTM3U')) { log('daddy-players master non-HLS'); continue; }
+          const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
+          const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
+          log('daddy-players ' + id + ' OK ' + dlhdOriginOf(mu));
+          return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
+        }
+        // player non-premiumtv (waterera/wideiptv/livelive24/ecc.): catena completa
+        const w = await dlhdChain(h1, pageUrl, id, 1);
+        if (w) return w;
+      } catch (e) { log('daddy-players err: ' + (e && e.message)); }
     }
   }
   return null;
 }
+// v10.50: flusso JWT newkso (ora 3o tentativo: newkso e' dietro Cloudflare e
+// blocca i Worker con 403 "Attention Required"; costo 1 fetch quando morto).
 async function daddyResolveDirect(id, slug) {
   if (!id || !/^\d+$/.test(String(id))) return null;
   const sk2 = (slug || '') + '|daddy';
-  // v10.51: catena 3-hop PRIMA (newkso e' dietro CF e blocca i Worker con 403)
-  const h3 = await daddy3hopResolve(id, slug);
-  if (h3) return h3;
+  // v10.52: multi-player PRIMA (resiliente alla rotazione dei provider)
+  const mp = await daddyPlayersResolve(id, slug);
+  if (mp) return mp;
   const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
   if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
   const jh = await jr.text();
@@ -1466,6 +1496,19 @@ function getBrowserHeaders(referer,uaKey) {
     'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
     'Referer':referer,'Origin':referer.replace(/\/$/,''),
     'Sec-Fetch-Dest':'empty','Sec-Fetch-Mode':'cors','Sec-Fetch-Site':'cross-site',
+    'Upgrade-Insecure-Requests':'1'
+  }; }
+// v10.52: profilo NAVIGAZIONE per le pagine HTML (iframe in pagina DLHD): un
+// browser reale manda Accept html, Sec-Fetch-Dest iframe, Sec-Fetch-Mode
+// navigate e NESSUN Origin; il profilo fetch() (cors/empty + Origin) viene
+// riconosciuto e bloccato dai WAF e dai gate "not available on your domain".
+function getNavHeaders(referer,uaKey) {
+  return {
+    'User-Agent':uaFor(uaKey||referer),
+    'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer':referer,
+    'Sec-Fetch-Dest':'iframe','Sec-Fetch-Mode':'navigate','Sec-Fetch-Site':'cross-site',
     'Upgrade-Insecure-Requests':'1'
   }; }
 
@@ -2509,10 +2552,10 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.51: Daddy = catena 3-hop (mirror -> player premiumtv/daddy<n>.php ->',
-    '  base64 -> m3u8 firmato), budget subrequest; flusso JWT newkso come 2o',
-    '  tentativo (dietro Cloudflare); catena pagine solo come riserva;',
-    '  blob ads Adcash rimosso prima del parsing; /grep e /rawu?off= per diag.',''].join('\n'); }
+    'v10.52: Daddy = watch.php -> 7 player (provider che ruotano) -> estrattore',
+    '  per host, header da navigazione (iframe/navigate) per le pagine;',
+    '  budget subrequest; blob ads Adcash rimosso prima del parsing;',
+    '  /grep e /rawu?off= per diag.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
