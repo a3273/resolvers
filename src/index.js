@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.56 - RICERCA: ENDPOINT /test PER I NUOVI PROVIDER
+// TVNOW-CF v10.55 - RICERCA: ENDPOINT /test PER I NUOVI PROVIDER
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
@@ -2752,7 +2752,8 @@ async function probePl(url, ref, L, label) {
   return ok ? url : null;
 }
 async function testMatchora(ch, L) {
-  const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), { 'user-agent': UA_TEST });
+  const H = { 'user-agent': UA_TEST, 'referer': 'https://matchora.st/', 'origin': 'https://matchora.st' };
+  const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), H);
   const sb = await r0.text();
   L.push('search: HTTP ' + r0.status + ' | len ' + sb.length);
   let pick = null;
@@ -2761,23 +2762,28 @@ async function testMatchora(ch, L) {
   if (!pick) { const f = sb.match(/\{"id":"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
   if (!pick) { L.push('nessun canale trovato per ' + ch + ' | head: ' + sb.slice(0, 160).replace(/\s+/g, ' ')); return; }
   L.push('canale: ' + pick.name + ' [' + pick.cc + '] id=' + pick.id);
-  let url = await matchoraPlay(pick.id, null, L);
+  let url = await matchoraPlay(pick.id, null, H, L);
   if (!url) {
-    const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', { 'user-agent': UA_TEST });
+    const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', H, 15000);
     const eb = await ev.text();
-    const eid = (eb.match(/"id":"([\w-]+)"/) || [])[1];
-    L.push('schedule live: HTTP ' + ev.status + ' | evento: ' + (eid || 'nessuno'));
-    if (eid) url = await matchoraPlay(pick.id, eid, L);
+    const eid = (eb.match(/"id":"(\d{5,})"/) || [])[1];
+    L.push('schedule live: HTTP ' + ev.status + ' | len ' + eb.length + ' | evento: ' + (eid || 'nessuno') + ' | head: ' + eb.slice(0, 100).replace(/\s+/g, ' '));
+    if (eid) url = await matchoraPlay(pick.id, eid, H, L);
   }
   if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
 }
-async function matchoraPlay(chId, fx, L) {
-  const r = await testGet('https://matchora.pro/api/play/' + chId + (fx ? '?fx=' + fx : ''), { 'user-agent': UA_TEST });
-  const b = await r.text();
-  L.push('play(' + chId + (fx ? ', fx=' + fx : '') + '): HTTP ' + r.status + ' | ' + b.slice(0, 200).replace(/\s+/g, ' '));
-  if (r.status >= 400) return null;
-  let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
-  return (j && j.ready && j.url) ? j.url : null;
+async function matchoraPlay(chId, fx, H, L) {
+  for (let t = 0; t < 4; t++) {
+    const r = await testGet('https://matchora.pro/api/play/' + chId + (fx ? '?fx=' + fx : ''), H);
+    const b = await r.text();
+    L.push('play(' + chId + (fx ? ', fx=' + fx : '') + ') t=' + t + ': HTTP ' + r.status + ' | ' + b.slice(0, 200).replace(/\s+/g, ' '));
+    if (r.status >= 400) return null;
+    let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
+    if (j && j.ready && j.url) return j.url;
+    if (j && j.reason === 'warming') { await new Promise(function (res) { setTimeout(res, 5000); }); continue; }
+    return null;
+  }
+  return null;
 }
 async function testMediahosting(ch, L) {
   let id = MH_ID_BY_NAME[ch];
