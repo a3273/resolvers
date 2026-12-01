@@ -1,6 +1,15 @@
 // ============================================================================
-// TVNOW-CF v10.50 - DADDY: FLUSSO DIRETTO + BUDGET SUBREQUEST
+// TVNOW-CF v10.51 - DADDY: CATENA 3-HOP + BUDGET SUBREQUEST
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.51 - Test live v10.50: il flusso JWT newkso riceve 403 "Attention
+//    Required" (newkso.ru e' dietro Cloudflare e blocca l'uscita dei Worker).
+//    Fix: nuovo flusso 3-hop da masqueradarr/d-combine (nov 2026): pagina
+//    stream sul mirror -> iframe premiumtv/daddy<n>.php su player che ruota
+//    (romponalis.st, 403 senza Referer del mirror) -> blob base64 che
+//    decodifica in m3u8 firmato (?md5=...&expires=...) -> master col
+//    Referer dell'origine del player. 4-7 fetch; newkso resta come 2o
+//    tentativo; whitelist + romponalis.st.
 //
 // v10.50 - Test live 30 nov: la catena v10.49 moriva per "Too many
 //    subrequests" (limite Cloudflare 50/invocazione: 3 basi x 2 pagine x 8
@@ -151,7 +160,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.50';
+const VER = 'TVNOW-CF v10.51';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -192,7 +201,7 @@ const HOST_WHITELIST = [
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'iosplayer.ru','ilovetoplay.xyz',
-  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru',
+  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
 ];
@@ -1307,12 +1316,57 @@ async function daddyResolveWatch(id, slug) {
   }
   return null; }
 
-// v10.50: flusso DIRETTO senza parsing delle pagine (dal reverse di flyx, mag 2026):
-// JWT su newkso.ru/premiumtv/daddyhd.php?id= -> server_lookup -> playlist mono.
-// 3-5 subrequest invece di decine; se newkso e' morto fallisce in 2 fetch.
+// v10.51: catena 3-hop da masqueradarr/d-combine (nov 2026): pagina stream sul
+// mirror -> iframe premiumtv/daddy<n>.php su player che ruota (romponalis.st)
+// -> blob base64 che decodifica in m3u8 firmato (?md5=...&expires=...) ->
+// master col Referer dell'origine del player. 4-7 fetch, senza newkso.
+// v10.50 (ora 2° tentativo): flusso JWT newkso (dietro Cloudflare: da Worker
+// riceve 403 "Attention Required", costo 1 fetch).
+function extractMasterFromPlayer(html) {
+  for (const m of String(html).matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
+    let d = null; try { d = atob(m[0]); } catch (e) { continue; }
+    if (/^https?:\/\/\S+\.m3u8/i.test(d)) return d.trim();
+  }
+  const ab = String(html).match(/atob\(["']([A-Za-z0-9+/=]+)["']\)/);
+  if (ab) { try { const u = atob(ab[1]); if (/^https?:\/\/\S+\.m3u8/i.test(u)) return u.trim(); } catch (e) {} }
+  return null;
+}
+async function daddy3hopResolve(id, slug) {
+  const sk2 = (slug || '') + '|daddy';
+  for (const base of DADDY_WATCH_BASES.slice(0, 2)) {
+    const pages = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
+    for (const pageUrl of pages) {
+      try {
+        const r1 = await fetchD(pageUrl, { headers: getBrowserHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
+        if (!r1.ok) { log('daddy-3hop pagina ' + base + ' HTTP ' + r1.status); continue; }
+        const h1 = dlhdCleanHtml(await r1.text());
+        let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
+        if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
+        if (!pm) continue;
+        const r2 = await fetchD(pm, { headers: getBrowserHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        if (!r2.ok) { log('daddy-3hop player HTTP ' + r2.status + ' (referer-gated)'); continue; }
+        const mu = extractMasterFromPlayer(await r2.text());
+        if (!mu) { log('daddy-3hop: nessun master in ' + dlhdOriginOf(pm)); continue; }
+        const po = dlhdOriginOf(pm) + '/';
+        const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        if (!r3.ok) { log('daddy-3hop master HTTP ' + r3.status); continue; }
+        const mt = await r3.text();
+        if (!mt.includes('#EXTM3U')) { log('daddy-3hop master non-HLS'); continue; }
+        const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
+        const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
+        log('daddy-3hop ' + id + ' OK ' + dlhdOriginOf(mu));
+        return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
+      } catch (e) { log('daddy-3hop err: ' + (e && e.message)); }
+    }
+  }
+  return null;
+}
 async function daddyResolveDirect(id, slug) {
   if (!id || !/^\d+$/.test(String(id))) return null;
   const sk2 = (slug || '') + '|daddy';
+  // v10.51: catena 3-hop PRIMA (newkso e' dietro CF e blocca i Worker con 403)
+  const h3 = await daddy3hopResolve(id, slug);
+  if (h3) return h3;
   const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
   if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
   const jh = await jr.text();
@@ -2455,8 +2509,9 @@ function uso(P) { return [VER,'',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.50: Daddy = flusso DIRETTO (JWT newkso -> server_lookup -> playlist mono)',
-    '  con budget subrequest; catena pagine thedaddy.pk solo come riserva;',
+    'v10.51: Daddy = catena 3-hop (mirror -> player premiumtv/daddy<n>.php ->',
+    '  base64 -> m3u8 firmato), budget subrequest; flusso JWT newkso come 2o',
+    '  tentativo (dietro Cloudflare); catena pagine solo come riserva;',
     '  blob ads Adcash rimosso prima del parsing; /grep e /rawu?off= per diag.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
