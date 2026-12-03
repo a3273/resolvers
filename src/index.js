@@ -1,25 +1,27 @@
 // ============================================================================
-// TVNOW-CF v10.58 - ONDEMAND (tv-list + probe) + MATCHORA (resolver completo)
+// TVNOW-CF v10.59 - MATCHORA (resolver) + ONDEMAND (tv-list + probe)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.58: due moduli APPEND-ONLY in coda. ONDEMAND: catalogo /papi/tv-list
-//   (535 canali, 37 Italy), stream messi.damitv.st/damitv.st/ondemand.st,
-//   probe a matrice di profili header + DecompressionStream; /ondemand?id=&probe=1.
-//   MATCHORA: search(IT) -> schedule live (fx) -> play API con polling ready/url
-//   su 3 origini; URL diretto nel JSON, nessun decode browser; /matchora?ch=&probe=1.
-//   Whitelist e PROV_CFG estese a runtime. /live invariato (Vavoo primario).
-// v10.55: endpoint /test per i candidati (matchora, mediahosting, freeshot,
-//   timstreams, famelack, damitv), gated da diagOk.
-// v10.54: SUB_BUDGET 45 / DADDY_FETCH_MAX 30, fetchD blocca sul budget totale,
-//   player dello stesso provider morto saltati, catena solo con marker reali.
-// v10.53: retry profilo fetch() sul 403 del player; master "const SRC" in chiaro.
-// v10.52: watch.php -> 7 player ruotanti, header da NAVIGAZIONE, blob ads rimosso.
-// v10.51: flusso 3-hop mirror -> premiumtv -> blob base64 -> m3u8 firmato.
-// v10.50: budget subrequest, flusso diretto JWT -> server_lookup -> mono,
-//   /rawu?off= e /grep, whitelist domini DLHD.
-// v10.49: catena DLHD completa (data-config, _econfig, XOR, SRC/EDGE/CHANNEL,
-//   atob, server_lookup -> iosplayer), edge relay come fallback.
-// v10.46-48: ProviderRoom, awaitFirst rimosso, STALE_FACTOR 4, SWR 2s, no clamp.
+// v10.59 - Cure dai probe live: (1) MATCHORA play con polling 30s, prova
+//    con e senza fx su 3 origini, stampa il JSON grezzo (reason); (2)
+//    ONDEMAND testDamitv con dump struttura tv-list (chiavi+sample) e match
+//    su TUTTI i campi stringa (il solo 'name' dava 0 match); (3) input
+//    sanitizzati: strip caratteri non-ASCII e '+'->spazio (fix '⅚' e 'с'
+//    cirillica visti nei log); (4) fix XOR negativo in testTimstreams.
+//    Rotte /matchora e /ondemand; whitelist e PROV_CFG estese a runtime.
+//    /live invariato: Vavoo primario, Daddy e NTV come v10.55.
+//
+// v10.55 - Endpoint /test per i candidati (matchora, mediahosting, freeshot,
+//    timstreams, famelack, damitv), gated da diagOk. /live: Vavoo primario.
+// v10.54 - SUB_BUDGET 45 / DADDY_FETCH_MAX 30, fetchD blocca sul budget
+//    totale, player morti saltati, catena solo con marker reali.
+// v10.53 - retry profilo fetch() sul 403 del player; master "const SRC".
+// v10.52 - watch.php -> 7 player ruotanti, header da NAVIGAZIONE, ads rimossi.
+// v10.51 - flusso 3-hop mirror -> premiumtv -> blob base64 -> m3u8 firmato.
+// v10.50 - budget subrequest, JWT -> server_lookup -> mono, /rawu?off /grep.
+// v10.49 - catena DLHD completa (data-config,_econfig,XOR,SRC/EDGE/CHANNEL,
+//    atob, server_lookup->iosplayer); edge relay fallback.
+// v10.46-48 - ProviderRoom, awaitFirst rimosso, STALE_FACTOR 4, SWR, no clamp.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;
 const subFree = n => SUB_BUDGET >= n;
@@ -137,7 +139,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.58';
+const VER = 'TVNOW-CF v10.59';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
 'https://edge.wedd48c.top',
@@ -195,6 +197,9 @@ const tok = env && env.ADMIN_TOKEN;
 if (!tok) return true;
 return u.searchParams.get('k') === tok;
 }
+// v10.59: sanitizzazione input query (fix caratteri corrotti da copia-incolla)
+const cleanQ = s => String(s||'').replace(/\+/g,' ').replace(/[^\x20-\x7E]/g,'').trim();
+const cleanId = s => String(s||'').replace(/[^a-zA-Z0-9_-]/g,'').trim();
 // --- CANALI ----------------------------------------------------------------
 const CHANNELS = [
 { slug:'rsi-la-1', name:'RSI La 1', ntv:'', vavoo:'rsi la 1', daddy:'', vid6:'2455610203', vid7:'2290395046' },
@@ -419,11 +424,8 @@ const prefix = slug + '|';
 getRoom(slug, prov);
 for (const [k, r] of providerRooms) {
 if (k.indexOf(prefix) === 0) {
-if (k === roomKey(slug, prov)) {
-r.active = true; r.t = now; r.fails = 0;
-} else {
-r.active = false;
-}
+if (k === roomKey(slug, prov)) { r.active = true; r.t = now; r.fails = 0; }
+else { r.active = false; }
 }
 }
 const k = cbKey(slug, prov);
@@ -636,10 +638,7 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
 const now=Date.now(); const st=upFresh.get(key);
 if (!st || upSeq!==st.seq) {
 upFresh.set(key,{seq:upSeq,t:now});
-if (freezeDetected.has(key)) {
-freezeDetected.delete(key);
-segStat.freezeRecover++;
-}
+if (freezeDetected.has(key)) { freezeDetected.delete(key); segStat.freezeRecover++; }
 return;
 }
 const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
@@ -861,10 +860,7 @@ if (r.status===200) { segStat.origin++; noteSegLatency(ch,prov,ms); }
 const ct=r.headers.get('content-type')||'';
 if (r.status===200 && !range && isVideoCt(ct)) {
 const clh=parseInt(r.headers.get('content-length')||'0',10);
-if (clh && clh>SEG_BUFFER_MAX) {
-segStat.bigStream++;
-return { resp:r, fromCache:'origin-big' };
-}
+if (clh && clh>SEG_BUFFER_MAX) { segStat.bigStream++; return { resp:r, fromCache:'origin-big' }; }
 try {
 const buf=await r.arrayBuffer();
 segStat.buffered++;
@@ -1575,10 +1571,7 @@ const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
 const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
 const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
 const lw=lastWin.get(winKey);
-if (exclusiveMode) {
-const prov = prefList[0];
-activateRoom(c.slug, prov);
-}
+if (exclusiveMode) { activateRoom(c.slug, prefList[0]); }
 let tryOrder;
 if (exclusiveMode) {
 tryOrder = [prefList[0]];
@@ -2405,8 +2398,8 @@ return [VER,
 function uso(P) { return [VER,'',
 '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
 '  /live?ch=<slug>&strict264=1  forza H264',
-'  /matchora?ch=<nome>        matchora: search->schedule->play | &probe=1',
-'  /ondemand?id=<hash>        ondemand.st (tv-list) | &probe=1 matrice',
+'  /matchora?ch=<nome>        matchora search->schedule->play | &probe=1',
+'  /ondemand?id=<hash>        ondemand.st tv-list | &probe=1 matrice',
 '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
 '  /why?ch=<slug>             tempi playlist e segmento + validazione',
 '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
@@ -2414,10 +2407,10 @@ function uso(P) { return [VER,'',
 '  /debug                     contatori completi',
 '  /test?name=<p>&ch=<c>      catena completa dei candidati; k= se token',
 '',
-'v10.58: moduli MATCHORA (URL diretto nel JSON) e ONDEMAND (tv-list +',
-'  3 host + probe matrice + inflate). v10.55: /test. v10.54: budget',
-'  subrequest reale. v10.53: profilo fetch sul 403 + master in chiaro.',
-'  v10.52: watch.php -> 7 player, header navigazione, ads rimossi.',''].join('\n'); }
+'v10.59: matchora play polling 30s con/senza fx + JSON grezzo; damitv dump',
+'  struttura tv-list e match su tutti i campi; input sanitizzati (no UTF8',
+'  spurio); fix XOR negativo timstreams. v10.55: /test. v10.54: budget',
+'  subrequest. v10.53: fetch() sul 403 + SRC chiaro. v10.52: 7 player.',''].join('\n'); }
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
 function HLS_NO_CACHE() {
@@ -2487,8 +2480,8 @@ try { return await fetch(url,o); } finally { clearTimeout(t); }
 }
 return fetch(url,o); }
 // ============================================================================
-// /test?name=<provider>&ch=<canale> - Diagnostica candidati (gated diagOk)
-// testMatchora e testDamitv sono definiti nel MODULO EXTRA in coda.
+// /test?name=<provider>&ch=<canale> - Diagnostica candidati (gated diagOk).
+// testMatchora e testDamitv sono forniti dal MODULO v10.59 in coda.
 // ============================================================================
 const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TEST_CF = { cacheTtl: 0, cacheEverything: false };
@@ -2507,10 +2500,10 @@ const FAMELACK_URLS = {
 async function testEp(u, env) {
 if (!diagOk(u, env)) return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT());
 const name = (u.searchParams.get('name') || '').toLowerCase();
-const chRaw = u.searchParams.get('ch') || '';
+const chRaw = cleanQ(u.searchParams.get('ch') || '');
 const ch = chRaw.toLowerCase();
 if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
-const L = ['TVNOW-CF v10.58 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+const L = ['TVNOW-CF v10.59 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
 try {
 if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', u.searchParams.get('fx') || '', L);
 else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -2617,7 +2610,7 @@ const url = FAMELACK_URLS[ch];
 if (!url) { L.push('canali disponibili: ' + Object.keys(FAMELACK_URLS).join(', ')); return; }
 await probePl(url, null, L, 'playlist ' + ch);
 }
-/* ===== MODULO EXTRA v10.58 (matchora + ondemand) ===== */
+/* ===== MODULO v10.59: MATCHORA + ONDEMAND ===== */
 HOST_WHITELIST.push('matchora.pro','matchora.st','matchora.to','ondemand.st','damitv.st');
 PROV_CFG.matchora={runwayBase:0,runwayMin:1,segsMin:2,plFresh:300,plStale:2000};
 PROV_CFG.ondemand={runwayBase:0,runwayMin:1,segsMin:2,plFresh:300,plStale:2000};
@@ -2636,18 +2629,22 @@ const ev=[];const re=/"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\]
 if(L)L.push('eventi: '+ev.length);const nm=String(p.name||'').toLowerCase();
 for(const e of ev){const s=e.s.toLowerCase();if((nm&&s.indexOf(nm)>=0)||s.indexOf('"'+p.id+'"')>=0)return e.id;}
 return ev.length?ev[0].id:'';}
-async function mxPlay(id,fx,L){const dl=Date.now()+20000;
-for(const base of MXO){for(let t=0;t<5&&Date.now()<dl;t++){let r;try{r=await mxGet(base+'/api/play/'+id+(fx?'?fx='+fx:''),base+'/');}catch(e){break;}
+async function mxPlay(id,fx,L){const dl=Date.now()+30000;
+const combos=fx?[fx,'']:[''];
+for(const base of MXO){for(const f of combos){for(let t=0;t<6&&Date.now()<dl;t++){
+let r;try{r=await mxGet(base+'/api/play/'+id+(f?'?fx='+f:''),base+'/');}catch(e){break;}
 const b=await r.text();let j=null;try{j=JSON.parse(b);}catch(e){}
-if(L)L.push('play['+base.replace('https://','')+'] t'+t+' HTTP '+r.status+' '+b.slice(0,140).replace(/\s+/g,' '));
+if(L)L.push('play['+base.replace('https://','')+(f?'+fx':'')+'] t'+t+' HTTP '+r.status+' '+b.slice(0,150).replace(/\s+/g,' '));
 if(j&&j.url&&/^https?:/i.test(String(j.url))&&j.ready!==false)return{url:String(j.url),ref:base+'/'};
-if(!j||(j.reason&&j.reason!=='warming'))break;await new Promise(s=>setTimeout(s,2000));}}
+if(j&&j.reason&&j.reason!=='warming')break;
+if(!j)break;
+await new Promise(s=>setTimeout(s,2500));}}}
 return null;}
 async function mxResolve(q,fx,L){const p=await mxSearch(q,L);if(!p)throw new Error('nessun canale per '+q);
 if(!fx)fx=await mxFx(p,L);let g=await mxPlay(p.id,fx,L);if(!g&&fx)g=await mxPlay(p.id,'',L);
 if(!g)throw new Error('play non pronto (ch='+p.id+' fx='+(fx||'-')+')');if(L)L.push('URL: '+g.url);return g;}
 async function matchoraEp(u,P,env){countReq('live');
-const q=u.searchParams.get('ch')||'',fx=u.searchParams.get('fx')||'';
+const q=cleanQ(u.searchParams.get('ch')||u.searchParams.get('q')||''),fx=cleanId(u.searchParams.get('fx')||'');
 if(!q)return R('uso: /matchora?ch=<nome>&fx=<event>&probe=1',200,TXT());
 if(u.searchParams.get('probe')==='1'){const L=['PROBE matchora '+q,''];try{const g=await mxResolve(q,fx,L);await probePl(g.url,g.ref,L,'playlist');}catch(e){L.push('ESITO: '+e.message);}return R(L.join('\n'),200,TXT());}
 try{const k=norm(q);let e=mxCache.get(k);if(!e||e.exp<Date.now()){const g=await mxResolve(q,fx,null);e={url:g.url,ref:g.ref,exp:Date.now()+9e4};mxCache.set(k,e);}
@@ -2672,7 +2669,7 @@ if(r.ok&&txt.indexOf('#EXTM3U')!==0){for(const f of['deflate','deflate-raw','gzi
 if(txt.indexOf('#EXTM3U')===0){const e={url,txt,ref:pr,exp:Date.now()+18e4};ondCache.set(id,e);return e;}}}
 throw new Error('nessun HLS per '+id+' ('+(meta.name||'')+')');}
 async function ondemandEp(u,P,env){countReq('live');
-const id=String(u.searchParams.get('id')||'').trim();
+const id=cleanId(u.searchParams.get('id')||'');
 if(!id)return R('uso: /ondemand?id=<hash>&probe=1',200,TXT());
 if(u.searchParams.get('probe')==='1'){const L=['PROBE ondemand '+id,''];try{await ondTry(id,L);}catch(e){L.push('ESITO: '+e.message);}return R(L.join('\n'),200,TXT());}
 try{let e=ondCache.get(id);if(!e||e.exp<Date.now())e=await ondTry(id,null);
@@ -2680,28 +2677,12 @@ let txt;try{txt=await fetchUpstreamPl('ond|'+id,e.url,getBrowserHeaders(e.ref,'o
 return await X_emit(P,'ondemand','ondemand-'+id,e.url,e.ref,txt);
 }catch(err){return R('ERRORE ondemand '+id+': '+err.message+'\nprobe: /ondemand?id='+id+'&probe=1',200,TXT());}}
 async function testDamitv(ch,L){const r0=await testGet(OND+'papi/tv-list',{'user-agent':UA_TEST,'referer':OND+'livetv'},15000);
-const j=await r0.json().catch(()=>null);const chs=(j&&j.channels)||[];
-L.push('tv-list: HTTP '+r0.status+' | canali '+chs.length);
-const hits=chs.filter(c=>String(c.name||'').toLowerCase().indexOf(ch)>=0);
-L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>c.id+'::'+c.name).join(' | '):'nessuno'));
-if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}
-L.push('NOTA: 403 su tutti = gate IP; 200 non-HLS = payload codificato; un solo profilo 200 = gate header.');}
-/* ===== FINE MODULO EXTRA ===== */
-/* ===== PATCH DIAG v10.58b ===== */
-async function testDamitv(ch,L){
-const r0=await testGet(OND+'papi/tv-list',{'user-agent':UA_TEST,'referer':OND+'livetv'},15000);
-const raw=await r0.text();
-L.push('tv-list HTTP '+r0.status+' | len '+raw.length);
-let j=null; try{ j=JSON.parse(raw); }catch(e){ L.push('JSON parse ERR: '+raw.slice(0,120)); }
-const chs=(j&&j.channels)||[];
-L.push('canali '+chs.length);
-if(chs.length){
-L.push('chiavi: '+Object.keys(chs[0]).join(','));
-L.push('sample1: '+JSON.stringify(chs[0]).slice(0,220));
-L.push('sample2: '+JSON.stringify(chs[1]||{}).slice(0,220));
-}
+const raw=await r0.text();L.push('tv-list HTTP '+r0.status+' | len '+raw.length);
+let j=null;try{j=JSON.parse(raw);}catch(e){L.push('JSON ERR: '+raw.slice(0,120));}
+const chs=(j&&j.channels)||[];L.push('canali '+chs.length);
+if(chs.length){L.push('chiavi: '+Object.keys(chs[0]).join(','));L.push('sample: '+JSON.stringify(chs[0]).slice(0,200));}
 const hits=chs.filter(c=>Object.values(c).some(v=>typeof v==='string'&&v.toLowerCase().indexOf(ch)>=0));
-L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?')+'::'+(c.name||c.title||JSON.stringify(c).slice(0,50))).join(' | '):'nessuno'));
-if(hits.length){ L.push(''); try{ await ondTry(String(hits[0].id),L); }catch(e){ L.push('ESITO: '+e.message); } }
-}
-/* ===== FINE PATCH DIAG ===== */
+L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?')+'::'+(c.name||c.title||'?')).join(' | '):'nessuno'));
+if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}
+L.push('NOTA: 403 tutti=gate IP; 200 non-HLS=payload codificato; 1 profilo 200=gate header.');}
+/* ===== FINE v10.59 ===== */
