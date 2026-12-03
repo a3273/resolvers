@@ -1,17 +1,23 @@
 // ============================================================================
-// TVNOW-CF v10.56 - INTEGRAZIONE ONDEMAND.ST (ex DAMITV)
+// TVNOW-CF v10.57 - ONDEMAND.ST: CATALOGO tv-list + STREAM messi.damitv.st
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.56 - Integrazione ondemand.st: whitelist +ondemand.st; nuovo endpoint
-//    /ondemand?id=<id> che apre /c/<id>, estrae l'm3u8 (chiaro, const SRC,
-//    window._econfig, script XOR, iframe max 2), lo VERIFICA (#EXTM3U),
-//    mette in whitelist dinamica gli host trovati nella playlist (servono
-//    a /seg per i segmenti) e serve la playlist riscritta come gli altri
-//    provider (cache 3 min). Se il flusso e' PNG/zlib TikTok (decoder lato
-//    browser) /ondemand risponde con errore esplicito, non spazzatura.
-//    /test?name=damitv esteso: analisi completa della pagina /c/<id>
-//    (iframe, m3u8 in chiaro, _econfig, XOR, pattern PNG/zlib, fetch()).
-//    Nessuna modifica a /live: Vavoo primario, Daddy e NTV invariati.
+// v10.57 - Fix integrazione ondemand.st (ex DAMITV) dopo ricerca live:
+//    (1) il catalogo dei canali Live TV NON e' /papi/matches/all (solo match
+//    live + pochi 24/7) ma /papi/tv-list -> {"channels":[{id,name,country}]};
+//    (2) lo stream NON e' ondemand.st/c/<id-match> (pagina HTML wrapper) ma
+//    https://messi.damitv.st/c/<hash>.m3u8 (hash = id di tv-list), come
+//    confermato dai sources[].embed di /papi/api/streams; (3) /ondemand?id=
+//    prova i 3 host (messi.damitv.st, damitv.st, ondemand.st) con Referer del
+//    player /player/hls/ e, se il body non e' #EXTM3U, tenta il decode
+//    DecompressionStream (deflate/deflate-raw/gzip); (4) whitelist +damitv.st
+//    (copre messi.damitv.st) e +ondemand.st; (5) /test?name=damitv riscritto
+//    su tv-list + probe dei 3 host. /live invariato: Vavoo primario.
+//
+// v10.56 - Integrazione ondemand.st: whitelist +ondemand.st; endpoint
+//    /ondemand?id=<id>; whitelist dinamica degli host della playlist
+//    (whitelistPlHosts) per permettere a /seg di proxyare i segmenti;
+//    /test?name=damitv esteso con analisi pagina /c/<id>.
 //
 // v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
 //    invariato. Aggiunto endpoint diagnostico /test?name=<p>&ch=<canale>
@@ -21,9 +27,7 @@
 //    mediahosting (cc3/cc1.screenistream.xyz:8080 token fisso),
 //    freeshot (popcdn.day/go.php -> iframe -> index.fmp4.m3u8),
 //    timstreams (catalogo API -> embed -> XOR o meta tu/tk -> ticket),
-//    famelack (Eurosport 1/2 IT diretti), damitv (solo ricerca canale su
-//    ondemand.st/papi/matches/all: i canali /c/ sono rest TikTok e NON
-//    sono servibili direttamente dal worker). Output testo, VERDETTO
+//    famelack (Eurosport 1/2 IT diretti), damitv. Output testo, VERDETTO
 //    finale basato sulla presenza di una playlist valida (#EXTM3U).
 //    Gated da diagOk come /diag e /grep.
 //
@@ -221,7 +225,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.56';
+const VER = 'TVNOW-CF v10.57';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -264,7 +268,7 @@ const HOST_WHITELIST = [
 'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
 'iosplayer.ru','ilovetoplay.xyz',
 'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','wideiptv.top','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
-'ondemand.st',  // v10.56: integrazione DamitV/OnDemand
+'ondemand.st','damitv.st',  // v10.56/v10.57: ondemand + messi.damitv.st (endsWith)
 'raw.githubusercontent.com',
 'www.cloudflare.com'
 ];
@@ -736,8 +740,7 @@ h.t=Date.now(); h.prefer7=!h.prefer7; h.fails6=0; h.fails7=0;
 vavooHealth.set(slug,h); vavooURLCache.delete(slug);
 log('vavoo '+slug+': flip'); }
 function recordVavooFail(slug,idNum) {
-const h=getVavooHealth(slug);
-h.t=Date.now();
+const h=getVavooHealth(slug); h.t=Date.now();
 if (idNum===6) h.fails6++; else h.fails7++;
 if (h.fails6>=3) h.prefer7=true;
 if (h.fails7>=3) h.prefer7=false;
@@ -935,7 +938,7 @@ const base=collapse(s.slice(0,qi));
 const keep=[];
 for (const kv of s.slice(qi+1).split('&')) {
 const eq=kv.indexOf('=');
-const name=(eq>=0?kv.slice(0,eq):'').toLowerCase();
+const name=(eq>=0?kv.slice(0,eq):kv).toLowerCase();
 const val=eq>=0?kv.slice(eq+1):'';
 if (name==='codec' && /^(h265|hevc|hvc1|hev1)$/i.test(val)) continue;
 if (name==='hevc') continue;
@@ -1711,83 +1714,75 @@ const c=findCh(query);
 if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7);
 return await vavooResolveDual(null,query,vid,null);
 }
-// --- PROVIDER ONDEMAND (v10.56, ex DAMITV) ---------------------------------
-// /ondemand?id=<id>: apre ondemand.st/c/<id>, estrae l'm3u8 con gli stessi
-// estrattori della catena DLHD (chiaro, const SRC, _econfig, XOR, iframe),
-// lo VERIFICA, mette in whitelist gli host della playlist e serve la
-// playlist riscritta. Se il flusso e' PNG/zlib TikTok -> errore esplicito.
+// --- PROVIDER ONDEMAND (v10.57, ex DAMITV) ---------------------------------
+// Catalogo CORRETTO: /papi/tv-list (535 canali Live TV, 37 Italy).
+// /papi/matches/all contiene solo match live + pochi 24/7: NON usarlo.
+// Stream: https://messi.damitv.st/c/<hash>.m3u8 (hash = id tv-list),
+// fallback damitv.st e ondemand.st. Referer = pagina /player/hls/.
+// Se il body non e' #EXTM3U si tenta DecompressionStream (player browser
+// usa inflate + adToken): se anche questo fallisce, errore esplicito.
 const ONDEMAND_REF = 'https://ondemand.st/';
+const ONDEMAND_TVLIST = 'https://ondemand.st/papi/tv-list';
+const ONDEMAND_STREAM_HOSTS = ['https://messi.damitv.st', 'https://damitv.st', 'https://ondemand.st'];
 const ONDEMAND_TTL = 3 * 60 * 1000;
 const ondemandCache = new Map();  // id -> { url, txt, ref, exp }
-const ondemandPage = id => 'https://ondemand.st/c/' + encodeURIComponent(id);
-async function ondemandVerify(url, ref) {
-try {
-const r = await fetchT(url, { headers: getBrowserHeaders(ref, 'ondemand'), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-if (!r.ok) return null;
-const t = await r.text();
-return t.indexOf('#EXTM3U') === 0 ? t : null;
-} catch (e) { return null; }
-}
-function ondemandExtract(html) {
-const s = String(html);
-const clear = s.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/);
-if (clear) return clear[0];
-const src = s.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i);
-if (src) return src[1];
-const ec = s.match(/window\._econfig\s*=\s*["']([^"']+)["']/);
-if (ec) { const u = econfigDecode(ec[1]); if (u) return u; }
-const dec = xorDecodeScript(s);
-if (dec) { const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/); if (um) return um[0]; }
-return null;
+let ondemandTvList = { t: 0, map: null };
+async function ondemandTvMap() {
+const now = Date.now();
+if (ondemandTvList.map && now - ondemandTvList.t < 10 * 60 * 1000) return ondemandTvList.map;
+const r = await fetchT(ONDEMAND_TVLIST, { headers: getBrowserHeaders(ONDEMAND_REF + 'livetv', 'ondemand|tvlist'), cf: { cacheTtl: 0, cacheEverything: false } }, 10000);
+if (!r.ok) throw new Error('ondemand tv-list HTTP ' + r.status);
+const j = await r.json().catch(() => null);
+const m = new Map();
+for (const c of ((j && j.channels) || [])) if (c && c.id) m.set(String(c.id), c);
+if (!m.size) throw new Error('ondemand tv-list vuoto');
+ondemandTvList = { t: now, map: m };
+return m;
 }
 async function ondemandResolve(id) {
 const now = Date.now();
 const c = ondemandCache.get(id);
 if (c && c.exp > now && c.txt) return c;
-const page = ondemandPage(id);
-const r = await fetchT(page, { headers: getNavHeaders(ONDEMAND_REF, 'ondemand|' + id), cf: { cacheTtl: 0, cacheEverything: false }, redirect: 'follow' }, 10000);
-if (!r.ok) throw new Error('ondemand pagina HTTP ' + r.status);
-const html = dlhdCleanHtml(await r.text());
-let url = ondemandExtract(html);
-let txt = url ? await ondemandVerify(url, ONDEMAND_REF) : null;
-if (!txt) {
-let n = 0;
-for (const im of html.matchAll(/<iframe[^>]*src=["']([^"']+)["']/gi)) {
-if (n >= 2) break;
-let fu = im[1];
-if (fu.startsWith('//')) fu = 'https:' + fu;
-if (!/^https?:/i.test(fu)) continue;
-if (/google|facebook|ads|recaptcha|histats|adcash/i.test(fu)) continue;
-n++;
+const map = await ondemandTvMap();
+const meta = map.get(id);
+if (!meta) throw new Error('id ' + id + ' non presente in /papi/tv-list');
+const playerRef = ONDEMAND_REF + 'player/hls/?v=542&url=' + encodeURIComponent(ONDEMAND_STREAM_HOSTS[0] + '/c/' + id + '.m3u8') + '&name=' + encodeURIComponent(meta.name || '');
+let lastErr = '';
+for (const host of ONDEMAND_STREAM_HOSTS) {
+const url = host + '/c/' + id + '.m3u8';
+const h = getBrowserHeaders(playerRef, 'ondemand|' + id);
+h['Origin'] = ONDEMAND_REF.replace(/\/$/, '');
+let r;
+try { r = await fetchT(url, { headers: h, cf: { cacheTtl: 0, cacheEverything: false } }, 9000); }
+catch (e) { lastErr = host + ' fetch ' + (e && e.message); continue; }
+if (!r.ok) { lastErr = host + ' HTTP ' + r.status; continue; }
+const buf = new Uint8Array(await r.arrayBuffer());
+let txt = new TextDecoder().decode(buf);
+if (txt.indexOf('#EXTM3U') !== 0) {
+for (const fmt of ['deflate', 'deflate-raw', 'gzip']) {
 try {
-const r2 = await fetchT(fu, { headers: getNavHeaders(ONDEMAND_REF, 'ondemand|' + id), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-if (!r2.ok) continue;
-const b2 = dlhdCleanHtml(await r2.text());
-const u2 = ondemandExtract(b2);
-if (!u2) continue;
-const t2 = await ondemandVerify(u2, fu);
-if (t2) { url = u2; txt = t2; break; }
+const ds = new DecompressionStream(fmt);
+const st = new Blob([buf]).stream().pipeThrough(ds);
+txt = await new Response(st).text();
+if (txt.indexOf('#EXTM3U') === 0) break;
 } catch (e) {}
 }
 }
-if (!txt) {
-const png = /tiktok|\.png|zlib|pako|inflate|decompress/i.test(html);
-throw new Error(png ? 'flusso PNG/zlib decodificato dal browser: non servibile dal worker'
-: 'nessun m3u8 trovato in /c/' + id);
-}
+if (txt.indexOf('#EXTM3U') === 0) {
 whitelistPlHosts(txt, url);
-const entry = { url, txt, ref: ONDEMAND_REF, exp: now + ONDEMAND_TTL };
+const entry = { url, txt, ref: playerRef, exp: now + ONDEMAND_TTL };
 ondemandCache.set(id, entry);
-if (ondemandCache.size > 60) {
-const ks = Array.from(ondemandCache.keys());
-for (let i = 0; i < ks.length - 60; i++) ondemandCache.delete(ks[i]);
-}
+if (ondemandCache.size > 60) { const ks = Array.from(ondemandCache.keys()); for (let i = 0; i < ks.length - 60; i++) ondemandCache.delete(ks[i]); }
 return entry;
+}
+lastErr = host + ' non-HLS (len ' + buf.length + ')';
+}
+throw new Error('nessuno stream HLS per ' + id + ' (' + (meta.name || '') + '). Ultimo: ' + lastErr);
 }
 async function ondemandEp(u, P, env) {
 countReq('live');
 const id = String(u.searchParams.get('id') || '').trim();
-if (!id) return R('uso: /ondemand?id=<id canale ondemand.st>  (id da /test?name=damitv&ch=...)', 200, TXT());
+if (!id) return R('uso: /ondemand?id=<hash tv-list>  (vedi /test?name=damitv&ch=...)', 200, TXT());
 try {
 let e = ondemandCache.get(id);
 if (!e || e.exp < Date.now()) e = await ondemandResolve(id);
@@ -1799,8 +1794,7 @@ const slug = 'ondemand-' + id;
 return await emitPlaylist(slug + ':ondemand:0:0:0', slug, 'ondemand', txt, e.url,
 { P, ch: slug, prov: 'ondemand', ref: e.ref, origin: '', winKey: slug + '|ondemand', forceSegs: 0, wide: false });
 } catch (err) {
-return R('ERRORE ondemand ' + id + ': ' + (err && err.message ? err.message : String(err)) +
-'\nDiagnosi: /test?name=damitv&ch=<canale>', 200, TXT());
+return R('ERRORE ondemand ' + id + ': ' + (err && err.message ? err.message : String(err)) + '\nDiagnosi: /test?name=damitv&ch=<canale>', 200, TXT());
 }
 }
 // --- ROTTA /live -----------------------------------------------------------
@@ -2685,7 +2679,7 @@ return [VER,
 function uso(P) { return [VER,'',
 '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
 '  /live?ch=<slug>&strict264=1  forza H264',
-'  /ondemand?id=<id>          v10.56: canale ondemand.st (ex DAMITV)',
+'  /ondemand?id=<hash>        v10.57: canale ondemand.st (hash da tv-list)',
 '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
 '  /why?ch=<slug>             tempi playlist e segmento + validazione',
 '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
@@ -2695,16 +2689,16 @@ function uso(P) { return [VER,'',
 '                             nuovi (matchora, mediahosting, freeshot,',
 '                             timstreams, famelack, damitv); k= se token',
 '',
-'v10.56: integrazione ondemand.st (whitelist, /ondemand?id=, /test damitv',
-'  esteso con analisi pagina /c/); v10.55: endpoint /test per i provider',
-'  candidati della ricerca (nessun cambio a /live: Vavoo primario, Daddy',
-'  invariato); v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy,',
-'  fetchD blocca anche sul budget totale), player dello stesso provider',
-'  morto saltati, catena di fallback solo con marker reali; v10.53:',
-'  fallback profilo fetch() sul 403 del player, master in chiaro (const',
-'  SRC); v10.52: watch.php -> 7 player (provider che ruotano), header',
-'  da navigazione per le pagine, budget subrequest, blob ads rimosso;',
-'  /grep e /rawu?off= per diag.',''].join('\n'); }
+'v10.57: ondemand = catalogo /papi/tv-list + stream messi.damitv.st/c/<hash>.m3u8',
+'  (3 host, Referer player/hls, decode DecompressionStream di fallback);',
+'  /test?name=damitv riscritto su tv-list. v10.56: endpoint /ondemand +',
+'  whitelist dinamica host playlist. v10.55: endpoint /test per i provider',
+'  candidati (nessun cambio a /live: Vavoo primario, Daddy invariato);',
+'  v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy), player dello',
+'  stesso provider morto saltati, catena fallback solo con marker reali;',
+'  v10.53: fallback profilo fetch() sul 403 del player, master in chiaro;',
+'  v10.52: watch.php -> 7 player, header da navigazione, budget subrequest,',
+'  blob ads rimosso; /grep e /rawu?off= per diag.',''].join('\n'); }
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
 function HLS_NO_CACHE() {
@@ -2712,10 +2706,10 @@ return { 'content-type':'application/vnd.apple.mpegurl',
 'cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0',...CORS() };
 }
 function CORS() { return {
-'access-control-allow-origin': '*',
-'access-control-allow-methods': 'GET, HEAD, OPTIONS',
-'access-control-allow-headers': 'Range, User-Agent, Referer, Origin, Accept, Accept-Language',
-'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges'
+'access-control-allow-origin':'*',
+'access-control-allow-methods':'GET, HEAD, OPTIONS',
+'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept, Accept-Language',
+'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges'
 }; }
 function R(body,status,headers) {
 const h=Object.assign({'content-type':'text/plain; charset=utf-8'},headers||{});
@@ -2777,260 +2771,4 @@ try { return await fetch(url,o); } finally { clearTimeout(t); }
 return fetch(url,o); }
 // ============================================================================
 // v10.55: /test?name=<provider>&ch=<canale>
-// Catena completa di risoluzione dei candidati nuovi (solo diagnostica: non
-// tocca plCache ne /live). Output testo, una riga per step, VERDETTO finale.
-// Provider: matchora, mediahosting, freeshot, timstreams, famelack, damitv.
-// v10.56: testDamitv esteso con analisi completa della pagina /c/<id>.
-// ============================================================================
-const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const TEST_CF = { cacheTtl: 0, cacheEverything: false };
-const MH_TOKEN = 'T4Nz6WCt2Uwlqma4';
-const MH_HOSTS = { cc3: 'https://cc3.screenistream.xyz:8080', cc1: 'https://cc1.screenistream.xyz:8080' };
-const MH_ID_BY_NAME = {
-'dazn 1': 325, 'sky sport uno': 326, 'sky sport f1': 327, 'sky sport calcio': 328,
-'sky sport tennis': 329, 'sky sport motogp': 330, 'sky sport arena': 331,
-'sky sport max': 332, 'sky sport golf': 333, 'sky sport 24': 334,
-'sky sport basket': 335, 'sky sport nba': 335, 'sky sport legend': 336, 'sky sport mix': 337
-};
-const FAMELACK_URLS = {
-'eurosport 1': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_1_it/live.livx/playlist.m3u8',
-'eurosport 2': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_2_it/live.livx/playlist.m3u8'
-};
-async function testEp(u, env) {
-if (!diagOk(u, env)) return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT());
-const name = (u.searchParams.get('name') || '').toLowerCase();
-const chRaw = u.searchParams.get('ch') || '';
-const ch = chRaw.toLowerCase();
-if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
-const L = ['TVNOW-CF v10.56 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
-try {
-if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', u.searchParams.get('fx') || '', L);
-else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
-else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
-else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
-else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
-else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
-else return R('provider sconosciuto: ' + name, 200, TXT());
-} catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
-L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
-return R(L.join('\n'), 200, TXT());
-}
-async function testGet(url, headers, ms) {
-return fetchT(url, { headers: headers, cf: TEST_CF, redirect: 'follow' }, ms || 12000);
-}
-async function probePl(url, ref, L, label) {
-const h = { 'user-agent': UA_TEST };
-if (ref) { h['referer'] = ref; h['origin'] = ref.replace(/\/+$/, ''); }
-let r; try { r = await testGet(url, h); }
-catch (e) { L.push(label + ': ERR fetch ' + (e && e.message ? e.message : String(e))); return null; }
-let b = ''; try { b = await r.text(); } catch (e) { b = ''; }
-const ok = r.status < 300 && b.indexOf('#EXTM3U') === 0;
-if (ok) L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | OK m3u8: ' + b.split('\n').slice(0, 3).join(' / ').slice(0, 160));
-else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
-return ok ? url : null;
-}
-async function testMatchora(ch, fxq, L) {
-const H = { 'user-agent': UA_TEST, 'referer': 'https://matchora.st/', 'origin': 'https://matchora.st' };
-const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), H);
-const sb = await r0.text();
-L.push('search: HTTP ' + r0.status + ' | len ' + sb.length);
-let pick = null;
-const re = /\{"name":\s*"([^"]+)",\s*"cc":\s*"([A-Z]{2})"[\s\S]{0,400}?"id":\s*"(\d+)"/g; let m;
-while ((m = re.exec(sb)) !== null) { if (m[2] === 'IT') { pick = { name: m[1], cc: m[2], id: m[3] }; break; } if (!pick) pick = { name: m[1], cc: m[2], id: m[3] }; }
-if (!pick) { const f = sb.match(/"id":\s*"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
-if (!pick) { L.push('nessun canale trovato per ' + ch + ' | head: ' + sb.slice(0, 160).replace(/\s+/g, ' ')); return; }
-L.push('canale: ' + pick.name + ' [' + pick.cc + '] id=' + pick.id);
-let url = null;
-if (fxq) url = await matchoraPlay(pick.id, fxq, H, L);
-if (!url) {
-const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', H, 15000);
-const eb = await ev.text();
-L.push('schedule live: HTTP ' + ev.status + ' | len ' + eb.length);
-const evRe = /"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\])/g;
-let em; const evs = [];
-while ((em = evRe.exec(eb)) !== null) { if (em[2].replace(/[\s"[\]{}]/g, '').length > 2) evs.push({ id: em[1], chs: em[2] }); }
-L.push('eventi live con canali (' + evs.length + '): ' + (evs.length ? evs.slice(0, 6).map(function (e) { const nm = (e.chs.match(/"name":\s*"([^"]+)"/) || [])[1] || '?'; return e.id + '=' + nm; }).join(' | ') : 'nessuno'));
-let fx = fxq;
-if (!fx) { for (let i = 0; i < evs.length; i++) { if (evs[i].chs.toLowerCase().indexOf(pick.name.toLowerCase()) >= 0) { fx = evs[i].id; break; } } }
-if (fx) url = await matchoraPlay(pick.id, fx, H, L);
-else if (evs.length) url = await matchoraPlay(pick.id, evs[0].id, H, L);
-}
-if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
-}
-const PLAY_ORIGINS = ['https://matchora.st', 'https://matchora.to', 'https://matchora.pro'];
-async function matchoraPlay(chId, fx, H, L) {
-const deadline = Date.now() + 20000;
-for (let oi = 0; oi < PLAY_ORIGINS.length; oi++) {
-const base = PLAY_ORIGINS[oi];
-for (let t = 0; t < 6 && Date.now() < deadline; t++) {
-const r = await testGet(base + '/api/play/' + chId + (fx ? '?fx=' + fx : ''), H);
-const b = await r.text();
-let j = null; try { j = JSON.parse(b); } catch (e) {}
-L.push('play[' + base.replace('https://', '') + '](ch=' + chId + ', fx=' + fx + ') t=' + t + ': HTTP ' + r.status + ' | ' + b.slice(0, 160).replace(/\s+/g, ' '));
-if (j && j.ready && j.url) return j.url;
-if (!j || (j.reason && j.reason !== 'warming')) break;
-await new Promise(function (res) { setTimeout(res, 2000); });
-}
-}
-return null;
-}
-async function testMediahosting(ch, L) {
-let id = MH_ID_BY_NAME[ch];
-if (!id && /^\d+$/.test(ch)) id = parseInt(ch, 10);
-if (!id) { L.push('canale non in mappa: ' + ch + ' | mappa: ' + Object.keys(MH_ID_BY_NAME).join(', ')); return; }
-const hosts = ['cc3', 'cc1'];
-for (let i = 0; i < hosts.length; i++) {
-const hid = hosts[i] === 'cc1' ? (id - 96) : id;
-const base = MH_HOSTS[hosts[i]];
-const ok = await probePl(base + '/stream/' + hid + '/index.m3u8?token=' + MH_TOKEN, base + '/', L, hosts[i] + ':' + hid);
-if (ok) return;
-}
-}
-async function testFreeshot(code, L) {
-const go = 'https://popcdn.day/go.php?stream=' + encodeURIComponent(code);
-const r0 = await testGet(go, { 'user-agent': UA_TEST, 'referer': 'https://thisnot.business/' });
-const b0 = await r0.text();
-L.push('go.php (' + code + '): HTTP ' + r0.status + ' | len ' + b0.length);
-const m = b0.match(/frameborder="0"\s+src="([^"]+)"/i) || b0.match(/<iframe[^>]+src="([^"]+)"/i);
-if (!m) { L.push('iframe non trovato | head: ' + b0.slice(0, 200).replace(/\s+/g, ' ')); return; }
-L.push('iframe: ' + m[1].slice(0, 120));
-await probePl(m[1].replace('embed.html', 'index.fmp4.m3u8'), 'https://thisnot.business/', L, 'playlist');
-}
-async function testTimstreams(ch, L) {
-const r0 = await testGet('https://tim-streams.com/api/channels', { 'user-agent': UA_TEST }, 15000);
-const b0 = await r0.text();
-L.push('catalogo: HTTP ' + r0.status + ' | len ' + b0.length);
-const q = ch.replace(/[-_]+/g, ' ').trim();
-const parts = b0.split('},{');
-let embed = null, nome = '';
-for (let i = 0; i < parts.length; i++) {
-const nm = (parts[i].match(/"name":"([^"]+)"/) || [])[1];
-if (!nm) continue;
-const nml = nm.toLowerCase();
-if (nml.indexOf(q) >= 0 || q.indexOf(nml) >= 0 || nml.replace(/\s+/g, '-').indexOf(ch) >= 0) {
-const us = parts[i].match(/"url":"(https?:\/\/[^"]+)"/g);
-if (us && us.length) { embed = us[us.length - 1].slice(9, -1); nome = nm; break; }
-}
-}
-if (!embed) { L.push('canale non trovato nel catalogo (API troncata?): cerca ' + ch); return; }
-L.push('canale: ' + nome + ' | embed: ' + embed.slice(0, 100));
-const org = embed.split('/').slice(0, 3).join('/');
-const r1 = await testGet(embed, { 'user-agent': UA_TEST, 'referer': 'https://tim-streams.com/' });
-const b1 = await r1.text();
-L.push('embed: HTTP ' + r1.status + ' | len ' + b1.length);
-let m3u8 = null;
-const xm = b1.match(/var\s+\w+\s*=\s*\[([\d,]+)\]\s*,\s*\w+\s*=\s*(\d+)\s*,\s*\w+\s*=\s*(\d+)/);
-if (xm) {
-let dec = '';
-const arr = xm[1].split(','), xo = parseInt(xm[2], 10), su = parseInt(xm[3], 10);
-for (let i = 0; i < arr.length; i++) dec += String.fromCharCode(((parseInt(arr[i], 10) ^ xo) - su) % 256);
-const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-if (um) { m3u8 = um[0]; L.push('XOR: decodificato'); }
-else L.push('XOR: decodificato ma nessun m3u8 | head: ' + dec.slice(0, 120).replace(/\s+/g, ' '));
-}
-if (!m3u8) {
-const tu = (b1.match(/name="tu"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tu"/i) || [])[1];
-const tk = (b1.match(/name="tk"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tk"/i) || [])[1];
-const tok = tu || (tk ? 'https://tims-001.servehttp.com/p/' + tk : null);
-if (tok) {
-L.push('ticket: ' + tok.slice(0, 90));
-const r2 = await testGet(tok, { 'user-agent': UA_TEST, 'referer': embed, 'origin': org });
-const buf = new Uint8Array(await r2.arrayBuffer());
-L.push('ticket: HTTP ' + r2.status + ' | bytes ' + buf.length);
-if (buf.length > 8) {
-const tk2 = tok.slice(tok.lastIndexOf('/') + 1);
-const s0 = buf[0]; let dec = '';
-for (let i = 1; i < buf.length; i++) dec += String.fromCharCode(buf[i] ^ tk2.charCodeAt((i - 1) % tk2.length) ^ ((s0 + i - 1) & 255));
-const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-if (um) m3u8 = um[0];
-}
-} else L.push('ne XOR ne meta tu/tk | head: ' + b1.slice(0, 200).replace(/\s+/g, ' '));
-}
-if (m3u8) await probePl(m3u8, org + '/', L, 'playlist');
-else L.push('m3u8 non estratto');
-}
-async function testFamelack(ch, L) {
-const url = FAMELACK_URLS[ch];
-if (!url) { L.push('canali disponibili: ' + Object.keys(FAMELACK_URLS).join(', ')); return; }
-await probePl(url, null, L, 'playlist ' + ch);
-}
-// v10.56: analisi COMPLETA di ondemand.st: catalogo + pagina /c/<id> +
-// iframe + estrattori (chiaro/SRC/_econfig/XOR) + pattern PNG/zlib.
-async function testDamitv(ch, L) {
-const H = { 'user-agent': UA_TEST, 'referer': 'https://ondemand.st/', 'origin': 'https://ondemand.st' };
-const r0 = await testGet('https://ondemand.st/papi/matches/all', H, 15000);
-const b0 = await r0.text();
-L.push('matches/all: HTTP ' + r0.status + ' | len ' + b0.length);
-const re = /\{"id":"([^"]+)","title":"([^"]+)"/g; let m; const hits = [];
-while ((m = re.exec(b0)) !== null) { if (m[2].toLowerCase().indexOf(ch) >= 0) hits.push({ id: m[1], title: m[2].trim() }); }
-L.push('canali trovati (' + hits.length + '): ' + (hits.length ? hits.slice(0, 6).map(h => h.id + '::' + h.title).join(' | ') : 'nessuno'));
-if (!hits.length) return;
-const pick = hits[0];
-const pageUrl = 'https://ondemand.st/c/' + pick.id;
-L.push('');
-L.push('=== PAGINA /c/' + pick.id + ' (' + pick.title + ') ===');
-let r1; try { r1 = await testGet(pageUrl, H, 15000); }
-catch (e) { L.push('pagina ERR: ' + (e && e.message ? e.message : String(e))); return; }
-const b1 = await r1.text();
-L.push('pagina: HTTP ' + r1.status + ' | len ' + b1.length);
-if (!r1.ok) { L.push('pagina non accessibile'); return; }
-const iframes = [];
-for (const im of String(b1).matchAll(/<iframe[^>]*src=["']([^"']+)["'][^>]*>/gi)) { if (iframes.length >= 4) break; iframes.push(im[1]); }
-L.push('iframe: ' + (iframes.length ? iframes.join(' | ') : 'nessuno'));
-const pageM3u8 = (b1.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
-L.push('m3u8 in pagina: ' + (pageM3u8.length ? pageM3u8.slice(0, 3).join(' | ') : 'nessuno'));
-for (const u of pageM3u8.slice(0, 2)) {
-const ok = await probePl(u, 'https://ondemand.st/', L, 'playlist-pagina');
-if (ok) return;
-}
-const econfig = String(b1).match(/window\._econfig\s*=\s*["']([^"']+)["']/);
-if (econfig) L.push('_econfig trovato (len ' + econfig[1].length + ')');
-const xorScript = xorDecodeScript(b1);
-if (xorScript) {
-const um = xorScript.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-if (um) {
-L.push('XOR pagina: m3u8 estratto');
-if (await probePl(um[0], 'https://ondemand.st/', L, 'playlist-xor')) return;
-}
-}
-for (let fi = 0; fi < iframes.length; fi++) {
-let iframeUrl = iframes[fi];
-if (iframeUrl.startsWith('//')) iframeUrl = 'https:' + iframeUrl;
-if (!/^https?:/i.test(iframeUrl)) continue;
-L.push('');
-L.push('=== IFRAME ' + (fi + 1) + '/' + iframes.length + ': ' + iframeUrl.slice(0, 100) + ' ===');
-let r2;
-try { r2 = await testGet(iframeUrl, H, 12000); }
-catch (e) { L.push('iframe ERR: ' + (e && e.message ? e.message : String(e))); continue; }
-const b2 = await r2.text();
-L.push('iframe: HTTP ' + r2.status + ' | len ' + b2.length);
-if (!r2.ok) continue;
-const iframeM3u8 = (b2.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
-L.push('m3u8 iframe: ' + (iframeM3u8.length ? iframeM3u8.slice(0, 3).join(' | ') : 'nessuno'));
-for (const u of iframeM3u8.slice(0, 2)) {
-if (await probePl(u, iframeUrl, L, 'playlist-iframe')) return;
-}
-const src = String(b2).match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+)["']/i);
-if (src) {
-L.push('const SRC: ' + src[1].slice(0, 120));
-if (await probePl(src[1], iframeUrl, L, 'playlist-SRC')) return;
-}
-const xorIframe = xorDecodeScript(b2);
-if (xorIframe) {
-const um = xorIframe.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-if (um) {
-L.push('XOR iframe: m3u8 estratto');
-if (await probePl(um[0], iframeUrl, L, 'playlist-xor-iframe')) return;
-}
-}
-const dc = String(b2).match(/data-config=["']([^"']+)["']/);
-if (dc) L.push('data-config: ' + dc[1].slice(0, 120));
-const tu = (b2.match(/name="tu"\s+content="([^"]+)"/i) || b2.match(/content="([^"]+)"\s+name="tu"/i) || [])[1];
-const tk = (b2.match(/name="tk"\s+content="([^"]+)"/i) || b2.match(/content="([^"]+)"\s+name="tk"/i) || [])[1];
-if (tu || tk) L.push('ticket meta: tu=' + (tu || '-') + ' tk=' + (tk ? tk.slice(0, 60) : '-'));
-const png = /tiktok|\.png|zlib|pako|inflate|decompress/i.test(b2);
-L.push('pattern PNG/TikTok/zlib: ' + (png ? 'SI (probabile decoder lato browser)' : 'no'));
-}
-L.push('');
-L.push('NOTA: se l unico output trovato e\' "pattern PNG/TikTok/zlib: SI" allora i flussi sono PNG-zlib decodificati dal browser e NON sono servibili direttamente dal Worker (serve DecompressionStream + riscrittura m3u8, molto costoso).');
-}
+// Catena completa di ris
