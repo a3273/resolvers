@@ -1,17 +1,17 @@
 // ============================================================================
-// TVNOW-CF v10.58 - ONDEMAND (probe) + MATCHORA (resolver completo)
+// TVNOW-CF v10.58 - ONDEMAND (tv-list + probe) + MATCHORA (resolver completo)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.58 - Due moduli append-only in coda al file:
+// v10.58 - Due moduli APPEND-ONLY in coda al file (nessuna riscrittura del corpo):
 //    (1) ONDEMAND: catalogo CORRETTO /papi/tv-list (535 canali, 37 Italy;
-//    /papi/matches/all conteneva solo match live), stream su 3 host
-//    (messi.damitv.st, damitv.st, ondemand.st) con probe a matrice di
-//    profili header + tentativo DecompressionStream; /ondemand?id=&probe=1.
-//    (2) MATCHORA: resolver completo search(IT) -> schedule live (fx) ->
-//    play API con polling ready/url su 3 origini; /matchora?ch=&fx=&probe=1.
-//    Matchora restituisce un URL DIRETTO nel JSON: niente decode browser,
-//    quindi e' il fallback naturale se ondemand resta gated (403).
-//    Whitelist estesa a runtime (push), PROV_CFG estesa a runtime.
+//    /papi/matches/all conteneva solo match live + pochi 24/7), stream su
+//    messi.damitv.st / damitv.st / ondemand.st con probe a matrice di profili
+//    header + tentativo DecompressionStream; /ondemand?id=<hash>&probe=1.
+//    (2) MATCHORA: search(IT) -> schedule live (fx) -> play API con polling
+//    ready/url su 3 origini. L'URL arriva DIRETTO nel JSON: nessun decode
+//    browser, quindi e' il fallback naturale se ondemand resta gated (403).
+//    /matchora?ch=<nome>&fx=<event>&probe=1.
+//    Whitelist e PROV_CFG estese a runtime dai moduli (push).
 //    /live invariato: Vavoo primario, Daddy e NTV come prima.
 //
 // v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
@@ -140,8 +140,8 @@ case '/live':  return await live(u, P, env, null);
 case '/ntv':   return await live(u, P, env, 'ntv');
 case '/vavoo': return await live(u, P, env, 'vavoo');
 case '/daddy': return await live(u, P, env, 'daddy');
-case '/ondemand': return await ondemandEp(u, P, env);
 case '/matchora': return await matchoraEp(u, P, env);
+case '/ondemand': return await ondemandEp(u, P, env);
 case '/seg':   return await seg(u, req, env);
 case '/grep':  return await grepEp(u, env);
 case '/player': return await player(u, P);
@@ -2580,24 +2580,27 @@ return [VER,
 function uso(P) { return [VER,'',
 '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
 '  /live?ch=<slug>&strict264=1  forza H264',
+'  /matchora?ch=<nome>        matchora: search->schedule->play | &probe=1',
 '  /ondemand?id=<hash>        ondemand.st (tv-list) | &probe=1 matrice',
-'  /matchora?ch=<nome>        matchora search->schedule->play | &probe=1',
 '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
 '  /why?ch=<slug>             tempi playlist e segmento + validazione',
 '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
 '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
 '  /debug                     contatori completi',
-'  /test?name=<p>&ch=<c>      catena completa dei candidati (matchora,',
-'                             mediahosting, freeshot, timstreams,',
-'                             famelack, damitv); k= se token',
+'  /test?name=<p>&ch=<c>      catena completa di risoluzione dei candidati',
+'                             nuovi (matchora, mediahosting, freeshot,',
+'                             timstreams, famelack, damitv); k= se token',
 '',
-'v10.58: moduli append-only ONDEMAND (tv-list + 3 host + probe matrice +',
-'  DecompressionStream) e MATCHORA (search IT -> schedule fx -> play con',
-'  polling, URL diretto nel JSON: fallback naturale se ondemand e\' gated).',
-'  v10.55: endpoint /test; v10.54: Daddy budget subrequest reale (45/30),',
-'  player morti saltati; v10.53: profilo fetch sul 403 + master in chiaro;',
-'  v10.52: watch.php -> 7 player, header navigazione, blob ads rimosso;',
-'  /grep e /rawu?off= per diag.',''].join('\n'); }
+'v10.58: moduli append-only MATCHORA (resolver completo, URL diretto nel',
+'  JSON) e ONDEMAND (catalogo tv-list + 3 host + probe matrice + inflate).',
+'  v10.55: endpoint /test per i provider candidati della ricerca (nessun',
+'  cambio a /live: Vavoo primario, Daddy invariato); v10.54: Daddy = budget',
+'  subrequest reale (45 tot / 30 daddy, fetchD blocca anche sul budget',
+'  totale), player dello stesso provider morto saltati, catena di fallback',
+'  solo con marker reali; v10.53: fallback profilo fetch() sul 403 del',
+'  player, master in chiaro (const SRC); v10.52: watch.php -> 7 player',
+'  (provider che ruotano), header da navigazione per le pagine, budget',
+'  subrequest, blob ads rimosso; /grep e /rawu?off= per diag.',''].join('\n'); }
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
 function HLS_NO_CACHE() {
@@ -2722,7 +2725,6 @@ if (ok) L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | OK m3u8
 else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
 return ok ? url : null;
 }
-const PLAY_ORIGINS = ['https://matchora.st', 'https://matchora.to', 'https://matchora.pro'];
 async function testMediahosting(ch, L) {
 let id = MH_ID_BY_NAME[ch];
 if (!id && /^\d+$/.test(ch)) id = parseInt(ch, 10);
@@ -2740,4 +2742,20 @@ const go = 'https://popcdn.day/go.php?stream=' + encodeURIComponent(code);
 const r0 = await testGet(go, { 'user-agent': UA_TEST, 'referer': 'https://thisnot.business/' });
 const b0 = await r0.text();
 L.push('go.php (' + code + '): HTTP ' + r0.status + ' | len ' + b0.length);
-const m = b0.
+const m = b0.match(/frameborder="0"\s+src="([^"]+)"/i) || b0.match(/<iframe[^>]+src="([^"]+)"/i);
+if (!m) { L.push('iframe non trovato | head: ' + b0.slice(0, 200).replace(/\s+/g, ' ')); return; }
+L.push('iframe: ' + m[1].slice(0, 120));
+await probePl(m[1].replace('embed.html', 'index.fmp4.m3u8'), 'https://thisnot.business/', L, 'playlist');
+}
+async function testTimstreams(ch, L) {
+const r0 = await testGet('https://tim-streams.com/api/channels', { 'user-agent': UA_TEST }, 15000);
+const b0 = await r0.text();
+L.push('catalogo: HTTP ' + r0.status + ' | len ' + b0.length);
+const q = ch.replace(/[-_]+/g, ' ').trim();
+const parts = b0.split('},{');
+let embed = null, nome = '';
+for (let i = 0; i < parts.length; i++) {
+const nm = (parts[i].match(/"name":"([^"]+)"/) || [])[1];
+if (!nm) continue;
+const nml = nm.toLowerCase();
+if (nml.indexOf(q) >= 0 || q.indexOf(nml) >= 0 || nml.replace(/\s+/g, '-').indexOf(ch) >= 0)
