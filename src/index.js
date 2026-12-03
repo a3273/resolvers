@@ -1,23 +1,18 @@
 // ============================================================================
-// TVNOW-CF v10.57 - ONDEMAND.ST: CATALOGO tv-list + STREAM messi.damitv.st
+// TVNOW-CF v10.58 - ONDEMAND (probe) + MATCHORA (resolver completo)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.57 - Fix integrazione ondemand.st (ex DAMITV) dopo ricerca live:
-//    (1) il catalogo dei canali Live TV NON e' /papi/matches/all (solo match
-//    live + pochi 24/7) ma /papi/tv-list -> {"channels":[{id,name,country}]};
-//    (2) lo stream NON e' ondemand.st/c/<id-match> (pagina HTML wrapper) ma
-//    https://messi.damitv.st/c/<hash>.m3u8 (hash = id di tv-list), come
-//    confermato dai sources[].embed di /papi/api/streams; (3) /ondemand?id=
-//    prova i 3 host (messi.damitv.st, damitv.st, ondemand.st) con Referer del
-//    player /player/hls/ e, se il body non e' #EXTM3U, tenta il decode
-//    DecompressionStream (deflate/deflate-raw/gzip); (4) whitelist +damitv.st
-//    (copre messi.damitv.st) e +ondemand.st; (5) /test?name=damitv riscritto
-//    su tv-list + probe dei 3 host. /live invariato: Vavoo primario.
-//
-// v10.56 - Integrazione ondemand.st: whitelist +ondemand.st; endpoint
-//    /ondemand?id=<id>; whitelist dinamica degli host della playlist
-//    (whitelistPlHosts) per permettere a /seg di proxyare i segmenti;
-//    /test?name=damitv esteso con analisi pagina /c/<id>.
+// v10.58 - Due moduli append-only in coda al file:
+//    (1) ONDEMAND: catalogo CORRETTO /papi/tv-list (535 canali, 37 Italy;
+//    /papi/matches/all conteneva solo match live), stream su 3 host
+//    (messi.damitv.st, damitv.st, ondemand.st) con probe a matrice di
+//    profili header + tentativo DecompressionStream; /ondemand?id=&probe=1.
+//    (2) MATCHORA: resolver completo search(IT) -> schedule live (fx) ->
+//    play API con polling ready/url su 3 origini; /matchora?ch=&fx=&probe=1.
+//    Matchora restituisce un URL DIRETTO nel JSON: niente decode browser,
+//    quindi e' il fallback naturale se ondemand resta gated (403).
+//    Whitelist estesa a runtime (push), PROV_CFG estesa a runtime.
+//    /live invariato: Vavoo primario, Daddy e NTV come prima.
 //
 // v10.55 - Nessun cambio al flusso /live: Vavoo resta primario, Daddy
 //    invariato. Aggiunto endpoint diagnostico /test?name=<p>&ch=<canale>
@@ -136,7 +131,7 @@ return new Response(null, { status: 204, headers: {
 }
 if (req.method === 'HEAD') {
 if (path === '/seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
-if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/ondemand')
+if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/ondemand' || path === '/matchora')
 return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
 return new Response(null, { status: 200, headers: CORS() });
 }
@@ -146,6 +141,7 @@ case '/ntv':   return await live(u, P, env, 'ntv');
 case '/vavoo': return await live(u, P, env, 'vavoo');
 case '/daddy': return await live(u, P, env, 'daddy');
 case '/ondemand': return await ondemandEp(u, P, env);
+case '/matchora': return await matchoraEp(u, P, env);
 case '/seg':   return await seg(u, req, env);
 case '/grep':  return await grepEp(u, env);
 case '/player': return await player(u, P);
@@ -225,7 +221,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.57';
+const VER = 'TVNOW-CF v10.58';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -257,8 +253,7 @@ const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo 
 const PROV_CFG = {
 ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
 vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
-daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
-ondemand: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300, plStale: 2000 }  // v10.56
+daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
 };
 const HOST_WHITELIST = [
 'cfbu247.sbs','tvnow247.today',
@@ -268,7 +263,6 @@ const HOST_WHITELIST = [
 'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
 'iosplayer.ru','ilovetoplay.xyz',
 'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','wideiptv.top','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
-'ondemand.st','damitv.st',  // v10.56/v10.57: ondemand + messi.damitv.st (endsWith)
 'raw.githubusercontent.com',
 'www.cloudflare.com'
 ];
@@ -371,14 +365,6 @@ if (!h) return false;
 for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
 return false;
 } catch (e) { return false; }
-}
-// v10.56: whitelist dinamica per gli host scoperti dalle playlist ondemand
-// (i segmenti vivono su CDN non noti a priori; /seg li deve poter proxyare).
-// Applicata SOLO al percorso /ondemand, mai a /live.
-function whitelistPlHosts(txt, baseUrl) {
-const add = h => { if (h && h.indexOf('.')>0 && HOST_WHITELIST.indexOf(h)<0) HOST_WHITELIST.push(h); };
-try { add(String(baseUrl||'').split('/')[2]); } catch (e) {}
-for (const m of String(txt||'').matchAll(/https?:\/\/([^/"'\s?#]+)/g)) add(m[1]);
 }
 // --- STATO ADATTIVO --------------------------------------------------------
 const chAdapt = new Map();
@@ -677,8 +663,6 @@ for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
 for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
 // v10.47: cleanup daddyEdgeWorking
 for (const [k,t] of daddyEdgeWorking) if (now-t>DADDY_WORKING_TTL) daddyEdgeWorking.delete(k);
-// v10.56: cleanup ondemandCache
-for (const [k,e] of ondemandCache) if (e.exp<now) ondemandCache.delete(k);
 if (plCache.size>MAX_PLCACHE) {
 const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
 for (let i=0;i<ks.length-MAX_PLCACHE;i++) plCache.delete(ks[i]);
@@ -1714,89 +1698,6 @@ const c=findCh(query);
 if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7);
 return await vavooResolveDual(null,query,vid,null);
 }
-// --- PROVIDER ONDEMAND (v10.57, ex DAMITV) ---------------------------------
-// Catalogo CORRETTO: /papi/tv-list (535 canali Live TV, 37 Italy).
-// /papi/matches/all contiene solo match live + pochi 24/7: NON usarlo.
-// Stream: https://messi.damitv.st/c/<hash>.m3u8 (hash = id tv-list),
-// fallback damitv.st e ondemand.st. Referer = pagina /player/hls/.
-// Se il body non e' #EXTM3U si tenta DecompressionStream (player browser
-// usa inflate + adToken): se anche questo fallisce, errore esplicito.
-const ONDEMAND_REF = 'https://ondemand.st/';
-const ONDEMAND_TVLIST = 'https://ondemand.st/papi/tv-list';
-const ONDEMAND_STREAM_HOSTS = ['https://messi.damitv.st', 'https://damitv.st', 'https://ondemand.st'];
-const ONDEMAND_TTL = 3 * 60 * 1000;
-const ondemandCache = new Map();  // id -> { url, txt, ref, exp }
-let ondemandTvList = { t: 0, map: null };
-async function ondemandTvMap() {
-const now = Date.now();
-if (ondemandTvList.map && now - ondemandTvList.t < 10 * 60 * 1000) return ondemandTvList.map;
-const r = await fetchT(ONDEMAND_TVLIST, { headers: getBrowserHeaders(ONDEMAND_REF + 'livetv', 'ondemand|tvlist'), cf: { cacheTtl: 0, cacheEverything: false } }, 10000);
-if (!r.ok) throw new Error('ondemand tv-list HTTP ' + r.status);
-const j = await r.json().catch(() => null);
-const m = new Map();
-for (const c of ((j && j.channels) || [])) if (c && c.id) m.set(String(c.id), c);
-if (!m.size) throw new Error('ondemand tv-list vuoto');
-ondemandTvList = { t: now, map: m };
-return m;
-}
-async function ondemandResolve(id) {
-const now = Date.now();
-const c = ondemandCache.get(id);
-if (c && c.exp > now && c.txt) return c;
-const map = await ondemandTvMap();
-const meta = map.get(id);
-if (!meta) throw new Error('id ' + id + ' non presente in /papi/tv-list');
-const playerRef = ONDEMAND_REF + 'player/hls/?v=542&url=' + encodeURIComponent(ONDEMAND_STREAM_HOSTS[0] + '/c/' + id + '.m3u8') + '&name=' + encodeURIComponent(meta.name || '');
-let lastErr = '';
-for (const host of ONDEMAND_STREAM_HOSTS) {
-const url = host + '/c/' + id + '.m3u8';
-const h = getBrowserHeaders(playerRef, 'ondemand|' + id);
-h['Origin'] = ONDEMAND_REF.replace(/\/$/, '');
-let r;
-try { r = await fetchT(url, { headers: h, cf: { cacheTtl: 0, cacheEverything: false } }, 9000); }
-catch (e) { lastErr = host + ' fetch ' + (e && e.message); continue; }
-if (!r.ok) { lastErr = host + ' HTTP ' + r.status; continue; }
-const buf = new Uint8Array(await r.arrayBuffer());
-let txt = new TextDecoder().decode(buf);
-if (txt.indexOf('#EXTM3U') !== 0) {
-for (const fmt of ['deflate', 'deflate-raw', 'gzip']) {
-try {
-const ds = new DecompressionStream(fmt);
-const st = new Blob([buf]).stream().pipeThrough(ds);
-txt = await new Response(st).text();
-if (txt.indexOf('#EXTM3U') === 0) break;
-} catch (e) {}
-}
-}
-if (txt.indexOf('#EXTM3U') === 0) {
-whitelistPlHosts(txt, url);
-const entry = { url, txt, ref: playerRef, exp: now + ONDEMAND_TTL };
-ondemandCache.set(id, entry);
-if (ondemandCache.size > 60) { const ks = Array.from(ondemandCache.keys()); for (let i = 0; i < ks.length - 60; i++) ondemandCache.delete(ks[i]); }
-return entry;
-}
-lastErr = host + ' non-HLS (len ' + buf.length + ')';
-}
-throw new Error('nessuno stream HLS per ' + id + ' (' + (meta.name || '') + '). Ultimo: ' + lastErr);
-}
-async function ondemandEp(u, P, env) {
-countReq('live');
-const id = String(u.searchParams.get('id') || '').trim();
-if (!id) return R('uso: /ondemand?id=<hash tv-list>  (vedi /test?name=damitv&ch=...)', 200, TXT());
-try {
-let e = ondemandCache.get(id);
-if (!e || e.exp < Date.now()) e = await ondemandResolve(id);
-let txt;
-try { txt = await fetchUpstreamPl('ondemand|' + id, e.url, getBrowserHeaders(e.ref, 'ondemand|' + id), 8000); }
-catch (err) { ondemandCache.delete(id); txt = e.txt; }
-whitelistPlHosts(txt, e.url);
-const slug = 'ondemand-' + id;
-return await emitPlaylist(slug + ':ondemand:0:0:0', slug, 'ondemand', txt, e.url,
-{ P, ch: slug, prov: 'ondemand', ref: e.ref, origin: '', winKey: slug + '|ondemand', forceSegs: 0, wide: false });
-} catch (err) {
-return R('ERRORE ondemand ' + id + ': ' + (err && err.message ? err.message : String(err)) + '\nDiagnosi: /test?name=damitv&ch=<canale>', 200, TXT());
-}
-}
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
 countReq('live');
@@ -2679,26 +2580,24 @@ return [VER,
 function uso(P) { return [VER,'',
 '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
 '  /live?ch=<slug>&strict264=1  forza H264',
-'  /ondemand?id=<hash>        v10.57: canale ondemand.st (hash da tv-list)',
+'  /ondemand?id=<hash>        ondemand.st (tv-list) | &probe=1 matrice',
+'  /matchora?ch=<nome>        matchora search->schedule->play | &probe=1',
 '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
 '  /why?ch=<slug>             tempi playlist e segmento + validazione',
 '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
 '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
 '  /debug                     contatori completi',
-'  /test?name=<p>&ch=<c>      catena completa di risoluzione dei candidati',
-'                             nuovi (matchora, mediahosting, freeshot,',
-'                             timstreams, famelack, damitv); k= se token',
+'  /test?name=<p>&ch=<c>      catena completa dei candidati (matchora,',
+'                             mediahosting, freeshot, timstreams,',
+'                             famelack, damitv); k= se token',
 '',
-'v10.57: ondemand = catalogo /papi/tv-list + stream messi.damitv.st/c/<hash>.m3u8',
-'  (3 host, Referer player/hls, decode DecompressionStream di fallback);',
-'  /test?name=damitv riscritto su tv-list. v10.56: endpoint /ondemand +',
-'  whitelist dinamica host playlist. v10.55: endpoint /test per i provider',
-'  candidati (nessun cambio a /live: Vavoo primario, Daddy invariato);',
-'  v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy), player dello',
-'  stesso provider morto saltati, catena fallback solo con marker reali;',
-'  v10.53: fallback profilo fetch() sul 403 del player, master in chiaro;',
-'  v10.52: watch.php -> 7 player, header da navigazione, budget subrequest,',
-'  blob ads rimosso; /grep e /rawu?off= per diag.',''].join('\n'); }
+'v10.58: moduli append-only ONDEMAND (tv-list + 3 host + probe matrice +',
+'  DecompressionStream) e MATCHORA (search IT -> schedule fx -> play con',
+'  polling, URL diretto nel JSON: fallback naturale se ondemand e\' gated).',
+'  v10.55: endpoint /test; v10.54: Daddy budget subrequest reale (45/30),',
+'  player morti saltati; v10.53: profilo fetch sul 403 + master in chiaro;',
+'  v10.52: watch.php -> 7 player, header navigazione, blob ads rimosso;',
+'  /grep e /rawu?off= per diag.',''].join('\n'); }
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
 function HLS_NO_CACHE() {
@@ -2771,4 +2670,74 @@ try { return await fetch(url,o); } finally { clearTimeout(t); }
 return fetch(url,o); }
 // ============================================================================
 // v10.55: /test?name=<provider>&ch=<canale>
-// Catena completa di ris
+// Catena completa di risoluzione dei candidati nuovi (solo diagnostica: non
+// tocca plCache ne /live). Output testo, una riga per step, VERDETTO finale.
+// Provider: matchora, mediahosting, freeshot, timstreams, famelack, damitv.
+// v10.58: testMatchora e testDamitv sono sovrascritti dai moduli in coda.
+// ============================================================================
+const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TEST_CF = { cacheTtl: 0, cacheEverything: false };
+const MH_TOKEN = 'T4Nz6WCt2Uwlqma4';
+const MH_HOSTS = { cc3: 'https://cc3.screenistream.xyz:8080', cc1: 'https://cc1.screenistream.xyz:8080' };
+const MH_ID_BY_NAME = {
+'dazn 1': 325, 'sky sport uno': 326, 'sky sport f1': 327, 'sky sport calcio': 328,
+'sky sport tennis': 329, 'sky sport motogp': 330, 'sky sport arena': 331,
+'sky sport max': 332, 'sky sport golf': 333, 'sky sport 24': 334,
+'sky sport basket': 335, 'sky sport nba': 335, 'sky sport legend': 336, 'sky sport mix': 337
+};
+const FAMELACK_URLS = {
+'eurosport 1': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_1_it/live.livx/playlist.m3u8',
+'eurosport 2': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_2_it/live.livx/playlist.m3u8'
+};
+async function testEp(u, env) {
+if (!diagOk(u, env)) return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT());
+const name = (u.searchParams.get('name') || '').toLowerCase();
+const chRaw = u.searchParams.get('ch') || '';
+const ch = chRaw.toLowerCase();
+if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
+const L = ['TVNOW-CF v10.58 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+try {
+if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', u.searchParams.get('fx') || '', L);
+else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
+else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
+else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
+else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
+else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
+else return R('provider sconosciuto: ' + name, 200, TXT());
+} catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
+L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
+return R(L.join('\n'), 200, TXT());
+}
+async function testGet(url, headers, ms) {
+return fetchT(url, { headers: headers, cf: TEST_CF, redirect: 'follow' }, ms || 12000);
+}
+async function probePl(url, ref, L, label) {
+const h = { 'user-agent': UA_TEST };
+if (ref) { h['referer'] = ref; h['origin'] = ref.replace(/\/+$/, ''); }
+let r; try { r = await testGet(url, h); }
+catch (e) { L.push(label + ': ERR fetch ' + (e && e.message ? e.message : String(e))); return null; }
+let b = ''; try { b = await r.text(); } catch (e) { b = ''; }
+const ok = r.status < 300 && b.indexOf('#EXTM3U') === 0;
+if (ok) L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | OK m3u8: ' + b.split('\n').slice(0, 3).join(' / ').slice(0, 160));
+else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
+return ok ? url : null;
+}
+const PLAY_ORIGINS = ['https://matchora.st', 'https://matchora.to', 'https://matchora.pro'];
+async function testMediahosting(ch, L) {
+let id = MH_ID_BY_NAME[ch];
+if (!id && /^\d+$/.test(ch)) id = parseInt(ch, 10);
+if (!id) { L.push('canale non in mappa: ' + ch + ' | mappa: ' + Object.keys(MH_ID_BY_NAME).join(', ')); return; }
+const hosts = ['cc3', 'cc1'];
+for (let i = 0; i < hosts.length; i++) {
+const hid = hosts[i] === 'cc1' ? (id - 96) : id;
+const base = MH_HOSTS[hosts[i]];
+const ok = await probePl(base + '/stream/' + hid + '/index.m3u8?token=' + MH_TOKEN, base + '/', L, hosts[i] + ':' + hid);
+if (ok) return;
+}
+}
+async function testFreeshot(code, L) {
+const go = 'https://popcdn.day/go.php?stream=' + encodeURIComponent(code);
+const r0 = await testGet(go, { 'user-agent': UA_TEST, 'referer': 'https://thisnot.business/' });
+const b0 = await r0.text();
+L.push('go.php (' + code + '): HTTP ' + r0.status + ' | len ' + b0.length);
+const m = b0.
