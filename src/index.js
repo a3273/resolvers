@@ -2687,3 +2687,21 @@ L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>c.id+'::'
 if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}
 L.push('NOTA: 403 su tutti = gate IP; 200 non-HLS = payload codificato; un solo profilo 200 = gate header.');}
 /* ===== FINE MODULO EXTRA ===== */
+/* ===== PATCH DIAG v10.58b ===== */
+async function testDamitv(ch,L){
+const r0=await testGet(OND+'papi/tv-list',{'user-agent':UA_TEST,'referer':OND+'livetv'},15000);
+const raw=await r0.text();
+L.push('tv-list HTTP '+r0.status+' | len '+raw.length);
+let j=null; try{ j=JSON.parse(raw); }catch(e){ L.push('JSON parse ERR: '+raw.slice(0,120)); }
+const chs=(j&&j.channels)||[];
+L.push('canali '+chs.length);
+if(chs.length){
+L.push('chiavi: '+Object.keys(chs[0]).join(','));
+L.push('sample1: '+JSON.stringify(chs[0]).slice(0,220));
+L.push('sample2: '+JSON.stringify(chs[1]||{}).slice(0,220));
+}
+const hits=chs.filter(c=>Object.values(c).some(v=>typeof v==='string'&&v.toLowerCase().indexOf(ch)>=0));
+L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?')+'::'+(c.name||c.title||JSON.stringify(c).slice(0,50))).join(' | '):'nessuno'));
+if(hits.length){ L.push(''); try{ await ondTry(String(hits[0].id),L); }catch(e){ L.push('ESITO: '+e.message); } }
+}
+/* ===== FINE PATCH DIAG ===== */
