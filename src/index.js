@@ -1,21 +1,21 @@
 // ============================================================================
-// TVNOW-CF v10.58 - WIDEIPTV FIX: SOLO API REFRESH_TOKEN
+// TVNOW-CF v10.58 - WIDEIPTV VIA GITHUB ACTIONS TOKEN PROXY
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.58 - Fix WideIPTV "null": il resolver v10.57 faceva 2 fetch (player HTML
-//    + refresh_token) ma la prima falliva dal Worker. Ora usa SOLO l'API
-//    refresh_token.php (1 fetch, verificata funzionante) e costruisce l'URL
-//    direttamente: cdn.hdm1.net/<ID>/index.m3u8?token=<TOKEN>.
-//    Fallback: se l'API fallisce, prova a parsare l'HTML del player.
-//    Rimosso TVNow.st (nessun canale IT).
+// v10.58 - WideIPTV fix definitivo: wideiptv.top blocca i Worker (403), ma
+//    cdn.hdm1.net NON li blocca (200 con token valido).
+//    Soluzione: GitHub Action (ogni 4 min) fa POST a refresh_token.php
+//    (IP GitHub non bloccati) → salva tokens.json su repo GitHub.
+//    Worker: fetch raw.githubusercontent.com/.../tokens.json → cdn.hdm1.net.
+//    3 fallback: GitHub tokens → direct API → HTML player parsing.
+//    Catalogo: livelive24.com/tv.json (28 canali IT, funziona dal Worker).
 //    4 provider: ntv, vavoo, daddy, wideiptv.
 //
-// v10.57 - Aggiunto WideIPTV (wideiptv.top → cdn.hdm1.net): 10 canali IT
-//    premium (Sky Sport 24/Uno/Calcio/F1/MotoGP/Max/Tennis + DAZN + Eurosport).
-//    Pattern: POST /api/refresh_token.php → cdn.hdm1.net/<ID>/index.m3u8?token=
-//
-// EREDITA DA v10.56: catena DLHD completa, /test endpoint, /grep, budget subrequest.
-// EREDITA DA v10.46: ProviderRoom, awaitFirst RIMOSSO, STALE_FACTOR 4, runway 0.
+// SETUP GITHUB:
+//    1. Crea repo "wideiptv-tokens"
+//    2. Copia .github/workflows/refresh-tokens.yml
+//    3. Abilita Actions, lancia manualmente la prima volta
+//    4. Cambia WIDEIPTV_TOKENS_URL con il tuo repo
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.54: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -1641,23 +1641,57 @@ async function vavooResolve(query,vid) {
 }
 
 // --- PROVIDER WIDEIPTV (v10.58) -------------------------------------------
-// v10.58: semplificato. SOLO API refresh_token (1 fetch), niente parsing HTML.
-// L'URL m3u8 è costruito direttamente: cdn.hdm1.net/<ID>/index.m3u8?token=<TOKEN>
-// Il token si ottiene con POST /api/refresh_token.php (verificato funzionante).
-// Rimosso TVNow.st (nessun canale IT).
-// Inoltre: fetch diretta del catalogo livelive24.com/tv.json per mappare
-// automaticamente i 28 canali IT.
+// v10.58: WideIPTV usa token da GitHub Actions (wideiptv.top blocca i Worker).
+// Flusso: GitHub Action (ogni 4 min) → POST refresh_token.php → tokens.json su GitHub
+// Worker: fetch raw.githubusercontent.com/<repo>/tokens.json → cdn.hdm1.net/<ID>/index.m3u8?token=
+// cdn.hdm1.net NON blocca i Worker (verificato: 200 con token valido).
+// livelive24.com/tv.json funziona dal Worker (catalogo 28 canali IT).
 const WIDEIPTV_TTL = 4 * 60 * 1000;
 const wideiptvCache = new Map();
+// v10.58: URL del repo GitHub con i token (cambia con il tuo repo!)
+const WIDEIPTV_TOKENS_URL = 'https://raw.githubusercontent.com/simone-scorrano-2011/wideiptv-tokens/main/tokens.json';
+let wideiptvTokensCache = null;  // {data, t}
+const WIDEIPTV_TOKENS_TTL = 2 * 60 * 1000;  // cache 2 min (Action gira ogni 4 min)
+async function wideiptvGetTokens() {
+  const now = Date.now();
+  if (wideiptvTokensCache && now - wideiptvTokensCache.t < WIDEIPTV_TOKENS_TTL) {
+    return wideiptvTokensCache.data;
+  }
+  try {
+    const r = await fetchT(WIDEIPTV_TOKENS_URL,
+      { headers: { 'User-Agent': uaFor('wideiptv-tokens'), 'Accept': 'application/json' },
+        cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+    if (r.ok) {
+      const d = await r.json();
+      if (d && d.tokens) {
+        wideiptvTokensCache = { data: d, t: now };
+        return d;
+      }
+    }
+  } catch (e) {
+    log('wideiptv tokens fetch err: '+(e&&e.message));
+  }
+  return wideiptvTokensCache ? wideiptvTokensCache.data : null;
+}
 async function wideiptvResolve(channelId, slug) {
   if (!channelId) return null;
   const now = Date.now();
   const cached = wideiptvCache.get(channelId);
   if (cached && cached.exp > now) return { url: cached.url };
-  const sk2 = (slug||'') + '|wideiptv';
-  // Step 1: ottieni token fresco via API (1 sola fetch)
-  let token = null;
-  let expiresIn = 300;
+  // v10.58: ottieni token da GitHub (non da wideiptv.top che blocca i Worker)
+  const tokensData = await wideiptvGetTokens();
+  if (tokensData && tokensData.tokens && tokensData.tokens[channelId]) {
+    const t = tokensData.tokens[channelId];
+    const token = t.token;
+    const exp = t.exp * 1000;  // exp è in secondi
+    if (token && exp > now + 30000) {  // almeno 30s di validità
+      const url = 'https://cdn.hdm1.net/'+channelId+'/index.m3u8?token='+token;
+      wideiptvCache.set(channelId, { url, exp: Math.min(exp - 30000, now + WIDEIPTV_TTL) });
+      log('wideiptv '+channelId+' OK (GitHub token, exp '+Math.round((exp-now)/1000)+'s)');
+      return { url };
+    }
+  }
+  // Fallback: prova refresh_token.php diretto (potrebbe funzionare se wideiptv.top sblocca)
   try {
     const tr = await fetchT('https://wideiptv.top/api/refresh_token.php', {
       method: 'POST',
@@ -1665,7 +1699,7 @@ async function wideiptvResolve(channelId, slug) {
         'Content-Type': 'application/json',
         'Referer': 'https://wideiptv.top/player/'+channelId,
         'Origin': 'https://wideiptv.top',
-        'User-Agent': uaFor(sk2),
+        'User-Agent': uaFor((slug||'')+'|wideiptv'),
         'Accept': 'application/json'
       },
       body: JSON.stringify({ channel: channelId }),
@@ -1674,38 +1708,32 @@ async function wideiptvResolve(channelId, slug) {
     if (tr.ok) {
       const tj = await tr.json().catch(() => null);
       if (tj && tj.success && tj.token) {
-        token = tj.token;
-        if (tj.expires_in) expiresIn = Math.max(60, tj.expires_in - 60);
+        const expiresIn = Math.max(60, (tj.expires_in || 300) - 60);
+        const url = 'https://cdn.hdm1.net/'+channelId+'/index.m3u8?token='+tj.token;
+        wideiptvCache.set(channelId, { url, exp: now + expiresIn * 1000 });
+        log('wideiptv '+channelId+' OK (direct API fallback)');
+        return { url };
       }
-    } else {
-      log('wideiptv refresh_token HTTP '+tr.status+' per '+channelId);
     }
-  } catch (e) {
-    log('wideiptv refresh_token err: '+(e&&e.message));
-  }
-  if (!token) {
-    // Fallback: prova a fetchare la pagina player per estrarre il token embedded
-    try {
-      const r = await fetchT('https://wideiptv.top/player/'+channelId,
-        { headers: getBrowserHeaders('https://wideiptv.top/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-      if (r.ok) {
-        const html = await r.text();
-        const m = html.match(/streamUrl:\s*"(https?:[^"]+)"/);
-        if (m) {
-          const url = m[1].replace(/\\\//g,'/');
-          wideiptvCache.set(channelId, { url, exp: now + 120000 });
-          log('wideiptv '+channelId+' OK (fallback HTML): '+url.slice(0,80));
-          return { url };
-        }
+  } catch (e) {}
+  // Fallback 2: prova a fetchare la pagina player per estrarre il token embedded
+  try {
+    const r = await fetchT('https://wideiptv.top/player/'+channelId,
+      { headers: getBrowserHeaders('https://wideiptv.top/', (slug||'')+'|wideiptv'),
+        cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+    if (r.ok) {
+      const html = await r.text();
+      const m = html.match(/streamUrl:\s*"(https?:[^"]+)"/);
+      if (m) {
+        const url = m[1].replace(/\\\//g,'/');
+        wideiptvCache.set(channelId, { url, exp: now + 120000 });
+        log('wideiptv '+channelId+' OK (HTML fallback): '+url.slice(0,80));
+        return { url };
       }
-    } catch (e) {}
-    return null;
-  }
-  // Step 2: costruisci URL finale (CDN diretto + token)
-  const url = 'https://cdn.hdm1.net/'+channelId+'/index.m3u8?token='+token;
-  wideiptvCache.set(channelId, { url, exp: now + Math.min(expiresIn * 1000, WIDEIPTV_TTL) });
-  log('wideiptv '+channelId+' OK (token fresco)');
-  return { url };
+    }
+  } catch (e) {}
+  log('wideiptv '+channelId+' FAIL: nessun token disponibile');
+  return null;
 }
 
 // --- ROTTA /live -----------------------------------------------------------
@@ -2629,7 +2657,7 @@ function uso(P) { return [VER,'',
     '                             nuovi (matchora, mediahosting, freeshot,',
     '                             timstreams, famelack, damitv); k= se token',
     '',
-    'v10.58: WideIPTV fix (solo API refresh_token, 1 fetch). 4 provider: ntv, vavoo, daddy, wideiptv.',''].join('\n'); }
+    'v10.58: WideIPTV via GitHub Actions token proxy. Setup: crea repo wideiptv-tokens con Action.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
