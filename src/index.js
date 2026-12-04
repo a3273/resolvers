@@ -1,16 +1,14 @@
 // ============================================================================
-// TVNOW-CF v10.59 - MATCHORA (resolver) + ONDEMAND (tv-list + probe)
+// TVNOW-CF v10.60 - MATCHORA (pp-token) + ONDEMAND (tv-list) + PNG->TS in /seg
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.59 - Cure dai probe live: (1) MATCHORA play con polling 30s, prova
-//    con e senza fx su 3 origini, stampa il JSON grezzo (reason); (2)
-//    ONDEMAND testDamitv con dump struttura tv-list (chiavi+sample) e match
-//    su TUTTI i campi stringa (il solo 'name' dava 0 match); (3) input
-//    sanitizzati: strip caratteri non-ASCII e '+'->spazio (fix '⅚' e 'с'
-//    cirillica visti nei log); (4) fix XOR negativo in testTimstreams.
-//    Rotte /matchora e /ondemand; whitelist e PROV_CFG estese a runtime.
-//    /live invariato: Vavoo primario, Daddy e NTV come v10.55.
-//
+// v10.60 - (1) MATCHORA: bootstrap+rotazione del pass-token "pp" (il play
+//    senza pp risponde 403 reason:"pass"); polling 30s con/senza fx su 3
+//    origini; stampa JSON grezzo. (2) /seg: i segmenti tiktokcdn .image sono
+//    PNG-wrapped TS -> inflate IDAT con DecompressionStream e servizio TS.
+//    (3) whitelist +redoboj.cyou +tiktokcdn.com. (4) input sanitizzati.
+// v10.59 - matchora polling 30s + JSON grezzo; testDamitv dump struttura
+//    tv-list e match su tutti i campi; fix XOR negativo timstreams.
 // v10.55 - Endpoint /test per i candidati (matchora, mediahosting, freeshot,
 //    timstreams, famelack, damitv), gated da diagOk. /live: Vavoo primario.
 // v10.54 - SUB_BUDGET 45 / DADDY_FETCH_MAX 30, fetchD blocca sul budget
@@ -139,7 +137,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.59';
+const VER = 'TVNOW-CF v10.60';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
 'https://edge.wedd48c.top',
@@ -638,7 +636,10 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
 const now=Date.now(); const st=upFresh.get(key);
 if (!st || upSeq!==st.seq) {
 upFresh.set(key,{seq:upSeq,t:now});
-if (freezeDetected.has(key)) { freezeDetected.delete(key); segStat.freezeRecover++; }
+if (freezeDetected.has(key)) {
+freezeDetected.delete(key);
+segStat.freezeRecover++;
+}
 return;
 }
 const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
@@ -860,7 +861,10 @@ if (r.status===200) { segStat.origin++; noteSegLatency(ch,prov,ms); }
 const ct=r.headers.get('content-type')||'';
 if (r.status===200 && !range && isVideoCt(ct)) {
 const clh=parseInt(r.headers.get('content-length')||'0',10);
-if (clh && clh>SEG_BUFFER_MAX) { segStat.bigStream++; return { resp:r, fromCache:'origin-big' }; }
+if (clh && clh>SEG_BUFFER_MAX) {
+segStat.bigStream++;
+return { resp:r, fromCache:'origin-big' };
+}
 try {
 const buf=await r.arrayBuffer();
 segStat.buffered++;
@@ -1555,7 +1559,7 @@ if (!q) return R('uso: /live?ch=<slug>\n'+elencoCanali(),200,TXT());
 const c=findCh(q);
 if (!c) return R('canale non mappato: "'+q+'"\n'+elencoCanali(),200,TXT());
 const wide=u.searchParams.get('w')==='1';
-const strict264=u.searchParams.get("strict264")==="1";
+const strict264=u.searchParams.get('strict264')==='1';
 const dParam=parseInt(u.searchParams.get('d')||'0',10);
 const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
 const prefParam=legacy||u.searchParams.get('p')||'';
@@ -1571,7 +1575,7 @@ const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
 const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
 const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
 const lw=lastWin.get(winKey);
-if (exclusiveMode) { activateRoom(c.slug, prefList[0]); }
+if (exclusiveMode) activateRoom(c.slug, prefList[0]);
 let tryOrder;
 if (exclusiveMode) {
 tryOrder = [prefList[0]];
@@ -1696,7 +1700,6 @@ bg(async()=>{ try { const fn=provs[prov]; if (fn) await fn({warm:true}); } catch
 }
 }
 }
-const awaitFirst=false;
 let lastErr='nessun provider provato';
 let firstErrObj=null;
 for (const prov of tryOrder) {
@@ -1898,7 +1901,7 @@ if (s.brange) out.push(s.brange);
 out.push(proxUrl(absSegUrl(s.url,baseUrl),ctx));
 });
 return out.join('\n'); }
-// --- ROTTA /seg ------------------------------------------------------------
+// --- ROTTA /seg (v10.60: decode PNG->TS per segmenti tiktokcdn) ------------
 async function seg(u,req,env) { countReq('seg');
 const target=u.searchParams.get('u');
 if (!target) return R('uso: /seg?u=<url>',200,TXT());
@@ -1906,7 +1909,7 @@ if (!hostAllowed(target)) return R('host non consentito',403,TXT());
 const ref=u.searchParams.get('ref')||'https://thedaddy.li/';
 const ch=u.searchParams.get('ch')||'';
 const prov=u.searchParams.get('p')||'';
-const strict264=u.searchParams.get("strict264")==="1";
+const strict264=u.searchParams.get('strict264')==='1';
 const effTarget = strict264 ? stripHevc(target) : target;
 const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
 const o=u.searchParams.get('o'); if (o) h['Origin']=o;
@@ -1956,6 +1959,16 @@ if (r.status===429 || r.status===503) {
 segStat.cdnBlip++;
 return R('upstream '+r.status,r.status,TXT());
 }
+const pngish=!range&&(ct.indexOf('image/')===0||/\.image(\?|$)/i.test(effTarget)||/tiktokcdn\.com/i.test(effTarget));
+if (pngish&&r.ok) {
+try {
+const bb=signed&&signed.buf?signed.buf:await r.arrayBuffer();
+const dec=await pngToTs(bb);
+if (dec) { validatedBuf=dec; segStat.buffered++; }
+else { recordSegFail(ch,prov); return R('segmento PNG non decodificabile',502,TXT()); }
+} catch (e) { recordSegFail(ch,prov); return R('decode PNG err',502,TXT()); }
+break;
+}
 if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
 try {
 const ab = signed.buf || await r.arrayBuffer();
@@ -1981,7 +1994,7 @@ return R('upstream '+r.status,r.status,TXT());
 }
 break; }
 const hh={
-'content-type':r.headers.get('content-type')||'video/mp2t',
+'content-type':'video/mp2t',
 'access-control-allow-origin':'*','access-control-allow-methods':'GET, HEAD, OPTIONS',
 'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept',
 'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges',
@@ -2166,7 +2179,7 @@ const ch=u.searchParams.get('ch')||'sky-sport-f1';
 const c=findCh(ch);
 if (!c) return R('Canale non trovato: '+ch,404,TXT());
 const wide=u.searchParams.get('w')==='1';
-const strict264=u.searchParams.get("strict264")==="1";
+const strict264=u.searchParams.get('strict264')==='1';
 const d=parseInt(u.searchParams.get('d')||'0',10);
 const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
 const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
@@ -2398,7 +2411,7 @@ return [VER,
 function uso(P) { return [VER,'',
 '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
 '  /live?ch=<slug>&strict264=1  forza H264',
-'  /matchora?ch=<nome>        matchora search->schedule->play | &probe=1',
+'  /matchora?ch=<nome>        matchora search->schedule->play(pp) | &probe=1',
 '  /ondemand?id=<hash>        ondemand.st tv-list | &probe=1 matrice',
 '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
 '  /why?ch=<slug>             tempi playlist e segmento + validazione',
@@ -2407,10 +2420,10 @@ function uso(P) { return [VER,'',
 '  /debug                     contatori completi',
 '  /test?name=<p>&ch=<c>      catena completa dei candidati; k= se token',
 '',
-'v10.59: matchora play polling 30s con/senza fx + JSON grezzo; damitv dump',
-'  struttura tv-list e match su tutti i campi; input sanitizzati (no UTF8',
-'  spurio); fix XOR negativo timstreams. v10.55: /test. v10.54: budget',
-'  subrequest. v10.53: fetch() sul 403 + SRC chiaro. v10.52: 7 player.',''].join('\n'); }
+'v10.60: pp-token matchora (bootstrap+rotazione) e decode PNG->TS in /seg',
+'  per i segmenti tiktokcdn .image. v10.59: polling 30s, dump tv-list,',
+'  input sanitizzati. v10.55: /test. v10.54: budget subrequest reale.',
+'  v10.53: fetch() sul 403 + SRC chiaro. v10.52: 7 player ruotanti.',''].join('\n'); }
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
 function HLS_NO_CACHE() {
@@ -2479,10 +2492,7 @@ o.signal=ac.signal;
 try { return await fetch(url,o); } finally { clearTimeout(t); }
 }
 return fetch(url,o); }
-// ============================================================================
-// /test?name=<provider>&ch=<canale> - Diagnostica candidati (gated diagOk).
-// testMatchora e testDamitv sono forniti dal MODULO v10.59 in coda.
-// ============================================================================
+// --- /test: diagnostica candidati ------------------------------------------
 const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TEST_CF = { cacheTtl: 0, cacheEverything: false };
 const MH_TOKEN = 'T4Nz6WCt2Uwlqma4';
@@ -2503,9 +2513,9 @@ const name = (u.searchParams.get('name') || '').toLowerCase();
 const chRaw = cleanQ(u.searchParams.get('ch') || '');
 const ch = chRaw.toLowerCase();
 if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
-const L = ['TVNOW-CF v10.59 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+const L = ['TVNOW-CF v10.60 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
 try {
-if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', u.searchParams.get('fx') || '', L);
+if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', cleanId(u.searchParams.get('fx') || ''), L);
 else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
 else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
 else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
@@ -2610,73 +2620,154 @@ const url = FAMELACK_URLS[ch];
 if (!url) { L.push('canali disponibili: ' + Object.keys(FAMELACK_URLS).join(', ')); return; }
 await probePl(url, null, L, 'playlist ' + ch);
 }
-/* ===== MODULO v10.59: MATCHORA + ONDEMAND ===== */
-HOST_WHITELIST.push('matchora.pro','matchora.st','matchora.to','ondemand.st','damitv.st');
+/* ===== MODULO PROVIDER v10.60: MATCHORA (pp) + ONDEMAND + PNG->TS ===== */
+HOST_WHITELIST.push('matchora.pro','matchora.st','matchora.to','ondemand.st','damitv.st','redoboj.cyou','tiktokcdn.com');
 PROV_CFG.matchora={runwayBase:0,runwayMin:1,segsMin:2,plFresh:300,plStale:2000};
 PROV_CFG.ondemand={runwayBase:0,runwayMin:1,segsMin:2,plFresh:300,plStale:2000};
 const X_WL=(txt,base)=>{const add=h=>{if(h&&h.indexOf('.')>0&&HOST_WHITELIST.indexOf(h)<0)HOST_WHITELIST.push(h);};try{add(String(base||'').split('/')[2]);}catch(e){}for(const m of String(txt||'').matchAll(/https?:\/\/([^/"'\s?#]+)/g))add(m[1]);};
 const X_emit=async(P,prov,slug,url,ref,txt)=>{X_WL(txt,url);return await emitPlaylist(slug+':'+prov+':0:0:0',slug,prov,txt,url,{P,ch:slug,prov,ref,origin:ref.replace(/\/$/,''),winKey:slug+'|'+prov,forceSegs:0,wide:false});};
+async function pngToTs(buf){
+const b=new Uint8Array(buf);
+if(b.length<9||b[0]!==0x89||b[1]!==0x50||b[2]!==0x4E||b[3]!==0x47)return null;
+let off=8;const idat=[];
+while(off+8<=b.length){
+const len=((b[off]<<24)|(b[off+1]<<16)|(b[off+2]<<8)|b[off+3])>>>0;
+const type=String.fromCharCode(b[off+4],b[off+5],b[off+6],b[off+7]);
+if(type==='IDAT')idat.push(b.subarray(off+8,off+8+len));
+if(type==='IEND')break;
+off+=12+len;
+}
+if(!idat.length)return null;
+let total=0;for(const x of idat)total+=x.length;
+const z=new Uint8Array(total);let p=0;for(const x of idat){z.set(x,p);p+=x.length;}
+for(const fmt of['deflate','deflate-raw','gzip']){
+try{const t=new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream(fmt))).arrayBuffer());
+if(t.length>188&&t[0]===0x47)return t;}catch(e){}}
+return null;}
 const MX='https://matchora.pro/api/v1', MXO=['https://matchora.st','https://matchora.to','https://matchora.pro'];
-const mxCache=new Map(), mxCh=new Map();
+const mxCache=new Map(), mxCh=new Map(), mxPp=new Map();
 const mxGet=(u,r)=>fetchT(u,{headers:getBrowserHeaders(r||'https://matchora.st/','matchora'),cf:{cacheTtl:0,cacheEverything:false}},12000);
-async function mxSearch(q,L){const k=String(q).toLowerCase();const c=mxCh.get(k);if(c&&Date.now()-c.t<6e5)return c.p;
-const r=await mxGet(MX+'/channels/search?q='+encodeURIComponent(q));const b=await r.text();if(L)L.push('search HTTP '+r.status+' len '+b.length);
-let p=null;try{const j=JSON.parse(b);const a=Array.isArray(j)?j:(j.channels||j.data||j.results||[]);for(const it of a){if(!it||!it.id)continue;const cc=String(it.cc||it.country||'').toUpperCase();if(cc==='IT'){p={id:String(it.id),name:String(it.name||''),cc};break;}if(!p)p={id:String(it.id),name:String(it.name||''),cc};}}catch(e){}
-if(!p){const re=/"name":\s*"([^"]+)",\s*"cc":\s*"([A-Z]{2})"[\s\S]{0,400}?"id":\s*"(\d+)"/g;let m;while((m=re.exec(b))!==null){if(m[2]==='IT'){p={id:m[3],name:m[1],cc:m[2]};break;}if(!p)p={id:m[3],name:m[1],cc:m[2]};}}
-mxCh.set(k,{t:Date.now(),p});if(L)L.push('canale: '+(p?p.id+' '+p.name+' ['+p.cc+']':'nessuno'));return p;}
-async function mxFx(p,L){let b='';try{const r=await mxGet(MX+'/schedule?live=1');b=await r.text();if(L)L.push('schedule HTTP '+r.status+' len '+b.length);}catch(e){return '';}
-const ev=[];const re=/"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\])/g;let m;while((m=re.exec(b))!==null){if(m[2].replace(/[\s"[\]{}]/g,'').length>2)ev.push({id:m[1],s:m[2]});}
-if(L)L.push('eventi: '+ev.length);const nm=String(p.name||'').toLowerCase();
+async function mxSearch(q,L){
+const k=String(q).toLowerCase();const c=mxCh.get(k);if(c&&Date.now()-c.t<600000)return c.p;
+const r=await mxGet(MX+'/channels/search?q='+encodeURIComponent(q));const b=await r.text();
+if(L)L.push('search HTTP '+r.status+' len '+b.length);
+let p=null;
+try{const j=JSON.parse(b);const a=Array.isArray(j)?j:(j.channels||j.data||j.results||[]);
+for(const it of a){if(!it||!it.id)continue;const cc=String(it.cc||it.country||'').toUpperCase();
+if(cc==='IT'){p={id:String(it.id),name:String(it.name||''),cc};break;}
+if(!p)p={id:String(it.id),name:String(it.name||''),cc};}}catch(e){}
+if(!p){const re=/"name":\s*"([^"]+)",\s*"cc":\s*"([A-Z]{2})"[\s\S]{0,400}?"id":\s*"(\d+)"/g;let m;
+while((m=re.exec(b))!==null){if(m[2]==='IT'){p={id:m[3],name:m[1],cc:m[2]};break;}if(!p)p={id:m[3],name:m[1],cc:m[2]};}}
+mxCh.set(k,{t:Date.now(),p});
+if(L)L.push('canale: '+(p?p.id+' '+p.name+' ['+p.cc+']':'nessuno'));
+return p;}
+async function mxFx(p,L){
+let b='';try{const r=await mxGet(MX+'/schedule?live=1');b=await r.text();if(L)L.push('schedule HTTP '+r.status+' len '+b.length);}catch(e){return '';}
+const ev=[];const re=/"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\])/g;let m;
+while((m=re.exec(b))!==null){if(m[2].replace(/[\s"[\]{}]/g,'').length>2)ev.push({id:m[1],s:m[2]});}
+if(L)L.push('eventi: '+ev.length);
+const nm=String(p.name||'').toLowerCase();
 for(const e of ev){const s=e.s.toLowerCase();if((nm&&s.indexOf(nm)>=0)||s.indexOf('"'+p.id+'"')>=0)return e.id;}
 return ev.length?ev[0].id:'';}
-async function mxPlay(id,fx,L){const dl=Date.now()+30000;
+async function mxGetPp(id,L){
+const tries=[['play-nopp',MX+'/api/play/'+id],['pass',MX+'/pass/'+id],['pp',MX+'/pp/'+id],
+['w','https://matchora.pro/w/'+id],['watch','https://matchora.pro/watch/'+id],['home','https://matchora.pro/']];
+for(const[nm,url]of tries){
+try{
+const r=await mxGet(url,'https://matchora.pro/');
+const b=await r.text();
+if(L)L.push('pp['+nm+']: HTTP '+r.status+' len '+b.length);
+let pp=null;
+try{const j=JSON.parse(b);pp=j.pp||j.pass||j.token||null;}catch(e){}
+if(!pp){const m=b.match(/["'?&]pp=?"?([A-Za-z0-9._-]{8,})/);if(m)pp=m[1];}
+if(pp){pp=String(pp).replace(/^rp/,'');mxPp.set(id,pp);if(L)L.push('  pp boot: '+pp.slice(0,44));return pp;}
+}catch(e){if(L)L.push('pp['+nm+'] ERR '+e.message);}
+}
+return '';}
+async function mxPlay(id,fx,L){
+const dl=Date.now()+30000;
 const combos=fx?[fx,'']:[''];
-for(const base of MXO){for(const f of combos){for(let t=0;t<6&&Date.now()<dl;t++){
-let r;try{r=await mxGet(base+'/api/play/'+id+(f?'?fx='+f:''),base+'/');}catch(e){break;}
+let pp=mxPp.get(id)||'';
+if(!pp)pp=await mxGetPp(id,L);
+const cands=pp?[pp,'rp'+pp]:[''];
+for(const base of MXO){for(const f of combos){for(const cd of cands){for(let t=0;t<5&&Date.now()<dl;t++){
+const qs=[];if(f)qs.push('fx='+f);if(cd)qs.push('pp='+encodeURIComponent(cd));
+let r;try{r=await mxGet(base+'/api/play/'+id+(qs.length?'?'+qs.join('&'):''),base+'/');}catch(e){break;}
 const b=await r.text();let j=null;try{j=JSON.parse(b);}catch(e){}
-if(L)L.push('play['+base.replace('https://','')+(f?'+fx':'')+'] t'+t+' HTTP '+r.status+' '+b.slice(0,150).replace(/\s+/g,' '));
+if(L)L.push('play['+base.replace('https://','')+(f?'+fx':'')+(cd?'+pp':'')+'] t'+t+' HTTP '+r.status+' '+b.slice(0,150).replace(/\s+/g,' '));
+if(j&&j.pp){const np=String(j.pp).replace(/^rp/,'');mxPp.set(id,np);}
 if(j&&j.url&&/^https?:/i.test(String(j.url))&&j.ready!==false)return{url:String(j.url),ref:base+'/'};
-if(j&&j.reason&&j.reason!=='warming')break;
 if(!j)break;
-await new Promise(s=>setTimeout(s,2500));}}}
+if(j&&j.reason&&j.reason!=='warming'&&j.reason!=='pass')break;
+await new Promise(s=>setTimeout(s,2000));
+}}}}
 return null;}
-async function mxResolve(q,fx,L){const p=await mxSearch(q,L);if(!p)throw new Error('nessun canale per '+q);
-if(!fx)fx=await mxFx(p,L);let g=await mxPlay(p.id,fx,L);if(!g&&fx)g=await mxPlay(p.id,'',L);
-if(!g)throw new Error('play non pronto (ch='+p.id+' fx='+(fx||'-')+')');if(L)L.push('URL: '+g.url);return g;}
-async function matchoraEp(u,P,env){countReq('live');
+async function mxResolve(q,fx,L){
+const p=await mxSearch(q,L);if(!p)throw new Error('nessun canale per '+q);
+if(!fx)fx=await mxFx(p,L);
+let g=await mxPlay(p.id,fx,L);
+if(!g&&fx)g=await mxPlay(p.id,'',L);
+if(!g)throw new Error('play non pronto (ch='+p.id+' fx='+(fx||'-')+')');
+if(L)L.push('URL: '+g.url);
+return g;}
+async function matchoraEp(u,P,env){
+countReq('live');
 const q=cleanQ(u.searchParams.get('ch')||u.searchParams.get('q')||''),fx=cleanId(u.searchParams.get('fx')||'');
 if(!q)return R('uso: /matchora?ch=<nome>&fx=<event>&probe=1',200,TXT());
-if(u.searchParams.get('probe')==='1'){const L=['PROBE matchora '+q,''];try{const g=await mxResolve(q,fx,L);await probePl(g.url,g.ref,L,'playlist');}catch(e){L.push('ESITO: '+e.message);}return R(L.join('\n'),200,TXT());}
-try{const k=norm(q);let e=mxCache.get(k);if(!e||e.exp<Date.now()){const g=await mxResolve(q,fx,null);e={url:g.url,ref:g.ref,exp:Date.now()+9e4};mxCache.set(k,e);}
+if(u.searchParams.get('probe')==='1'){
+const L=['PROBE matchora '+q,''];
+try{const g=await mxResolve(q,fx,L);await probePl(g.url,g.ref,L,'playlist');}catch(e){L.push('ESITO: '+e.message);}
+return R(L.join('\n'),200,TXT());}
+try{
+const k=norm(q);let e=mxCache.get(k);
+if(!e||e.exp<Date.now()){const g=await mxResolve(q,fx,null);e={url:g.url,ref:g.ref,exp:Date.now()+90000};mxCache.set(k,e);}
 const txt=await fetchUpstreamPl('mx|'+k,e.url,getBrowserHeaders(e.ref,'matchora'),8000);
 return await X_emit(P,'matchora','matchora-'+k,e.url,e.ref,txt);
 }catch(err){return R('ERRORE matchora '+q+': '+err.message+'\nprobe: /matchora?ch='+encodeURIComponent(q)+'&probe=1',200,TXT());}}
-async function testMatchora(ch,fxq,L){try{const g=await mxResolve(ch,fxq,L);await probePl(g.url,g.ref,L,'playlist');}catch(e){L.push('ESITO: '+(e&&e.message?e.message:String(e)));}}
+async function testMatchora(ch,fxq,L){
+try{const g=await mxResolve(ch,fxq,L);await probePl(g.url,g.ref,L,'playlist');}
+catch(e){L.push('ESITO: '+(e&&e.message?e.message:String(e)));}}
 const OND='https://ondemand.st/', ONDH=['https://messi.damitv.st','https://damitv.st','https://ondemand.st'];
 const ondCache=new Map(); let ondTv={t:0,m:null};
-async function ondMap(){const n=Date.now();if(ondTv.m&&n-ondTv.t<6e5)return ondTv.m;
+async function ondMap(){
+const n=Date.now();if(ondTv.m&&n-ondTv.t<600000)return ondTv.m;
 const r=await fetchT(OND+'papi/tv-list',{headers:getBrowserHeaders(OND+'livetv','ond'),cf:{cacheTtl:0,cacheEverything:false}},10000);
-if(!r.ok)throw new Error('tv-list HTTP '+r.status);const j=await r.json().catch(()=>null);const m=new Map();
-for(const c of((j&&j.channels)||[]))if(c&&c.id)m.set(String(c.id),c);if(!m.size)throw new Error('tv-list vuoto');ondTv={t:n,m};return m;}
-async function ondTry(id,L){const m=await ondMap();const meta=m.get(id);if(!meta)throw new Error('id assente in tv-list');
+if(!r.ok)throw new Error('tv-list HTTP '+r.status);
+const j=await r.json().catch(()=>null);const m=new Map();
+for(const c of((j&&j.channels)||[]))if(c&&c.id)m.set(String(c.id),c);
+if(!m.size)throw new Error('tv-list vuoto');
+ondTv={t:n,m};return m;}
+async function ondTry(id,L){
+const m=await ondMap();const meta=m.get(id);if(!meta)throw new Error('id assente in tv-list');
 const pr=OND+'player/hls/?v=542&url='+encodeURIComponent(ONDH[0]+'/c/'+id+'.m3u8');
 const sets=[['nav',getNavHeaders(OND,'ond')],['fetch',getBrowserHeaders(OND,'ond')],['player',getBrowserHeaders(pr,'ond')],['plain',{'User-Agent':UA_TEST,'Accept':'*/*'}]];
 for(const h0 of ONDH){const url=h0+'/c/'+id+'.m3u8';
-for(const [nm,h] of sets){let r;try{r=await fetchT(url,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},8000);}catch(e){if(L)L.push(nm+' @'+h0+' ERR');continue;}
+for(const[nm,h]of sets){
+let r;try{r=await fetchT(url,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},8000);}catch(e){if(L)L.push(nm+' @'+h0+' ERR');continue;}
 const buf=new Uint8Array(await r.arrayBuffer());let txt=new TextDecoder().decode(buf);
 if(L)L.push(nm+' @'+h0.replace('https://','')+' HTTP '+r.status+' len '+buf.length+' | '+txt.slice(0,50).replace(/\s+/g,' '));
-if(r.ok&&txt.indexOf('#EXTM3U')!==0){for(const f of['deflate','deflate-raw','gzip']){try{const t=await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream(f))).text();if(t.indexOf('#EXTM3U')===0){txt=t;if(L)L.push('  inflate OK');break;}}catch(e){}}}
-if(txt.indexOf('#EXTM3U')===0){const e={url,txt,ref:pr,exp:Date.now()+18e4};ondCache.set(id,e);return e;}}}
+if(r.ok&&txt.indexOf('#EXTM3U')!==0){
+for(const f of['deflate','deflate-raw','gzip']){
+try{const t=await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream(f))).text();
+if(t.indexOf('#EXTM3U')===0){txt=t;if(L)L.push('  inflate OK');break;}}catch(e){}}}
+if(txt.indexOf('#EXTM3U')===0){const e={url,txt,ref:pr,exp:Date.now()+180000};ondCache.set(id,e);return e;}
+}}
 throw new Error('nessun HLS per '+id+' ('+(meta.name||'')+')');}
-async function ondemandEp(u,P,env){countReq('live');
+async function ondemandEp(u,P,env){
+countReq('live');
 const id=cleanId(u.searchParams.get('id')||'');
 if(!id)return R('uso: /ondemand?id=<hash>&probe=1',200,TXT());
-if(u.searchParams.get('probe')==='1'){const L=['PROBE ondemand '+id,''];try{await ondTry(id,L);}catch(e){L.push('ESITO: '+e.message);}return R(L.join('\n'),200,TXT());}
-try{let e=ondCache.get(id);if(!e||e.exp<Date.now())e=await ondTry(id,null);
+if(u.searchParams.get('probe')==='1'){
+const L=['PROBE ondemand '+id,''];
+try{await ondTry(id,L);}catch(e){L.push('ESITO: '+e.message);}
+return R(L.join('\n'),200,TXT());}
+try{
+let e=ondCache.get(id);if(!e||e.exp<Date.now())e=await ondTry(id,null);
 let txt;try{txt=await fetchUpstreamPl('ond|'+id,e.url,getBrowserHeaders(e.ref,'ond'),8000);}catch(x){ondCache.delete(id);txt=e.txt;}
 return await X_emit(P,'ondemand','ondemand-'+id,e.url,e.ref,txt);
 }catch(err){return R('ERRORE ondemand '+id+': '+err.message+'\nprobe: /ondemand?id='+id+'&probe=1',200,TXT());}}
-async function testDamitv(ch,L){const r0=await testGet(OND+'papi/tv-list',{'user-agent':UA_TEST,'referer':OND+'livetv'},15000);
+async function testDamitv(ch,L){
+const r0=await testGet(OND+'papi/tv-list',{'user-agent':UA_TEST,'referer':OND+'livetv'},15000);
 const raw=await r0.text();L.push('tv-list HTTP '+r0.status+' | len '+raw.length);
 let j=null;try{j=JSON.parse(raw);}catch(e){L.push('JSON ERR: '+raw.slice(0,120));}
 const chs=(j&&j.channels)||[];L.push('canali '+chs.length);
@@ -2685,133 +2776,4 @@ const hits=chs.filter(c=>Object.values(c).some(v=>typeof v==='string'&&v.toLower
 L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?')+'::'+(c.name||c.title||'?')).join(' | '):'nessuno'));
 if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}
 L.push('NOTA: 403 tutti=gate IP; 200 non-HLS=payload codificato; 1 profilo 200=gate header.');}
-/* ===== FINE v10.59 ===== */
-/* ===== MODULO v10.60: pp-token bootstrap + PNG->TS decode ===== */
-HOST_WHITELIST.push('redoboj.cyou','tiktokcdn.com','p16-ad-site-sign-sg.tiktokcdn.com','p19-ad-site-sign-sg.tiktokcdn.com');
-
-async function pngToTs(buf){
-var b=new Uint8Array(buf);
-if(b.length<9||b[0]!==0x89||b[1]!==0x50||b[2]!==0x4E||b[3]!==0x47)return null;
-var off=8,idat=[];
-while(off+8<=b.length){
-var len=((b[off]<<24)|(b[off+1]<<16)|(b[off+2]<<8)|b[off+3])>>>0;
-var type=String.fromCharCode(b[off+4],b[off+5],b[off+6],b[off+7]);
-if(type==='IDAT')idat.push(b.subarray(off+8,off+8+len));
-if(type==='IEND')break;
-off+=12+len;
-}
-if(!idat.length)return null;
-var total=0;for(var i=0;i<idat.length;i++)total+=idat[i].length;
-var z=new Uint8Array(total),p=0;
-for(var i=0;i<idat.length;i++){z.set(idat[i],p);p+=idat[i].length;}
-var fmts=['deflate','deflate-raw','gzip'];
-for(var fi=0;fi<fmts.length;fi++){
-try{var t=new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream(fmts[fi]))).arrayBuffer());
-if(t.length>188&&t[0]===0x47)return t;}catch(e){}}
-return null;}
-
-async function mxGetPp(id,L){
-var tries=[
-['play-nopp',MX+'/api/play/'+id],
-['pp',MX+'/pp/'+id],
-['pass',MX+'/pass/'+id],
-['home','https://matchora.pro/'],
-['home2','https://matchora.st/']
-];
-for(var ti=0;ti<tries.length;ti++){
-var nm=tries[ti][0],url=tries[ti][1];
-try{
-var r=await mxGet(url,'https://matchora.pro/');
-var b=await r.text();
-if(L)L.push('pp['+nm+']: HTTP '+r.status+' len '+b.length);
-var pp=null;
-try{var j=JSON.parse(b);pp=j.pp||j.pass||j.token||null;}catch(e){}
-if(!pp){var m=b.match(/["'?&]pp=?"?([A-Za-z0-9._-]{8,})/);if(m)pp=m[1];}
-if(pp){pp=String(pp).replace(/^rp/,'');mxPp.set(id,pp);if(L)L.push('  pp boot: '+pp.slice(0,44));return pp;}
-}catch(e){if(L)L.push('pp['+nm+'] ERR '+e.message);}
-}
-return '';}
-
-async function mxPlay(id,fx,L){
-var dl=Date.now()+30000;
-var combos=fx?[fx,'']:[''];
-var pp=mxPp.get(id)||'';
-if(!pp)pp=await mxGetPp(id,L);
-var cands=pp?[pp,'rp'+pp]:[''];
-for(var oi=0;oi<MXO.length;oi++){
-var base=MXO[oi];
-for(var ci=0;ci<combos.length;ci++){
-var f=combos[ci];
-for(var di=0;di<cands.length;di++){
-var cd=cands[di];
-for(var t=0;t<5&&Date.now()<dl;t++){
-var qs=[];if(f)qs.push('fx='+f);if(cd)qs.push('pp='+encodeURIComponent(cd));
-var r;try{r=await mxGet(base+'/api/play/'+id+(qs.length?'?'+qs.join('&'):''),base+'/');}catch(e){break;}
-var b=await r.text();var j=null;try{j=JSON.parse(b);}catch(e){}
-if(L)L.push('play['+base.replace('https://','')+(f?'+fx':'')+(cd?'+pp':'')+'] t'+t+' HTTP '+r.status+' '+b.slice(0,160).replace(/\s+/g,' '));
-if(j&&j.pp){var np=String(j.pp).replace(/^rp/,'');mxPp.set(id,np);}
-if(j&&j.url&&/^https?:/i.test(String(j.url))&&j.ready!==false)return{url:String(j.url),ref:base+'/'};
-if(j&&j.reason&&j.reason!=='warming'&&j.reason!=='pass')break;
-if(!j)break;
-await new Promise(function(s){setTimeout(s,2000);});
-}}}}
-return null;}
-
-async function seg(u,req,env){countReq('seg');
-var target=u.searchParams.get('u');
-if(!target)return R('uso: /seg?u=<url>',200,TXT());
-if(!hostAllowed(target))return R('host non consentito',403,TXT());
-var ref=u.searchParams.get('ref')||'https://thedaddy.li/';
-var ch=u.searchParams.get('ch')||'',prov=u.searchParams.get('p')||'';
-var strict264=u.searchParams.get("strict264")==="1";
-var effTarget=strict264?stripHevc(target):target;
-var h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
-var o=u.searchParams.get('o');if(o)h['Origin']=o;
-var rangeParam=u.searchParams.get('range');
-var playerRange=req&&req.headers?req.headers.get('Range'):null;
-if(rangeParam)h['Range']=rangeParam;else if(playerRange)h['Range']=playerRange;
-var range=h['Range']||null;
-if(/newkso|ksohls/i.test(effTarget)){h['Referer']='https://www.newkso.ru/';h['Origin']='https://www.newkso.ru';}
-else if(ref.includes('thedaddy')||ref.includes('dembed')){h['Referer']='https://dembed.st/';h['Origin']='https://dembed.st';}
-if(/\.m3u8(\?|$)/i.test(effTarget)){
-var clean=stripBust(effTarget);var txt;
-try{txt=await fetchUpstreamPl('m|'+prov+'|'+clean,effTarget,h,8000);}catch(e){return R('upstream playlist',502,TXT());}
-var baseDir=effTarget.substring(0,effTarget.lastIndexOf('/')+1)||effTarget;
-return R(rewriteAny(txt,baseUrl_of(baseDir),{P:u.origin,ref:ref,origin:o||'',ch:ch,prov:prov,strict264:strict264,stateKey:'m|'+prov+'|'+clean}),200,HLS_NO_CACHE());}
-if(strict264&&ch&&prov&&!h265Bad(ch+'|'+prov))bg(function(){probeH265(ch,prov,effTarget,{ref:ref,origin:o||''});});
-var r=null,attempts=0,validatedBuf=null,signed=null;
-var maxAttempts=2;
-while(attempts<maxAttempts){
-attempts++;validatedBuf=null;
-var o2={ch:ch,prov:prov,timeoutMs:SEG_TIMEOUT};
-if(attempts>=2){o2.skipApiCache=true;o2.skipCfCache=true;}
-try{
-if(range){signed=await fetchSegmentWithCache(effTarget,h,range,o2);}
-else{signed=await withSegSingleFlight(segCacheKey(effTarget)+'|r'+attempts,function(){return fetchSegmentWithCache(effTarget,h,range,o2);});}
-}catch(e){noteRetry(ch,prov);if(attempts<maxAttempts)continue;return R('upstream timeout',504,TXT());}
-r=signed.resp;
-var ct=r.headers.get('content-type')||'';
-var isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
-if(r.status===429||r.status===503){segStat.cdnBlip++;return R('upstream '+r.status,r.status,TXT());}
-var pngish=!range&&(ct.indexOf('image/')===0||/\.image(\?|$)/i.test(effTarget)||/tiktokcdn\.com/i.test(effTarget));
-if(pngish&&r.ok){
-try{var bb=signed&&signed.buf?signed.buf:await r.arrayBuffer();
-var dec=await pngToTs(bb);
-if(dec){validatedBuf=dec;segStat.buffered++;}
-else{recordSegFail(ch,prov);return R('PNG non decodificabile',502,TXT());}}
-catch(e){recordSegFail(ch,prov);return R('decode PNG err',502,TXT());}
-break;}
-if(attempts>=2&&r.ok&&!range&&isVideoCt(ct)){
-try{var ab=signed.buf||await r.arrayBuffer();var v=validateSegment(new Uint8Array(ab));
-if(!v.ok){segStat.segCorrupt++;log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream corrotto: '+v.reason,502,TXT());}
-validatedBuf=ab;}catch(e){}}
-if(!r.ok&&!range){recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream '+r.status,r.status,TXT());}
-else if(isHtmlBody&&!range){recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream corrotto',502,TXT());}
-else if(!r.ok){recordSegFail(ch,prov);return R('upstream '+r.status,r.status,TXT());}
-break;}
-var hh={'content-type':'video/mp2t','access-control-allow-origin':'*','access-control-allow-methods':'GET, HEAD, OPTIONS','access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept','access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges','accept-ranges':'bytes','cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0'};
-var cr=r.headers.get('content-range');if(cr)hh['content-range']=cr;
-var outBuf=validatedBuf||(signed&&signed.buf);
-if(outBuf){hh['content-length']=String(outBuf.byteLength);return new Response(outBuf,{status:200,headers:hh});}
-return new Response(r.body,{status:r.status,headers:hh});}
 /* ===== FINE v10.60 ===== */
