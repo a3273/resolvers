@@ -2686,3 +2686,107 @@ L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?
 if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}
 L.push('NOTA: 403 tutti=gate IP; 200 non-HLS=payload codificato; 1 profilo 200=gate header.');}
 /* ===== FINE v10.59 ===== */
+/* ===== MODULO v10.60: pp-token matchora + decode PNG segmenti ===== */
+HOST_WHITELIST.push('redoboj.cyou','tiktokcdn.com');
+const mxPp=new Map();
+async function pngToTs(buf){
+const b=new Uint8Array(buf);
+if(b.length<9||b[0]!==0x89||b[1]!==0x50||b[2]!==0x4E||b[3]!==0x47)return null;
+let off=8;const idat=[];
+while(off+8<=b.length){
+const len=((b[off]<<24)|(b[off+1]<<16)|(b[off+2]<<8)|b[off+3])>>>0;
+const type=String.fromCharCode(b[off+4],b[off+5],b[off+6],b[off+7]);
+if(type==='IDAT')idat.push(b.subarray(off+8,off+8+len));
+if(type==='IEND')break;
+off+=12+len;
+}
+if(!idat.length)return null;
+let total=0;for(const x of idat)total+=x.length;
+const z=new Uint8Array(total);let p=0;for(const x of idat){z.set(x,p);p+=x.length;}
+for(const fmt of['deflate','deflate-raw','gzip']){
+try{const t=new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream(fmt))).arrayBuffer());
+if(t.length>188&&t[0]===0x47)return t;}catch(e){}}
+return null;}
+async function mxGetPp(id,L){
+const tries=[['play-nopp',MX+'/api/play/'+id],['pass',MX+'/pass/'+id],['pp',MX+'/pp/'+id],
+['w','https://matchora.pro/w/'+id],['watch','https://matchora.pro/watch/'+id],['home','https://matchora.pro/']];
+for(const[nm,url]of tries){
+try{
+const r=await mxGet(url,'https://matchora.pro/');
+const b=await r.text();
+if(L)L.push('pp['+nm+']: HTTP '+r.status+' len '+b.length);
+let pp=null;
+try{const j=JSON.parse(b);pp=j.pp||j.pass||j.token||null;}catch(e){}
+if(!pp){const m=b.match(/["'?&]pp=?"?([A-Za-z0-9._-]{8,})/);if(m)pp=m[1];}
+if(pp){pp=String(pp).replace(/^rp/,'');mxPp.set(id,pp);if(L)L.push('  pp boot: '+pp.slice(0,44));return pp;}
+}catch(e){if(L)L.push('pp['+nm+'] ERR '+e.message);}
+}
+return '';}
+async function mxPlay(id,fx,L){
+const dl=Date.now()+30000;
+const combos=fx?[fx,'']:[''];
+let pp=mxPp.get(id)||'';
+if(!pp)pp=await mxGetPp(id,L);
+const cands=pp?[pp,'rp'+pp]:[''];
+for(const base of MXO){for(const f of combos){for(const cd of cands){for(let t=0;t<5&&Date.now()<dl;t++){
+const qs=[];if(f)qs.push('fx='+f);if(cd)qs.push('pp='+encodeURIComponent(cd));
+let r;try{r=await mxGet(base+'/api/play/'+id+(qs.length?'?'+qs.join('&'):''),base+'/');}catch(e){break;}
+const b=await r.text();let j=null;try{j=JSON.parse(b);}catch(e){}
+if(L)L.push('play['+base.replace('https://','')+(f?'+fx':'')+(cd?'+pp':'')+' ] t'+t+' HTTP '+r.status+' '+b.slice(0,150).replace(/\s+/g,' '));
+if(j&&j.pp){const np=String(j.pp).replace(/^rp/,'');mxPp.set(id,np);}
+if(j&&j.url&&/^https?:/i.test(String(j.url))&&j.ready!==false)return{url:String(j.url),ref:base+'/'};
+if(!j)break;
+if(j&&j.reason&&j.reason!=='warming'&&j.reason!=='pass')break;
+await new Promise(s=>setTimeout(s,2000));
+}}}}
+return null;}
+async function seg(u,req,env){countReq('seg');
+const target=u.searchParams.get('u');
+if(!target)return R('uso: /seg?u=<url>',200,TXT());
+if(!hostAllowed(target))return R('host non consentito',403,TXT());
+const ref=u.searchParams.get('ref')||'https://thedaddy.li/',ch=u.searchParams.get('ch')||'',prov=u.searchParams.get('p')||'',strict264=u.searchParams.get("strict264")==="1",effTarget=strict264?stripHevc(target):target,h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref),o=u.searchParams.get('o');if(o)h['Origin']=o;
+const rangeParam=u.searchParams.get('range'),playerRange=req&&req.headers?req.headers.get('Range'):null;
+if(rangeParam)h['Range']=rangeParam;else if(playerRange)h['Range']=playerRange;
+const range=h['Range']||null;
+if(/newkso|ksohls/i.test(effTarget)){h['Referer']='https://www.newkso.ru/';h['Origin']='https://www.newkso.ru';}
+else if(ref.includes('thedaddy')||ref.includes('dembed')){h['Referer']='https://dembed.st/';h['Origin']='https://dembed.st';}
+if(/\.m3u8(\?|$)/i.test(effTarget)){
+const clean=stripBust(effTarget);let txt;
+try{txt=await fetchUpstreamPl('m|'+prov+'|'+clean,effTarget,h,8000);}catch(e){return R('upstream playlist',502,TXT());}
+const baseDir=effTarget.substring(0,effTarget.lastIndexOf('/')+1)||effTarget;
+return R(rewriteAny(txt,baseUrl_of(baseDir),{P:u.origin,ref,origin:o||'',ch,prov,strict264,stateKey:'m|'+prov+'|'+clean}),200,HLS_NO_CACHE());}
+if(strict264&&ch&&prov&&!h265Bad(ch+'|'+prov))bg(()=>probeH265(ch,prov,effTarget,{ref,origin:o||''}));
+let r=null,attempts=0,validatedBuf=null,signed=null;const maxAttempts=2;
+while(attempts<maxAttempts){attempts++;validatedBuf=null;
+const o2={ch,prov,timeoutMs:SEG_TIMEOUT};if(attempts>=2){o2.skipApiCache=true;o2.skipCfCache=true;}
+try{if(range){signed=await fetchSegmentWithCache(effTarget,h,range,o2);}
+else{signed=await withSegSingleFlight(segCacheKey(effTarget)+'|r'+attempts,()=>fetchSegmentWithCache(effTarget,h,range,o2));}}
+catch(e){noteRetry(ch,prov);if(attempts<maxAttempts)continue;return R('upstream timeout',504,TXT());}
+r=signed.resp;
+const ct=r.headers.get('content-type')||'';
+const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
+if(r.status===429||r.status===503){segStat.cdnBlip++;return R('upstream '+r.status,r.status,TXT());}
+// v10.60: segmento PNG-wrapped (tiktokcdn .image) -> bufferizza + inflate -> TS
+const pngish=!range&&(ct.indexOf('image/')===0||/\.image(\?|$)/i.test(effTarget));
+if(pngish&&r.ok){
+try{const bb=signed&&signed.buf?signed.buf:await r.arrayBuffer();
+const dec=await pngToTs(bb);
+if(dec){validatedBuf=dec;segStat.buffered++;}
+else{recordSegFail(ch,prov);return R('segmento PNG non decodificabile',502,TXT());}}
+catch(e){recordSegFail(ch,prov);return R('decode PNG err',502,TXT());}
+break;}
+if(attempts>=2&&r.ok&&!range&&isVideoCt(ct)){
+try{const ab=signed.buf||await r.arrayBuffer(),v=validateSegment(new Uint8Array(ab));
+if(!v.ok){segStat.segCorrupt++;recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream corrotto: '+v.reason,502,TXT());}
+validatedBuf=ab;}catch(e){}}
+if(!r.ok&&!range){recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream '+r.status,r.status,TXT());}
+else if(isHtmlBody&&!range){recordSegFail(ch,prov);if(attempts<maxAttempts)continue;return R('upstream corrotto',502,TXT());}
+else if(!r.ok){recordSegFail(ch,prov);return R('upstream '+r.status,r.status,TXT());}
+break;}
+const hh={'content-type':'video/mp2t','access-control-allow-origin':'*','accept-ranges':'bytes','cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0'};
+if(validatedBuf){hh['content-length']=String(validatedBuf.byteLength);return new Response(validatedBuf,{status:200,headers:hh});}
+return new Response(r.body,{status:r.status,headers:hh});}
+async function testMatchora(ch,fxq,L){
+try{const g=await mxResolve(ch,fxq,L);await probePl(g.url,g.ref,L,'playlist');}
+catch(e){L.push('ESITO: '+(e&&e.message?e.message:String(e)));}}
+/* ===== FINE v10.60 ===== */
