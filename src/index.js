@@ -1075,4 +1075,39 @@ const chs=(j&&j.channels)||[];L.push('canali '+chs.length);
 const hits=chs.filter(c=>Object.values(c).some(v=>typeof v==='string'&&v.toLowerCase().indexOf(ch)>=0));
 L.push('match ('+hits.length+'): '+(hits.length?hits.slice(0,8).map(c=>(c.id||'?')+'::'+(c.name||'?')).join(' | '):'nessuno'));
 if(hits.length){L.push('');try{await ondTry(String(hits[0].id),L);}catch(e){L.push('ESITO: '+e.message);}}}
-/* ===== FINE v10.64 ===== */
+/* ===== MODULO v10.65: probe self-refresh WideIPTV ===== */
+async function wrTry(id,L){
+const hosts=['https://wideiptv.top','https://livelive24.com','https://www.wideiptv.top'];
+const paths=['/api/refresh_token.php','/refresh_token.php'];
+const out=[];
+for(const h of hosts){for(const p of paths){
+const url=h+p;
+const variants=[
+['POST-json',{method:'POST',headers:Object.assign(getBrowserHeaders(h+'/',id+'|wr'),{'Content-Type':'application/json'}),body:JSON.stringify({channel:id})}],
+['POST-noip',{method:'POST',headers:Object.assign(getBrowserHeaders(h+'/',id+'|wr'),{'Content-Type':'application/json'}),body:JSON.stringify({channel:id,no_check_ip:true})}],
+['GET',{method:'GET',headers:getBrowserHeaders(h+'/',id+'|wr')}]
+];
+for(const [nm,opt] of variants){
+const u=nm==='GET'?url+'?channel='+encodeURIComponent(id):url;
+let r;try{r=await fetchT(u,Object.assign({cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},opt),9000);}
+catch(e){L.push(nm+' '+u+' ERR '+e.message);continue;}
+const b=await r.text();
+L.push(nm+' '+u.replace('https://','')+' HTTP '+r.status+' ct='+(r.headers.get('content-type')||'-')+' | '+b.slice(0,120).replace(/\s+/g,' '));
+let tok=null,exp=0;
+try{const j=JSON.parse(b);tok=j.token||(j.tokens&&j.tokens[id]&&j.tokens[id].token)||null;exp=+(j.expires_in||j.exp||0);}catch(e){}
+if(tok){out.push({url:'https://cdn.hdm1.net/'+id+'/index.m3u8?token='+encodeURIComponent(tok),from:nm+' '+h});}
+}}}
+return out;}
+async function wideRefreshEp(u,P,env){
+if(!diagOk(u,env))return R('token richiesto',200,TXT());
+const id=cleanId(u.searchParams.get('id')||'SkySport24IT');
+const L=['PROBE self-refresh '+id,''];
+let found=[];
+try{found=await wrTry(id,L);}catch(e){L.push('FATAL '+e.message);}
+L.push('');
+if(found.length){
+L.push('TOKEN OTTENUTI: '+found.length);
+for(const f of found.slice(0,3)){L.push('via '+f.from);await probePl(f.url,'https://wideiptv.top/',L,'playlist');}
+}else L.push('NESSUN token: tutti gli host bloccano o endpoint diverso');
+return R(L.join('\n'),200,TXT());}
+/* ===== FINE v10.65 ===== */
