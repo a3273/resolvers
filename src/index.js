@@ -287,7 +287,7 @@ const WIDE_CDN='https://cdn.hdm1.net/',WIDE_REF='https://wideiptv.top/';
 const wideiptvCache=new Map();
 let wideTok={t:0,d:null};
 async function wideGetTokens(L){const n=Date.now();if(wideTok.d&&n-wideTok.t<90000)return wideTok.d;
-try{const r=await fetchT(WIDE_TOKENS_URL,{headers:{'User-Agent':uaFor('wide'),'Accept':'application/json'},cf:{cacheTtl:0,cacheEverything:false}},8000);
+try{const r=await fetchT(WIDE_TOKENS_URL+'?_='+Date.now(),{headers:{'User-Agent':uaFor('wide'),'Accept':'application/json'},cf:{cacheTtl:0,cacheEverything:false}},8000);
 if(L)L.push('tokens HTTP '+r.status);
 if(r.ok){const d=await r.json().catch(()=>null);if(d&&d.tokens){wideTok={t:n,d};if(L)L.push('tokens: '+Object.keys(d.tokens).length+' id | updated '+(d.updated||'-'));return d;}}
 }catch(e){if(L)L.push('tokens ERR '+(e&&e.message));}
