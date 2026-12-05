@@ -1692,7 +1692,6 @@ async function rewriteMediaPl(text, baseUrl, u, env, ctx, slug) {
     return R('Errore upstream: ' + e.message, 502, TXT());
   }
 }
-
 // ─── Route /seg ─────────────────────────────────────────────────────────
 
 async function seg(u, env, ctx) {
