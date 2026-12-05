@@ -1,1257 +1,2680 @@
-═══════════════════════════════════════════════════════════════
-   TVNOW-CF v10.57 — COMPLETO — PARTE 1 di 2
-   Provider: Daddy · NTV · Vavoo
-   ═══════════════════════════════════════════════════════════════ */
-
-/* ───────── 1. CONTESTO MODULO & BUDGET SUBREQUEST ───────── */
-const MODULE_CTX = {
-  isNetlify: false,
-  gRuntime: globalThis,
-  gRuntimeSubrequestsLeft: 45,
-  hardBudgetCap: 45,
-  allowExternalInit: true,
-  diagnostics: { budgetDaddy: 45, budgetNtv: 45, budgetVavoo: 45, budgetAll: 45, clientAgnostic: true },
-};
-MODULE_CTX.gRuntime.__TVNOW_MODULE_CTX = MODULE_CTX;
-
-function subFree() { return MODULE_CTX.gRuntimeSubrequestsLeft; }
-function subSpend(n = 1) {
-  MODULE_CTX.gRuntimeSubrequestsLeft = Math.max(0, MODULE_CTX.gRuntimeSubrequestsLeft - n);
-  return MODULE_CTX.gRuntimeSubrequestsLeft;
+// ============================================================================
+// TVNOW-CF v10.54 - DADDY: BUDGET REALE + DEDUPE PROVIDER
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.54 - Test live v10.53: i 3 fix funzionano (player raggiunto col
+//    profilo fetch, master "const SRC" estratto), ma la catena di fallback
+//    su 3 player che puntano allo stesso edge morto (dembed.st ->
+//    edge.wedd48c.top 403) ha esaurito i subrequest VERI di Cloudflare
+//    ("Too many subrequests", limite 50/invocazione): SUB_BUDGET partiva a
+//    60 (sopra il limite), fetchD contava solo i fetch daddy (38) e il warm
+//    concorrente aggiunge fetch fuori dal contatore. Fix: SUB_BUDGET 45,
+//    DADDY_FETCH_MAX 30, fetchD blocca anche con SUB_BUDGET basso; i player
+//    dello stesso provider morto vengono saltati (memo per resolve); la
+//    catena di fallback sui player premiumtv parte solo se la pagina
+//    contiene marker di catena (data-config/_econfig/loadStreamUrl).
+//
+// v10.53 - Test live v10.52 (1 dic): l'enumerazione dei player funziona
+//    (watch.php 200, 7 data-url, iframe estratti), ma: (1) dembed.st/
+//    premiumtv/daddy.php risponde 403 col profilo NAVIGAZIONE e 200 col
+//    profilo fetch() (verificato via /rawu con e senza Referer: il gate non
+//    e' il referer); (2) la pagina player dembed contiene const SRC =
+//    "https://...m3u8" IN CHIARO che extractMasterFromPlayer (solo base64)
+//    non vedeva; (3) se il master trovato e' morto (edge.wedd48c.top 403
+//    anche oggi, con e senza token) si proseguiva senza provare la catena.
+//    Fix: retry col profilo fetch() quando il player da' 403; SRC/quoted
+//    m3u8 in chiaro in extractMasterFromPlayer; se il master non verifica
+//    -> dlhdChain sulla pagina player prima di passare oltre.
+//
+// v10.52 - Test live v10.51: la catena 3-hop trova l'iframe del player
+//    (romponalis.st) ma il player risponde 403 "This content is not available
+//    on your domain" (gate sul dominio, non aggirabile da solo il Referer);
+//    newkso 403 (Cloudflare); ksohls 530; edge.wedd48c 403; waterera giu'
+//    (502 anche dal proxy NTV); wideiptv/livelive24 irraggiungibili dal
+//    Worker. I 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano.
+//    Fix: daddyPlayersResolve: watch.php -> data-url (7 player) -> per ognuno
+//    l'estrattore giusto (3-hop atob per premiumtv/romponalis, catena
+//    completa per gli altri), header da NAVIGAZIONE browser per le pagine
+//    (Sec-Fetch-Dest iframe, Sec-Fetch-Mode navigate, Accept html, no Origin)
+//    invece del profilo fetch() (che i WAF riconoscono e bloccano).
+//
+// v10.51 - Test live v10.50: il flusso JWT newkso riceve 403 "Attention
+//    Required" (newkso.ru e' dietro Cloudflare e blocca l'uscita dei Worker).
+//    Fix: nuovo flusso 3-hop da masqueradarr/d-combine (nov 2026): pagina
+//    stream sul mirror -> iframe premiumtv/daddy<n>.php su player che ruota
+//    (romponalis.st, 403 senza Referer del mirror) -> blob base64 che
+//    decodifica in m3u8 firmato (?md5=...&expires=...) -> master col
+//    Referer dell'origine del player. 4-7 fetch; newkso resta come 2o
+//    tentativo; whitelist + romponalis.st.
+//
+// v10.50 - Test live 30 nov: la catena v10.49 moriva per "Too many
+//    subrequests" (limite Cloudflare 50/invocazione: 3 basi x 2 pagine x 8
+//    strategie x iframe annidati). Inoltre le pagine embed/player sono
+//    ingombrate dal blob pubblicitario Adcash (~660KB,
+//    window['ZpQw9XkLmN8c3vR3']: solo ads, NON contiene lo stream).
+//    Fix: (1) budget fetch esplicito per la catena daddy; (2) nuovo flusso
+//    DIRETTO senza parsing delle pagine: JWT da newkso.ru/premiumtv/
+//    daddyhd.php?id= -> server_lookup -> playlist mono (server_key +
+//    pattern proxy/hls su domini noti); (3) blob ads rimosso prima del
+//    parsing; (4) /rawu con offset e nuovo /grep (regex con contesto) per
+//    la diagnostica delle pagine; (5) whitelist estesa ai domini stream
+//    DLHD attuali (newkso.ru, hitsplay.fun, dvalna.ru, ecc).
+//
+// v10.49 - Daddy: catena DLHD completa su thedaddy.pk (embed/stream-<id>.php ->
+//    iframe thatframe -> estrattori multipli: m3u8 diretta, data-config JSON,
+//    window._econfig (base64 4 parti riordino [2,0,3,1]), script XOR con
+//    token loadStreamUrl, const SRC/EDGE/CHANNEL con playlist-token, atob
+//    /three/secure/, flusso server_lookup -> iosplayer mono.m3u8 con referer
+//    ilovetoplay.xyz). Il vecchio watch.php con regex semplice non poteva
+//    funzionare: le pagine embed DLHD non contengono l'm3u8 in chiaro.
+//    Edge relay edge.wedd48c.top/premium<id> resta come fallback (403 oggi).
+//    Header referer/origin per famiglia memorizzati in daddyCache.
+//
+// v10.48 - Daddy usa watch.php?id=<id> su thedaddy.li/thedaddy.pk/dlive.sx.
+//    L'edge relay edge.wedd48c.top/premium<id>/index.m3u8 e' 403, ma il sito
+//    sorgente thedaddy.li funziona con pattern watch.php -> iframe -> m3u8.
+//    daddyResolveWatch() parsa l'HTML, estrae iframe, cerca m3u8 nel JS.
+//    Fix errore "stanza DADDY KO: daddy: null" del 403 di edge.wedd48c.top.
+//
+// EREDITA DA v10.47: multi-sorgente edge relay.
+// EREDITA DA v10.46: ProviderRoom (stanza esclusiva), awaitFirst RIMOSSO,
+//    STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
+// EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
+// ============================================================================
+let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.54: 45 sotto il limite reale CF di 50
+const subFree = n => SUB_BUDGET >= n;
+const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
+const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); } catch (e) {} };
+function withTimeout(p, ms, label) {
+  let t;
+  const to = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label || 'timeout')), ms); });
+  return Promise.race([p, to]).finally(() => clearTimeout(t));
 }
-function bg(fn, tag = "bg") {
-  try { Promise.resolve(fn()).catch(e => console.log(`[${tag}]`, e?.message || e)); }
-  catch (e) { console.log(`[${tag}] sync`, e?.message || e); }
-}
-function withTimeout(promise, ms, tag = "op") {
-  return Promise.race([
-    promise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`${tag} timeout ${ms}ms`)), ms)),
-  ]);
-}
 
-/* ───────── 2. COSTANTI ───────── */
-const VER = "TVNOW-CF v10.57";
-const CACHE = caches.default;
-const TOKEN_TTL = 3600e3;
-const KV_TTL = 4800;
-const DEBUG = true;
-const TOKEN_PREFIX = "ntv:tok";
-const NTV_BASE = "https://vedere-tvnow-italia-api.onrender.com";
-const DEFAULT_REF = "https://vedere-tvnow-italia-2011.pages.dev/";
-const PREFERRED_REF = DEFAULT_REF;
-const NTV_KEY = "94c3lqap1s";
-const DIRECT_MASTER_HOSTS = ["live.dc4.pl", "vavoo-live-eu-1.pf.dna.ninja", "tvcontent2.l24.center", "tvcontent.l24.center", "content.l24.center"];
-const REF_PRIORITY = ["https://vedere-tvnow-italia-2011.pages.dev/", "https://nontondotv.com/", "https://js.barcelonastream.top/", "https://maxplay1.live/"];
-const REF_FOR_HOST = {
-  "live.dc4.pl": "https://maxplay1.live/", "maxplay1.live": "https://maxplay1.live/",
-  "vedere-tvnow-italia-2011.pages.dev": DEFAULT_REF, "nontondotv.com": "https://nontondotv.com/",
-  "js.barcelonastream.top": "https://js.barcelonastream.top/", "daddylive.sx": "https://daddylive.sx/",
-  "daddylive.ru": "https://daddylive.ru/", "daddylive.mp": "https://daddylive.mp/",
-  "86910d92f78f51d62d0b6b897427326c.smarthls.top": "https://132122.smarthls.top/",
-  "132122.smarthls.top": "https://132122.smarthls.top/", "radarportalen.com": "https://radarportalen.com/",
-  "www.radarportalen.com": "https://radarportalen.com/", "170703.smarthls.top": "https://170703.smarthls.top/",
-  "289148.smarthls.top": "https://289148.smarthls.top/", "132120.smarthls.top": "https://132120.smarthls.top/",
-  "535bf7bb2e1a8db70a03384d2b386c3e.smarthls.top": "https://radarportalen.com/",
-  "cdn.tvcontent.net": "https://tvcontent.net/", "tvcontent.net": "https://tvcontent.net/",
-  "cdn.tvcontent2.l24.center": "https://tvcontent2.l24.center/",
-  "vavoo-live-eu-1.pf.dna.ninja": "https://vavoo.to/", "vavoo.to": "https://vavoo.to/",
+export default { async fetch(req, env, ctx) {
+    MODULE_CTX = ctx || null;
+    SUB_BUDGET = 45; DADDY_FETCHES = 0;
+    const u = new URL(req.url);
+    const P = u.origin; const path = u.pathname;
+    if (path === '/' || path === '/player') heartbeat();
+    if (req.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+        'access-control-allow-headers': 'Range, User-Agent, Referer, Origin, Accept, Accept-Language',
+        'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
+        'access-control-max-age': '86400'
+      }});
+    }
+    if (req.method === 'HEAD') {
+      if (path === '/seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
+      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy')
+        return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
+      return new Response(null, { status: 200, headers: CORS() });
+    }
+    try { switch (path) {
+        case '/live':  return await live(u, P, env, null);
+        case '/ntv':   return await live(u, P, env, 'ntv');
+        case '/vavoo': return await live(u, P, env, 'vavoo');
+        case '/daddy': return await live(u, P, env, 'daddy');
+        case '/seg':   return await seg(u, req, env);
+        case '/grep':  return await grepEp(u, env);
+        case '/player': return await player(u, P);
+        case '/warm':  return await warm();
+        case '/rawu':  return await rawu(u, env);
+        case '/vmap':  return R(await vmap(), 200, TXT());
+        case '/ch':    return R(elencoCanali(), 200, TXT());
+        case '/probe': return R(await probe(u), 200, TXT());
+        case '/why':   return R(await why(u, env), 200, TXT());
+        case '/dump':  { const rr = await live(u, P, env, u.searchParams.get('p')); const bb = await rr.text(); return R(bb, 200, TXT()); }
+        case '/bytetest':   return R(await byteTest(u, env), 200, TXT());
+        case '/freezetest': return R(await freezeTest(u, env), 200, TXT());
+        case '/codec':      return R(await codecScan(u), 200, TXT());
+        case '/adapt':      return R(adaptReport(u), 200, TXT());
+        case '/diag':  return R(await diag(u), 200, TXT());
+        case '/debug': return R(debug(), 200, TXT());
+        case '/checkseg': return await checkseg(u);
+        case '/segtest':  return await segtest(u, env);
+        case '/ip': {
+          const ip = req.headers.get('cf-connecting-ip') || '';
+          const r = await fetchT('https://www.cloudflare.com/cdn-cgi/trace', {}, 8000);
+          return R('client: ' + ip + '\negress:\n' + (r.ok ? await r.text() : 'err'), 200, TXT());
+        }
+        case '/': return R(uso(P), 200, TXT());
+        default:  return R('404\n\n' + uso(P), 200, TXT());
+      }
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      log('FATAL ' + path + ': ' + msg);
+      if (path === '/seg') return R('ERRORE seg: ' + msg, 502, TXT());
+      return R('ERRORE: ' + msg, 200, TXT());
+    }
+  },
+  async scheduled(event, env, ctx) { ctx.waitUntil(warm()); }
 };
-const JSBAR_START = "https://js.barcelonastream.top";
-const KUYUN_MAP = {
-  "7843a239b7662353833d37488bfbccc1.smarthls.top": "4895326e319bd6556412392e5a130c57.smarthls.top",
-  "132120.smarthls.top": "170703.smarthls.top",
-};
-const PROXY_WINDOW = 45;
-const SEG_CACHE_CAP = 200;
-const SEG_CACHE_TTL = 30000;
-const SEG_CACHE_HARD_CAP = 250;
-const SEG_CACHE_BYTES_CAP = 30 * 1024 * 1024;
-const SEG_CACHE_MIN_BYTES = 512;
-const SEG_CACHE_MAX_BYTES = 12 * 1024 * 1024;
-const SEG_CACHE_TRIM_STEP = 40;
-const SEG_STORE_HEVC = false;
-const SEG_VALIDATE_STRIP_EMPTY = true;
-const SEG_REF_MAP = {
-  "cdn.tvcontent.net": ["https://tvcontent.net/"],
-  "cdn.tvcontent2.l24.center": ["https://tvcontent2.l24.center/"],
-  "535bf7bb2e1a8db70a03384d2b386c3e.smarthls.top": ["https://radarportalen.com/"],
-  "132122.smarthls.top": ["https://radarportalen.com/"],
-  "170703.smarthls.top": ["https://radarportalen.com/"],
-  "289148.smarthls.top": ["https://radarportalen.com/"],
-  "86910d92f78f51d62d0b6b897427326c.smarthls.top": ["https://132122.smarthls.top/"],
-};
-const PL_CACHE_CAP = 18;
-const PL_TTL = 6000;
-const CACHE_SIZE = 1200;
-const MAX_TRACKING_KEYS = 500;
-const MAX_HB_KEYS = 800;
-const MAX_PRELOAD_MAP = 25;
-const MAX_PLAYERS = 5;
-const MAX_DADDY_RESPONSES = 3;
-const DADDY_CHAIN_URLS = 8;
-const DADDY_CHAIN_FETCHES = 12;
-const DADDY_HTML_MAX = 350 * 1024;
-const DADDY_PLAYER_FETCH = 64 * 1024;
-const PLAYERS_TIMEOUT = 3200;
-const RESOLVE_TIMEOUT = 7200;
-const SUBREQ_TIMEOUT = 2200;
-const DIR_RESOLVE_TIMEOUT = 1600;
-const EDGE_RELAY_URL = "https://86910d92f78f51d62d0b6b897427326c.smarthls.top/hls/";
-const DADDY_EDGE_IDS = ["869", "870", "871", "872"];
-const FALLBACK_STANDBY_CHANNEL = "sky-sport-24";
-const FALLBACK_STANDBY_URL = "";
-const FALLBACK_STANDBY_PROVIDER = "NTV";
-const FALLBACK_STANDBY_HEADERS = {};
-const VAVOO_MAP_URL = "https://vavoo.to/apps/freetv/playlist.json";
-const VAVOO_MAP_TTL_MS = 300000;
-const VAVOO_MAP_MAX = 1600;
-const VAVOO_RESOLVE_TTL = 300000;
-const VAVOO_RESOLVE_CAP = 200;
-const DADDY_CACHE_EXPIRES_MS = 2200;
-const DADDY_HOT_TTL_MS = 5000;
-const MIN_PLAYERS = 3;
-const NTV_PLAYLIST_TIMEOUT = 2200;
-const NTV_REFRESH_BACKOFF = 30000;
-const HEARTBEAT_INTERVAL = 12000;
-const HB_MAX_TRACK = 300;
-const PREFETCH_TTL = 12000;
-const PLAYLIST_TTL = 6000;
-const PROVIDER_TIMEOUT = 4000;
-const ROOM_MAX = { daddy: 2, ntv: 2, vavoo: 2 };
-const WATCH_TTL = 300000;
-const PLAYERS_TTL_MS = 10000;
-const PLAYERS_MAX = 60;
-const REF_TTL = 300000;
 
-/* ───────── 3. WHITELIST & HEADERS ───────── */
-const HOST_WHITELIST = new Set([
-  "cdn.tvcontent.net", "cdn.tvcontent2.l24.center", "535bf7bb2e1a8db70a03384d2b386c3e.smarthls.top",
-  "132122.smarthls.top", "170703.smarthls.top", "289148.smarthls.top", "132120.smarthls.top",
-  "4895326e319bd6556412392e5a130c57.smarthls.top", "7843a239b7662353833d37488bfbccc1.smarthls.top",
-  "live.dc4.pl", "vavoo-live-eu-1.pf.dna.ninja", "daddylive.sx", "daddylive.ru", "daddylive.mp",
-  "86910d92f78f51d62d0b6b897427326c.smarthls.top", "vedere-tvnow-italia-2011.pages.dev",
-  "nontondotv.com", "radarportalen.com", "www.radarportalen.com", "tvcontent.net", "tvcontent2.l24.center",
-  "vedere-tvnow-italia-api.onrender.com", "js.barcelonastream.top", "vavoo.to", "maxplay1.live",
-  "tvcontent.l24.center", "content.l24.center",
-]);
-const UA_LIST = [
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1",
+// --- CONFIGURAZIONE --------------------------------------------------------
+const MIN_SEGS = 2;
+const EXTRA_SEGS_MAX = 1;
+const BACKOFF_FAIL_MIN = 1;
+const CLEAN_DECAY_MS = 3 * 60 * 1000;
+const LAT_RISK_RATIO = 0.25;
+const SEG_TIMEOUT = 10000;  // v10.43: era 6s
+const SEG_BUFFER_MAX = 8 * 1024 * 1024;
+const WARM_RESERVE = 14;
+const PREFETCH_SEGS = 3;
+const STALE_FACTOR = 4;  // v10.46: era 6. Freeze detection piu' veloce, meno stalli
+const MAX_BUFFER_SECS = 30;
+const SEG_CACHE_TTL = 120;
+const SEG_API_TTL = 120;
+const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
+const PL_CACHE_TTL = 500;
+const PL_STALE_MS = 2000;
+const PLAYLIST_FRESH_MS = 1200;  // v10.46: era 1500. Bilanciato per SWR e upstream
+const PL_BUST_MS = 1000;
+const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s. Riprende piu' in fretta
+const CB_HARD_THRESHOLD = 3;
+const CB_HARD_BLOCK_MS = 5*60*1000;
+const CB_HARD_WIN_MS = 5*60*1000;
+const CB_PERM_THRESHOLD = 99;
+const CB_PERM_BLOCK_MS = 30*60*1000;
+const CB_PERM_WIN_MS = 30*60*1000;
+const NTV_REFRESH_MARGIN = 900, VAVOO_URL_TTL = 120*1000;
+const DADDY_TTL = 10*60*1000, VAVOO_HEALTH_TTL = 15*60*1000, VAVOO_MAP_TTL = 8*3600*1000;
+const MAX_TOKEN_CACHE = 80, MAX_DADDY_CACHE = 150;
+const MAX_PLFETCH = 200;
+const MAX_PLCACHE = 100;
+const MAX_CHADAPT = 60;
+const ADAPT_TTL_NEW = 10*60*1000;
+const CLEANUP_INTERVAL_MS = 20*1000;  // v10.42: era 30s
+const CLEANUP_THROTTLE_LIVE_MS = 60*1000;  // v10.42: era 90s
+const ZOMBIE_TIMEOUT_MS = 90*1000;
+const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
+const AUTO_WARM_INTERVAL_MS = 3*60*1000;  // v10.42: auto-warm
+let lastAutoWarm = 0;
+const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
+const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
+const CLAMP_RELEASE_MS = 30000;
+const VER = 'TVNOW-CF v10.54';
+// v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
+//    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
+const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
+const DADDY_EDGE_BASES = [
+  'https://edge.wedd48c.top',
+  'https://dembed.st',
+  'https://thedaddy.li',
+  'https://thedaddy.pk'
 ];
+const DADDY_WATCH_BASES = [
+  'https://thedaddy.pk',
+  'https://thedaddy.li'
+];
+const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
+const DADDY_EDGE_FAIL_TTL = 15 * 1000;
+const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
+const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
+// v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
+const DADDY_FETCH_MAX = 30;  // v10.54: il warm e gli altri provider consumano il resto dei 50 subrequest CF
+const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
+const DADDY_JWT_REF = 'https://dlstreams.top/';
+const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
+const DADDY_STREAM_REF = 'https://www.newkso.ru/';
+const DADDY_STREAM_DOMAINS = ['newkso.ru', 'enviromentalanimal.horse', 'soyspace.cyou'];
+const DADDY_KNOWN_SERVERS = ['ddy6', 'zeko', 'wind', 'dokko1', 'nfs', 'wiki', 'x4'];
+const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
+const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
+// PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
+const PROV_CFG = {
+  ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
+};
+const HOST_WHITELIST = [
+  'cfbu247.sbs','tvnow247.today',
+  'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
+  'huhu.to','oha.to','voltop.net',
+  '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
+  'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
+  'iosplayer.ru','ilovetoplay.xyz',
+  'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','wideiptv.top','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
+  'raw.githubusercontent.com',
+  'www.cloudflare.com'
+];
+const UA_LIST = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+];
+function uaFor(key) {
+  const s = String(key || 'default');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return UA_LIST[h % UA_LIST.length];
+}
+function diagOk(u, env) {
+  const tok = env && env.ADMIN_TOKEN;
+  if (!tok) return true;
+  return u.searchParams.get('k') === tok;
+}
 
-function getBrowserHeaders(ref = PREFERRED_REF, key = NTV_KEY) {
-  let origin = "";
-  try { origin = new URL(ref).origin; } catch {}
-  return {
-    "Accept": "*/*",
-    "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8",
-    "User-Agent": UA_LIST[Math.floor(Math.random() * UA_LIST.length)],
-    "Origin": origin,
-    "Referer": ref,
-    "X-Key": key,
-  };
-}
-function getNavHeaders(ref = PREFERRED_REF, key = NTV_KEY) {
-  let origin = "";
-  try { origin = new URL(ref).origin; } catch {}
-  return {
-    "User-Agent": UA_LIST[Math.floor(Math.random() * UA_LIST.length)],
-    "Referer": ref,
-    "Origin": origin,
-    "X-Key": key,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  };
-}
-function pickSegRef(host) {
-  const m = SEG_REF_MAP[host];
-  if (m?.length) return m[0];
-  return REF_FOR_HOST[host] || PREFERRED_REF;
-}
-
-/* ───────── 4. CANALI ───────── */
+// --- CANALI ----------------------------------------------------------------
 const CHANNELS = [
-  { slug: "sky-sport-24", name: "Sky Sport 24", ntv: ["999908", "371106"], vavoo: ["skysport24.it"], daddy: ["144", "145"], vid6: "hLSport24", vid7: "SkySport24" },
-  { slug: "sky-sport-uno", name: "Sky Sport Uno", ntv: ["188801", "38801"], vavoo: ["skysportuno.it"], daddy: ["110", "111"], vid6: "hLSportUno", vid7: "SkySportUno" },
-  { slug: "sky-sport-calcio", name: "Sky Sport Calcio", ntv: ["999913", "355006"], vavoo: ["skysportcalcio.it"], daddy: ["114", "115"], vid6: "hLSportCalcio", vid7: "SkySportCalcio" },
-  { slug: "sky-sport-tennis", name: "Sky Sport Tennis", ntv: ["422002", "353002"], vavoo: ["skysporttennis.it"], daddy: ["208", "209"], vid6: "hLSportTennis", vid7: "SkySportTennis" },
-  { slug: "sky-sport-f1", name: "Sky Sport F1", ntv: ["356003", "366003"], vavoo: ["skysportf1.it"], daddy: ["143", "210"], vid6: "hLSportF1", vid7: "SkySportF1" },
-  { slug: "sky-sport-motogp", name: "Sky Sport MotoGP", ntv: ["353003", "353006"], vavoo: ["skysportmotogp.it"], daddy: ["211", "212"], vid6: "hLSportMotoGP", vid7: "SkySportMotoGP" },
-  { slug: "sky-sport-arena", name: "Sky Sport Arena", ntv: ["355011", "365011"], vavoo: ["skysportarena.it"], daddy: ["112", "113"], vid6: "hLSportArena", vid7: "SkySportArena" },
-  { slug: "sky-sport-nba", name: "Sky Sport NBA", ntv: ["353005", "422006"], vavoo: ["skysportnba.it"], daddy: ["213", "214"], vid6: "hLSportNBA", vid7: "SkySportNBA" },
-  { slug: "sky-sport-uk", name: "Sky Sports Main Event", ntv: ["113103", "123103"], vavoo: ["skysportsmainevent.uk"], daddy: ["215", "216"], vid6: "hLSportUK", vid7: "SkySportUK" },
-  { slug: "sky-cinema-uno", name: "Sky Cinema Uno", ntv: ["366001", "376001"], vavoo: ["skycinemauno.it"], daddy: ["131", "132"], vid6: "hLCinemaUno", vid7: "SkyCinemaUno" },
-  { slug: "sky-cinema-due", name: "Sky Cinema Due", ntv: ["366002", "376002"], vavoo: ["skycinemadue.it"], daddy: ["133", "134"], vid6: "hLCinemaDue", vid7: "SkyCinemaDue" },
-  { slug: "sky-cinema-comedy", name: "Sky Cinema Comedy", ntv: ["366004", "376004"], vavoo: ["skycinemacomedy.it"], daddy: ["141", "142"], vid6: "hLCinemaComedy", vid7: "SkyCinemaComedy" },
-  { slug: "sky-cinema-drama", name: "Sky Cinema Drama", ntv: ["366007", "376007"], vavoo: ["skycinemadrama.it"], daddy: ["228", "229"], vid6: "hLCinemaDrama", vid7: "SkyCinemaDrama" },
-  { slug: "sky-cinema-family", name: "Sky Cinema Family", ntv: ["366005", "376005"], vavoo: ["skycinemafamily.it"], daddy: ["137", "138"], vid6: "hLCinemaFamily", vid7: "SkyCinemaFamily" },
-  { slug: "sky-cinema-romance", name: "Sky Cinema Romance", ntv: ["366006", "376006"], vavoo: ["skycinemaromance.it"], daddy: ["226", "227"], vid6: "hLCinemaRomance", vid7: "SkyCinemaRomance" },
-  { slug: "sky-cinema-suspense", name: "Sky Cinema Suspense", ntv: ["366003", "376003"], vavoo: ["skycinemasuspense.it"], daddy: ["135", "136"], vid6: "hLCinemaSuspense", vid7: "SkyCinemaSuspense" },
-  { slug: "sky-cinema-action", name: "Sky Cinema Action", ntv: ["443", "444"], vavoo: ["skycinemaaction.it"], daddy: ["139", "140"], vid6: "hLCinemaAction", vid7: "SkyCinemaAction" },
-  { slug: "sky-uno", name: "Sky Uno", ntv: ["365002", "375002"], vavoo: ["skyuno.it"], daddy: ["126", "127"], vid6: "hLOne", vid7: "SkyUno" },
-  { slug: "sky-serie", name: "Sky Serie", ntv: ["422003", "377003"], vavoo: ["skyserie.it"], daddy: ["128", "129"], vid6: "hLSerie", vid7: "SkySerie" },
-  { slug: "sky-documentaries", name: "Sky Documentaries", ntv: ["422001", "353001"], vavoo: ["skydocumentaries.it"], daddy: ["122", "123"], vid6: "hLDocumentaries", vid7: "SkyDocumentaries" },
-  { slug: "sky-nature", name: "Sky Nature", ntv: ["422004", "353004"], vavoo: ["skynature.it"], daddy: ["124", "125"], vid6: "hLNature", vid7: "SkyNature" },
-  { slug: "sky-atlantic", name: "Sky Atlantic", ntv: ["372003", "382003"], vavoo: ["skyatlantic.it"], daddy: ["120", "121"], vid6: "hLAtlantic", vid7: "SkyAtlantic" },
-  { slug: "sky-investigation", name: "Sky Investigation", ntv: ["422005", "353005"], vavoo: ["skyinvestigation.it"], daddy: ["118", "119"], vid6: "hLInvestigation", vid7: "SkyInvestigation" },
-  { slug: "dazn-1", name: "DAZN 1", ntv: ["393201", "403201"], vavoo: ["dazn1.it"], daddy: ["116", "117"], vid6: "hLDAZN1", vid7: "DAZN1" },
-  { slug: "dazn-2", name: "DAZN 2", ntv: ["393202", "403202"], vavoo: ["dazn2.it"], daddy: ["108", "109"], vid6: "hLDAZN2", vid7: "DAZN2" },
-  { slug: "eurosport-1", name: "Eurosport 1", ntv: ["372001", "382001"], vavoo: ["eurosport1.it"], daddy: ["217", "218"], vid6: "hLEurosport1", vid7: "Eurosport1" },
-  { slug: "eurosport-2", name: "Eurosport 2", ntv: ["372002", "382002"], vavoo: ["eurosport2.it"], daddy: ["219", "220"], vid6: "hLEurosport2", vid7: "Eurosport2" },
-  { slug: "rai-1", name: "Rai 1", ntv: ["300118", "310118"], vavoo: ["rai1.it"], daddy: ["221", "222"], vid6: "hLRai1", vid7: "Rai1" },
+  { slug:'rsi-la-1', name:'RSI La 1', ntv:'', vavoo:'rsi la 1', daddy:'', vid6:'2455610203', vid7:'2290395046' },
+  { slug:'rsi-la-2', name:'RSI La 2', ntv:'', vavoo:'rsi la 2', daddy:'', vid6:'3590183307', vid7:'3475299702' },
+  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', ntv:'', vavoo:'sky sport serie a', daddy:'880', vid6:'2077387085', vid7:'' },
+  { slug:'sky-sport-24', name:'Sky Sport 24', ntv:'869', vavoo:'sky sport 24', daddy:'869', vid6:'2775802255', vid7:'3445562519' },
+  { slug:'sky-sport-uno', name:'Sky Sport Uno', ntv:'461', vavoo:'sky sport uno', daddy:'461', vid6:'210669162', vid7:'3192996672' },
+  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', ntv:'870', vavoo:'sky sport calcio', daddy:'870', vid6:'1665920101', vid7:'449990998' },
+  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', ntv:'576', vavoo:'sky sport tennis', daddy:'576', vid6:'2100771782', vid7:'78546677' },
+  { slug:'sky-sport-arena', name:'Sky Sport Arena', ntv:'462', vavoo:'sky sport arena', daddy:'462', vid6:'3007400791', vid7:'2555960713' },
+  { slug:'sky-sport-basket', name:'Sky Sport Basket', ntv:'875', vavoo:'sky sport basket', daddy:'875', vid6:'2711959620', vid7:'326825326' },
+  { slug:'sky-sport-max', name:'Sky Sport Max', ntv:'460', vavoo:'sky sport max', daddy:'460', vid6:'2066326916', vid7:'' },
+  { slug:'sky-sport-f1', name:'Sky Sport F1', ntv:'577', vavoo:'sky sport f1', daddy:'577', vid6:'4246774056', vid7:'2289038972' },
+  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', ntv:'575', vavoo:'sky sport motogp', daddy:'575', vid6:'3036316886', vid7:'2090703806' },
+  { slug:'sky-sport-golf', name:'Sky Sport Golf', ntv:'574', vavoo:'sky sport golf', daddy:'574', vid6:'729945219', vid7:'3897711086' },
+  { slug:'dazn-1', name:'DAZN 1', ntv:'877', vavoo:'dazn 1', daddy:'877', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'eurosport-1', name:'Eurosport 1', ntv:'878', vavoo:'eurosport 1', daddy:'878', vid6:'3481346857', vid7:'3448075317' },
+  { slug:'eurosport-2', name:'Eurosport 2', ntv:'879', vavoo:'eurosport 2', daddy:'879', vid6:'2283887097', vid7:'2317684453' },
+  { slug:'sky-calcio-251', name:'Sky Calcio 251', ntv:'871', vavoo:'', daddy:'871', vid6:'', vid7:'' },
+  { slug:'sky-calcio-252', name:'Sky Calcio 252', ntv:'872', vavoo:'', daddy:'872', vid6:'', vid7:'' },
+  { slug:'sky-calcio-253', name:'Sky Calcio 253', ntv:'873', vavoo:'', daddy:'873', vid6:'', vid7:'' },
+  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', ntv:'860', vavoo:'', daddy:'860', vid6:'2872151911', vid7:'1759625738' },
+  { slug:'sky-cinema-action', name:'Sky Cinema Action', ntv:'861', vavoo:'', daddy:'861', vid6:'3812796171', vid7:'1144128726' },
+  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', ntv:'862', vavoo:'', daddy:'862', vid6:'500203271', vid7:'3131104474' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', ntv:'859', vavoo:'', daddy:'859', vid6:'', vid7:'3525837057' },
+  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', ntv:'864', vavoo:'', daddy:'864', vid6:'2890008905', vid7:'1281264885' },
+  { slug:'sky-cinema-family', name:'Sky Cinema Family', ntv:'865', vavoo:'', daddy:'865', vid6:'415795144', vid7:'3216516117' },
+  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', ntv:'867', vavoo:'', daddy:'867', vid6:'', vid7:'' },
+  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', ntv:'868', vavoo:'', daddy:'868', vid6:'1820997555', vid7:'3060043751' },
+  { slug:'sky-crime', name:'Sky Crime', ntv:'863', vavoo:'', daddy:'863', vid6:'', vid7:'' },
+  { slug:'sky-serie', name:'Sky Serie', ntv:'880', vavoo:'', daddy:'880', vid6:'836680112', vid7:'' }
 ];
 const ALIASES = {
-  "sss": "sky-sport-24", "ss24": "sky-sport-24", "ssuno": "sky-sport-uno", "sscalcio": "sky-sport-calcio",
-  "ssten": "sky-sport-tennis", "ssf1": "sky-sport-f1", "ssmoto": "sky-sport-motogp", "ssarena": "sky-sport-arena",
-  "ssnba": "sky-sport-nba", "ssuk": "sky-sport-uk", "sc1": "sky-cinema-uno", "sc2": "sky-cinema-due",
-  "scc": "sky-cinema-comedy", "scd": "sky-cinema-drama", "scf": "sky-cinema-family", "scr": "sky-cinema-romance",
-  "scs": "sky-cinema-suspense", "sca": "sky-cinema-action", "sun": "sky-uno", "sser": "sky-serie",
-  "sdoc": "sky-documentaries", "snat": "sky-nature", "sat": "sky-atlantic", "sin": "sky-investigation",
-  "dz1": "dazn-1", "dz2": "dazn-2", "eu1": "eurosport-1", "eu2": "eurosport-2", "r1": "rai-1",
+  'dazn':'dazn-1','dazn-zona':'dazn-1','zona-dazn':'dazn-1','serie-a':'sky-sport-serie-a',
+  'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253',
+  'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno'
 };
 
-/* ───────── 5. UTILITY ───────── */
-function norm(s = "") { return String(s).toLowerCase().replace(/[^a-z0-9]/g, ""); }
-const BY_KEY = new Map();
-for (const c of CHANNELS) { BY_KEY.set(norm(c.slug), c); BY_KEY.set(norm(c.name), c); }
-for (const [a, s] of Object.entries(ALIASES)) { const c = BY_KEY.get(norm(s)); if (c) BY_KEY.set(norm(a), c); }
-function findCh(x = "") {
-  const k = norm(x);
-  if (!k) return null;
+// --- UTILITIES -------------------------------------------------------------
+const norm = s => String(s||'').toLowerCase().trim().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+const BY_KEY = (() => { const m = new Map();
+  for (const c of CHANNELS) { m.set(c.slug,c); m.set(norm(c.name),c);
+    if (c.ntv) m.set(c.ntv,c); if (c.daddy) m.set('d'+c.daddy,c); }
+  for (const [a,s] of Object.entries(ALIASES)) { const c=m.get(s); if (c) m.set(a,c); }
+  return m; })();
+function findCh(q) {
+  let k = norm(q);
   if (BY_KEY.has(k)) return BY_KEY.get(k);
-  for (const [key, ch] of BY_KEY) { if (key.includes(k) || k.includes(key)) return ch; }
-  return null;
+  k = k.replace(/-ntv$/,'').replace(/-daddy$/,'');
+  return BY_KEY.get(k) || null;
 }
-function stripBust(u) { return String(u || "").replace(/([?&])_=\d+(&)?/g, (m, a, b) => (b ? a : "")).replace(/\?$/, ""); }
-function plBust(u) { const s = String(u || ""); return s + (s.includes("?") ? "&" : "?") + "_=" + Date.now(); }
-function hashRange(s, a = 0, b = s.length) { let h = 5381; for (let i = a; i < b; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h; }
-function strHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h; }
-function hostAllowed(u) {
-  try { return HOST_WHITELIST.has(new URL(u).hostname.toLowerCase()); } catch { return false; }
+function elencoCanali() {
+  const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>'];
+  for (const c of CHANNELS)
+    L.push('  '+c.slug.padEnd(24)+' ntv='+String(c.ntv||'-').padEnd(4)+' vavoo='+(c.vavoo||'-').padEnd(18)+' daddy='+(c.daddy||'-').padEnd(4));
+  return L.join('\n'); }
+function stripBust(url) {
+  const s = String(url); const qi = s.indexOf('?');
+  if (qi<0) return s;
+  const base = s.slice(0,qi); const keep = [];
+  for (const kv of s.slice(qi+1).split('&')) {
+    const name = (kv.split('=')[0]||'').toLowerCase();
+    if (name==='_t'||name==='_b'||name==='_p265'||name==='_bt'||name==='_codec') continue;
+    keep.push(kv);
+  }
+  return keep.length ? base+'?'+keep.join('&') : base;
+}
+function hashRange(b,from,to) {
+  let x=0x811c9dc5; const end=Math.min(to,b.length);
+  for (let i=from;i<end;i++) { x^=b[i]; x=(x*0x01000193)>>>0; }
+  return x.toString(16).padStart(8,'0');
+}
+function contentFingerprint(b) {
+  return [hashRange(b,0,65536),hashRange(b,32768,98304),hashRange(b,131072,196608)].join('-');
+}
+function strHash(s) { let h=5381; for (let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))>>>0; return h; }
+function hostAllowed(urlStr) {
+  try {
+    const h = String(urlStr||'').split('/')[2] || '';
+    if (!h) return false;
+    for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
+    return false;
+  } catch (e) { return false; }
 }
 
-/* ───────── 6. STATO ADATTIVO ───────── */
+// --- STATO ADATTIVO --------------------------------------------------------
 const chAdapt = new Map();
-function getAdapt(slug) {
-  let a = chAdapt.get(slug);
-  if (!a) { a = { slug, profile: 3, targetDur: 3, downTrend: 0, upTrend: 0, lastDur: 3, segCount: 0, avgDur: 3, totalDur: 0, avgLatency: 0 }; chAdapt.set(slug, a); }
+const ADAPT_TTL = 30*60*1000;
+function adaptKey(slug,prov) { return (slug||'_')+'|'+(prov||'_'); }
+function getAdapt(slug,prov) {
+  const k = adaptKey(slug,prov);
+  let a = chAdapt.get(k);
+  if (!a) { a = { segDur:0, samples:0, runway:(PROV_CFG[prov]||PROV_CFG.ntv).runwayBase,
+    extraSegs:0, lastBad:0, lastCount:0, retries:0, fails:0, segLat:0, latN:0, t:Date.now() }; chAdapt.set(k,a); }
   return a;
 }
-function noteSegDur(slug, dur) {
-  if (!slug || !(dur > 0)) return;
-  const a = getAdapt(slug);
-  a.segCount++; a.totalDur += dur; a.avgDur = a.totalDur / a.segCount; a.lastDur = dur;
-  if (dur < a.targetDur) { a.downTrend++; a.upTrend = 0; } else if (dur > a.targetDur) { a.upTrend++; a.downTrend = 0; }
-  if (a.downTrend >= 2 && a.profile > 1) { a.profile--; a.targetDur = [3, 5, 7][a.profile - 1] || 3; a.downTrend = 0; }
-  if (a.upTrend >= 3 && a.profile < 3) { a.profile++; a.targetDur = [3, 5, 7][a.profile - 1] || 3; a.upTrend = 0; }
+function noteSegDur(slug,prov,durs) {
+  if (!slug||!prov||!durs||!durs.length) return;
+  const valid = durs.filter(d => d>0.2 && d<60);
+  if (!valid.length) return;
+  const avg = valid.reduce((x,y)=>x+y,0)/valid.length;
+  const a = getAdapt(slug,prov);
+  a.segDur = a.segDur ? (a.segDur*0.7+avg*0.3) : avg;
+  a.samples++; a.t = Date.now();
 }
-function noteSegLatency(slug, ms) {
-  if (!slug || !(ms >= 0)) return;
-  const a = getAdapt(slug);
-  a.avgLatency = a.avgLatency ? Math.round(a.avgLatency * 0.7 + ms * 0.3) : Math.round(ms);
+function noteSegLatency(slug,prov,ms) {
+  if (!slug||!prov||!(ms>=0)) return;
+  const a = getAdapt(slug,prov);
+  if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) { return; }
+  a.segLat = a.segLat ? (a.segLat*0.6+ms*0.4) : ms;
+  a.latN++; a.t = Date.now();
 }
-function adaptReport() {
-  return Array.from(chAdapt.values()).map(a => ({
-    slug: a.slug, profile: a.profile, targetDur: a.targetDur, segCount: a.segCount,
-    avgDur: +a.avgDur.toFixed(2), lastDur: a.lastDur, avgLatency: a.avgLatency,
-  }));
+function latRisk(a) {
+  if (!a || !a.segLat || !a.segDur || a.latN < 3) return false;
+  return a.segLat > a.segDur*1000*LAT_RISK_RATIO;
 }
-
-/* ───────── 7. STATO GLOBALE ───────── */
-const vavooMapCache = new Map();
-const trackMap = new Map();
-const segCache = new Map();
-const segInflight = new Map();
-const preloadMap = new Map();
-const playlistCache = new Map();
-const hevcMap = new Map();
-const probeMap = new Map();
-const cbCounters = new Map();
-const cbPerma = new Map();
-const roomCounters = new Map();
-const rooms = new Map();
-const vavooHealth = new Map();
-const watchCache = new Map();
-const playersCache = new Map();
-let segCacheBytes = 0;
-
-/* ───────── 8. CIRCUIT BREAKER ───────── */
-function cbKey(prov, host) { return `${prov}:${host}`; }
-function cbRecordFail(prov, host) {
-  const k = cbKey(prov, host);
-  const e = cbCounters.get(k) || { fails: 0, ts: 0 };
-  e.fails++; e.ts = Date.now(); cbCounters.set(k, e);
-  if (e.fails >= 3) cbPerma.set(k, Date.now());
-  if (prov === "vavoo") vavooHealthNote(false);
+function noteRetry(slug,prov) {
+  if (!slug||!prov) return;
+  const a = getAdapt(slug,prov); a.retries++; a.t = Date.now();
 }
-function cbForceCooldown(prov, host) {
-  const k = cbKey(prov, host);
-  const e = cbCounters.get(k) || { fails: 0, ts: 0 };
-  e.fails = Math.max(e.fails, 1); e.ts = Date.now(); cbCounters.set(k, e);
+function maybeBackoff(slug,prov) {
+  if (!slug||!prov) return;
+  if (segFailCount(slug,prov) < BACKOFF_FAIL_MIN) return;
+  const a = getAdapt(slug,prov);
+  const now = Date.now();
+  if (a.extraSegs>=EXTRA_SEGS_MAX) return;
+  if (now-a.lastBad<30000) return;
+  a.extraSegs++; a.lastBad=now; a.t=now;
+  log('adapt '+adaptKey(slug,prov)+': +1 seg');
 }
-function cbInHardBlock(prov, host) {
-  const p = cbPerma.get(cbKey(prov, host));
-  return !!p && (Date.now() - p) < 300000;
-}
-function cbInPermBlock(prov, host) {
-  const p = cbPerma.get(cbKey(prov, host));
-  return !!p && (Date.now() - p) >= 300000 && (Date.now() - p) < 900000;
-}
-function cbInCooldown(prov, host) {
-  const e = cbCounters.get(cbKey(prov, host));
-  return !!e && (Date.now() - e.ts) < 25000;
-}
-function noteProviderOk(prov, slug) {
-  cbCounters.delete(cbKey(prov, slug));
-  cbPerma.delete(cbKey(prov, slug));
-  if (prov === "vavoo") vavooHealthNote(true);
-}
-
-/* ───────── 9. PROVIDER ROOM ───────── */
-function roomEnter(prov) {
-  const r = rooms.get(prov) || { active: 0 };
-  if (r.active >= (ROOM_MAX[prov] || 2)) return false;
-  r.active++; rooms.set(prov, r); roomCounters.set(prov, r.active);
-  return true;
-}
-function roomLeave(prov) {
-  const r = rooms.get(prov);
-  if (r) { r.active = Math.max(0, r.active - 1); roomCounters.set(prov, r.active); }
-}
-
-/* ───────── 10. VAVOO HEALTH ───────── */
-function vavooHealthNote(ok) {
-  const h = vavooHealth.get("vavoo") || { ok: 0, fail: 0, ts: 0 };
-  if (ok) { h.ok++; h.fail = Math.max(0, h.fail - 1); } else h.fail++;
-  h.ts = Date.now(); vavooHealth.set("vavoo", h);
-}
-function vavooHealthy() {
-  const h = vavooHealth.get("vavoo");
-  if (!h) return true;
-  if (h.fail >= 3 && h.ok === 0) return false;
-  return true;
-}
-
-/* ───────── 11. TRACKING SEQ & WINDOW ───────── */
-function trackSeq(slug, prov, seq) {
-  const k = `${slug}:${prov}`;
-  const e = trackMap.get(k) || { last: -1, misses: 0, ts: Date.now() };
-  if (e.last >= 0 && seq <= e.last) e.misses++;
-  e.last = seq; e.ts = Date.now();
-  if (trackMap.size > MAX_TRACKING_KEYS) trackMap.delete(trackMap.keys().next().value);
-  trackMap.set(k, e);
-}
-function pickWindow(segs, count = PROXY_WINDOW) {
-  const n = Math.min(segs.length, Math.max(1, count));
-  return { segs: segs.slice(-n), count: n };
-}
-
-/* ───────── 12. KV CON FALLBACK MEMORIA ───────── */
-const kvMem = new Map();
-async function kvGetJson(env, k) {
-  try { if (env?.KV) return await env.KV.get(k, "json"); } catch {}
-  const m = kvMem.get(k);
-  return (m && Date.now() < m.exp) ? m.v : null;
-}
-async function kvPutJson(env, k, v, ttlSec = KV_TTL) {
-  try { if (env?.KV) { await env.KV.put(k, JSON.stringify(v), { expirationTtl: ttlSec }); return; } } catch {}
-  kvMem.set(k, { v, exp: Date.now() + ttlSec * 1000 });
-}
-
-/* ───────── 13. PLAYLIST FETCH SMART ───────── */
-async function fetchUpstreamPl(url, headers, timeout = 2500) {
-  try {
-    const r = await withTimeout(fetch(url, { headers: { ...headers }, redirect: "follow" }), timeout, "pl");
-    const txt = await r.text();
-    return { ok: r.ok, status: r.status, txt };
-  } catch (e) { return { ok: false, status: 0, txt: "", err: String(e?.message || e) }; }
-}
-async function fetchPlaylistSmart(url, slug, extraHeaders = null) {
-  let host = "";
-  try { host = new URL(url).hostname; } catch { return null; }
-  const ref = pickSegRef(host);
-  const h = extraHeaders || getBrowserHeaders(ref);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const u2 = attempt === 0 ? url : plBust(url);
-    const r = await fetchUpstreamPl(u2, h, 2500);
-    if (r.ok && r.txt.includes("#EXTM3U")) return r.txt;
-    if (r.status === 401 || r.status === 403) {
-      const h2 = getBrowserHeaders(REF_PRIORITY[(attempt + 1) % REF_PRIORITY.length]);
-      const r2 = await fetchUpstreamPl(plBust(url), h2, 2500);
-      if (r2.ok && r2.txt.includes("#EXTM3U")) return r2.txt;
+function decayAdapt() {
+  const now = Date.now();
+  for (const [k,a] of chAdapt) {
+    if (now-a.t>ADAPT_TTL) { chAdapt.delete(k); continue; }
+    if (a.extraSegs>0 && a.lastBad && now-a.lastBad>CLEAN_DECAY_MS) {
+      a.extraSegs--; a.lastBad=now;
     }
   }
-  return null;
+}
+function adaptLine(slug,prov) {
+  const a = chAdapt.get(adaptKey(slug,prov));
+  if (!a) return 'nessuna misura';
+  const cfg = PROV_CFG[prov] || PROV_CFG.ntv;
+  const sd = a.segDur ? a.segDur.toFixed(2)+'s' : 'n/d';
+  const cnt = a.lastCount || '-';
+  const delay = (a.segDur&&a.lastCount) ? (a.segDur*a.lastCount).toFixed(1)+'s' : 'n/d';
+  const lat = a.segLat ? Math.round(a.segLat)+'ms' : 'n/d';
+  return 'segDur '+sd+' | seg '+cnt+' | delay ~'+delay+' | lat '+lat+
+    (latRisk(a)?' RISCHIO':'')+' | +'+a.extraSegs+'seg | fail '+a.fails+
+    ' | runway '+cfg.runwayBase+'s';
+}
+function adaptReport(u) {
+  const q = u.searchParams.get('ch');
+  const reset = u.searchParams.get('reset')==='1';
+  const L = ['=== ADATTAMENTO ('+VER+') ===',
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+  if (reset && q) {
+    const c=findCh(q); const slug=c?c.slug:q;
+    const pv=u.searchParams.get('p');
+    const keys = pv?[adaptKey(slug,pv)]:['ntv','vavoo','daddy'].map(p=>adaptKey(slug,p));
+    for (const k of keys) { const a=chAdapt.get(k); if (a) { a.extraSegs=0; a.lastBad=0; a.retries=0; a.fails=0; a.segLat=0; a.latN=0; } }
+    L.push('reset: '+keys.join(', '));
+    return L.join('\n');
+  }
+  const keys = q ? ['ntv','vavoo','daddy'].map(p=>adaptKey(findCh(q)?findCh(q).slug:q,p))
+                 : Array.from(chAdapt.keys()).sort();
+  if (!keys.length) return L.concat(['nessuna misura: guarda un canale, poi /adapt']).join('\n');
+  for (const k of keys) {
+    if (!chAdapt.get(k)) { L.push(k+': nessuna misura'); continue; }
+    const [slug,prov]=k.split('|');
+    L.push(k+': '+adaptLine(slug,prov));
+  }
+  L.push('','Reset: /adapt?reset=1&ch=<slug>[&p=<prov>]');
+  return L.join('\n');
 }
 
-/* ───────── 14. HEVC / H265 DETECTION ───────── */
-function tsParseVideoCodec(buf) {
-  try {
-    const b = new Uint8Array(buf);
-    if (b.length < 188 || b[0] !== 0x47) return null;
-    let pmtPid = -1;
-    for (let off = 0; off + 188 <= b.length; off += 188) {
-      if (b[off] !== 0x47) continue;
-      const pid = ((b[off + 1] & 0x1f) << 8) | b[off + 2];
-      const pusi = (b[off + 1] & 0x40) !== 0;
-      const afc = (b[off + 3] >> 4) & 3;
-      let pos = off + 4;
-      if (afc === 2 || afc === 3) { if (pos >= off + 188) continue; pos += 1 + b[pos]; }
-      if (pos + 3 >= off + 188) continue;
-      if (pid === 0 && pusi) {
-        const secLen = ((b[pos + 1] & 0x0f) << 8) | b[pos + 2];
-        const end = Math.min(pos + 3 + secLen - 4, off + 188);
-        for (let p = pos + 8; p + 4 <= end; p += 4) {
-          const prog = (b[p] << 8) | b[p + 1];
-          const ppid = ((b[p + 2] & 0x1f) << 8) | b[p + 3];
-          if (prog !== 0) { pmtPid = ppid; break; }
-        }
-      } else if (pmtPid >= 0 && pid === pmtPid && pusi) {
-        const secLen = ((b[pos + 1] & 0x0f) << 8) | b[pos + 2];
-        const progInfoLen = ((b[pos + 10] & 0x0f) << 8) | b[pos + 11];
-        let p = pos + 12 + progInfoLen;
-        const end = Math.min(pos + 3 + secLen - 4, off + 188);
-        while (p + 5 <= end) {
-          const st = b[p];
-          const eLen = ((b[p + 3] & 0x0f) << 8) | b[p + 4];
-          if (st === 0x1b) return "h264";
-          if (st === 0x24 || st === 0x27) return "hevc";
-          p += 5 + eLen;
-        }
+// --- STATO GLOBALE ---------------------------------------------------------
+const tokenCache=new Map(), daddyCache=new Map(), vavooURLCache=new Map();
+const vavooHealth=new Map(), segFails=new Map();
+const cbFails=new Map(), cbCooldown=new Map();
+const plCache=new Map(), plState=new Map(), upFresh=new Map();
+const daddyEdgeFail=new Map(), plFetchCache=new Map();
+const lastWin=new Map(), freezeDetected=new Map();
+const byteSamples=new Map(), freezeSamples=new Map();
+const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
+let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
+  hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
+  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0 };
+const cbHardBlock=new Map(), cbHardTrips=new Map();
+const cbPermBlock=new Map(), cbPermTrips=new Map();
+const skipUntil=new Map();
+const gracefulRetriedMap=new Map();
+const provScore=new Map();
+const PROV_SCORE_TTL = 30*60*1000;
+const noteProv = (slug,prov,ok) => { if (slug&&prov) provScore.set(slug+'|'+prov,{ok:!!ok,t:Date.now()}); };
+const provRank = (slug,prov) => {
+  const e = provScore.get((slug||'_')+'|'+(prov||'_'));
+  if (!e || Date.now()-e.t>PROV_SCORE_TTL) return 1;
+  return e.ok?2:0;
+};
+let ntvStats = { resolve:0, refresh:0, err:0 };
+const logs=[];
+const log = m => { logs.push(new Date().toISOString().slice(11,19)+' '+m); if (logs.length>120) logs.shift(); };
+let reqStats = { day:new Date().toISOString().slice(0,10), live:0, seg:0 };
+const countReq = k => {
+  const d = new Date().toISOString().slice(0,10);
+  if (d!==reqStats.day) reqStats={day:d,live:0,seg:0};
+  reqStats[k]++; };
+
+// --- CIRCUIT BREAKER -------------------------------------------------------
+const cbKey = (slug,prov) => (slug||'_')+'|'+(prov||'_');
+
+// --- PROVIDER ROOM (v10.46) -----------------------------------------------
+// Ogni provider esplicito ha la sua "stanza" isolata. Quando l'utente attiva
+// una stanza (es. /daddy), le altre stanze per lo stesso canale vengono
+// disattivate. Niente piu' cascade vavoo che ruba il posto a daddy/ntv.
+const PROVIDER_ROOM_TTL = 10 * 60 * 1000;  // stanza vive 10 min dopo ultimo uso
+const providerRooms = new Map();  // key: slug|prov -> { t, active, fails }
+
+function roomKey(slug, prov) { return (slug||'_')+'|'+(prov||'_'); }
+function getRoom(slug, prov) {
+  if (!slug || !prov) return null;
+  const k = roomKey(slug, prov);
+  let r = providerRooms.get(k);
+  if (!r) { r = { t: Date.now(), active: false, fails: 0 }; providerRooms.set(k, r); }
+  return r;
+}
+function activateRoom(slug, prov) {
+  // Attiva stanza per questo provider, disattiva altre per stesso slug.
+  // Reset CB/freeze/segFails per il provider attivo (cosi' parte pulito).
+  const now = Date.now();
+  const prefix = slug + '|';
+  // Crea la stanza se non esiste (getRoom la crea)
+  getRoom(slug, prov);
+  for (const [k, r] of providerRooms) {
+    if (k.indexOf(prefix) === 0) {
+      if (k === roomKey(slug, prov)) {
+        r.active = true; r.t = now; r.fails = 0;
+      } else {
+        r.active = false;  // disattiva altre stanze per questo slug
       }
     }
-  } catch {}
-  return null;
+  }
+  // Pulisci stato del provider attivo
+  const k = cbKey(slug, prov);
+  cbCooldown.delete(k); cbFails.delete(k);
+  cbHardBlock.delete(k); cbHardTrips.delete(k);
+  cbPermBlock.delete(k); cbPermTrips.delete(k);
+  skipUntil.delete(k); clearSegFails(slug, prov);
+  freezeDetected.delete(slug + '|' + prov);
+  // Invalida lastWin per altri provider stesso slug (cosi' non serve cache cross)
+  for (const [wk, wv] of lastWin) {
+    if (wk.indexOf(slug + '|') === 0 && wv.prov !== prov) lastWin.delete(wk);
+  }
+}
+function roomActive(slug, prov) {
+  const r = providerRooms.get(roomKey(slug, prov));
+  return !!(r && r.active && Date.now() - r.t < PROVIDER_ROOM_TTL);
+}
+function roomRecordFail(slug, prov) {
+  const r = getRoom(slug, prov);
+  if (r) { r.fails++; r.t = Date.now(); }
+}
+function roomClearFail(slug, prov) {
+  const r = getRoom(slug, prov);
+  if (r) { r.fails = 0; r.t = Date.now(); }
+}
+
+function cbRecordFail(slug,prov) {
+  if (!prov) return;
+  const key=cbKey(slug,prov); const now=Date.now();
+  const arr=(cbFails.get(key)||[]).filter(t=>now-t<CB_FAIL_WIN);
+  arr.push(now); cbFails.set(key,arr);
+  if (arr.length>=CB_FAIL_TH && !cbCooldown.has(key)) {
+    cbCooldown.set(key,now+CB_COOLDOWN);
+    log('CB '+key+' cool '+(CB_COOLDOWN/1000)+'s');
+  }
+}
+function cbForceCooldown(slug,prov) {
+  if (!prov) return;
+  const k=cbKey(slug,prov);
+  cbCooldown.set(k,Date.now()+CB_COOLDOWN);
+  cbFails.delete(k);
+  log('CB FORCE '+k);
+}
+function cbInHardBlock(slug,prov) {
+  const k=cbKey(slug,prov); const until=cbHardBlock.get(k);
+  if (!until) return false;
+  if (Date.now()>=until) { cbHardBlock.delete(k); cbHardTrips.delete(k); return false; }
+  return true;
+}
+function cbInPermBlock(slug,prov) {
+  const k=cbKey(slug,prov); const until=cbPermBlock.get(k);
+  if (!until) return false;
+  if (Date.now()>=until) { cbPermBlock.delete(k); cbPermTrips.delete(k); return false; }
+  return true;
+}
+function isSkipped(slug,prov) {
+  const k=cbKey(slug,prov); const until=skipUntil.get(k);
+  if (!until) return false;
+  if (Date.now()>=until) { skipUntil.delete(k); return false; }
+  return true;
+}
+function cbInCooldown(slug,prov) {
+  const key=cbKey(slug,prov); const until=cbCooldown.get(key);
+  if (!until) return false;
+  if (Date.now()>=until) { cbCooldown.delete(key); cbFails.delete(key); return false; }
+  return true; }
+const cbClear = (slug,prov) => { const k=cbKey(slug,prov); cbFails.delete(k); cbCooldown.delete(k); };
+
+// --- ANTI-BLOCK SEGMENTI ---------------------------------------------------
+const recordSegFail = (ch,prov) => {
+  if (!ch||!prov) return;
+  const key=ch+'|'+prov, now=Date.now();
+  const arr=(segFails.get(key)||[]).filter(t=>now-t<SEGFAIL_TTL);
+  arr.push(now); segFails.set(key,arr);
+  const a=getAdapt(ch,prov); a.fails++; a.t=now;
+  maybeBackoff(ch,prov);
+};
+const segFailCount = (ch,prov) => {
+  if (!ch||!prov) return 0; const now=Date.now();
+  return (segFails.get(ch+'|'+prov)||[]).filter(t=>now-t<SEGFAIL_TTL).length;
+};
+const clearSegFails = (ch,prov) => { if (ch&&prov) segFails.delete(ch+'|'+prov); };
+
+// --- CLEANUP ---------------------------------------------------------------
+let lastCleanup = 0;
+let lastCleanupLive = 0;
+const NO_BUST_TTL=30*60*1000;
+const noBustHosts=new Map();
+const lagMemo=new Map();
+const LAG_BAD_S=45, LAG_TTL_MS=5*60*1000;
+const h265Memo=new Map();
+const H265_TTL = 30*60*1000;
+const segInflight=new Map();
+const servedSeq=new Map();
+function cleanupStaleState(force) {
+  const now=Date.now();
+  if (!force && now-lastCleanup<CLEANUP_INTERVAL_MS) return;
+  lastCleanup=now;
+  const cutoff=now-STATE_STALE_TTL;
+  for (const [k,e] of servedSeq) {
+    if (now-e.t>ZOMBIE_TIMEOUT_MS) {
+      segStat.zombieReset++;
+      chAdapt.delete(k); segFails.delete(k); cbFails.delete(k);
+      cbHardBlock.delete(k); cbHardTrips.delete(k);
+      cbPermBlock.delete(k); cbPermTrips.delete(k);
+      freezeDetected.delete(k); skipUntil.delete(k); servedSeq.delete(k);
+    }
+  }
+  for (const [k,v] of plState) if (v.t<cutoff) plState.delete(k);
+  for (const [k,v] of upFresh) if (v.t<cutoff) upFresh.delete(k);
+  for (const [k,h] of vavooHealth) if (h.t<cutoff) vavooHealth.delete(k);
+  for (const [k,s] of provScore) if (s.t<cutoff) provScore.delete(k);
+  for (const [k,t] of daddyEdgeFail) if (now-t>2*DADDY_EDGE_FAIL_TTL) daddyEdgeFail.delete(k);
+  for (const [k,e] of plFetchCache) if (!e.inflight && (!e.txt||now-e.t>10000)) plFetchCache.delete(k);
+  for (const [k,arr] of cbFails) if (!arr.length) cbFails.delete(k);
+  for (const [k,e] of plCache) if (!k||now-e.t>60000) plCache.delete(k);
+  for (const [k,e] of vavooURLCache) if (now>e.exp) vavooURLCache.delete(k);
+  for (const [k,arr] of segFails) {
+    const near=arr.filter(t=>now-t<SEGFAIL_TTL);
+    if (near.length) segFails.set(k,near); else segFails.delete(k);
+  }
+  for (const [k,t] of noBustHosts) if (now-t>NO_BUST_TTL) noBustHosts.delete(k);
+  for (const [k,e] of lagMemo) if (now-e.t>2*LAG_TTL_MS) lagMemo.delete(k);
+  for (const [k,e] of h265Memo) if (now-e.t>2*H265_TTL) h265Memo.delete(k);
+  for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);  // v10.44: 8s  // v10.42: 10s
+  for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
+  for (const [k,t] of freezeDetected) if (now-t>FREEZE_TTL) freezeDetected.delete(k);
+  for (const [k,e] of byteSamples) if (now-e.t>15*60*1000) byteSamples.delete(k);
+  for (const [k,e] of freezeSamples) if (now-e.t>15*60*1000) freezeSamples.delete(k);
+  for (const [k,e] of lastWin) if (now-e.t>10*60*1000) lastWin.delete(k);
+  for (const [k,t] of cbHardBlock) if (now-t>CB_HARD_BLOCK_MS) cbHardBlock.delete(k);
+  for (const [k,arr] of cbHardTrips) {
+    const near=arr.filter(t=>now-t<CB_HARD_WIN_MS);
+    if (near.length) cbHardTrips.set(k,near); else cbHardTrips.delete(k);
+  }
+  for (const [k,t] of cbPermBlock) if (now-t>CB_PERM_BLOCK_MS) cbPermBlock.delete(k);
+  for (const [k,arr] of cbPermTrips) {
+    const near=arr.filter(t=>now-t<CB_PERM_WIN_MS);
+    if (near.length) cbPermTrips.set(k,near); else cbPermTrips.delete(k);
+  }
+  for (const [k,t] of skipUntil) if (now>t) skipUntil.delete(k);
+  for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);
+  for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
+  // v10.46: cleanup providerRooms
+  for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
+  // v10.47: cleanup daddyEdgeWorking
+  for (const [k,t] of daddyEdgeWorking) if (now-t>DADDY_WORKING_TTL) daddyEdgeWorking.delete(k);
+  if (plCache.size>MAX_PLCACHE) {
+    const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
+    for (let i=0;i<ks.length-MAX_PLCACHE;i++) plCache.delete(ks[i]);
+  }
+  if (chAdapt.size>MAX_CHADAPT) {
+    const ks=Array.from(chAdapt.keys()).sort((a,b)=>chAdapt.get(a).t-chAdapt.get(b).t);
+    for (let i=0;i<ks.length-MAX_CHADAPT;i++) chAdapt.delete(ks[i]);
+  }
+  if (plFetchCache.size>MAX_PLFETCH) {
+    const ks=Array.from(plFetchCache.keys()).sort((a,b)=>{
+      const ea=plFetchCache.get(a), eb=plFetchCache.get(b);
+      return (ea.t||0)-(eb.t||0);
+    });
+    for (let i=0;i<ks.length-MAX_PLFETCH;i++) plFetchCache.delete(ks[i]);
+  }
+  decayAdapt();
+}
+function getPlState(key) { let st=plState.get(key);
+  if (!st) { st={lastSeq:-1,lastUpSeq:-1,base:'',discont:false,clampAt:0,t:Date.now()}; plState.set(key,st); }
+  return st; }
+
+// --- TRACKING SEQ ----------------------------------------------------------
+function noteServedSeq(slug,prov,seq) { if (slug&&prov) servedSeq.set(slug+'|'+prov,{seq,t:Date.now()}); }
+function servedSeqManual() {
+  const now=Date.now(); const rows=[];
+  for (const [k,e] of servedSeq) {
+    if (now-e.t>15*60*1000) { servedSeq.delete(k); continue; }
+    rows.push(k+'='+e.seq+' ('+Math.round((now-e.t)/1000)+'s fa)');
+  }
+  return rows.sort().join(', ')||'nessuno'; }
+const FROZEN_S = 90;
+function frozenManual() {
+  const now=Date.now(); const out=[];
+  for (const [k,e] of servedSeq)
+    if (now-e.t>FROZEN_S*1000 && now-e.t<15*60*1000)
+      out.push(k+': fermo da '+Math.round((now-e.t)/1000)+'s');
+  return out.join('; ')||'nessuno'; }
+function invalidatePlCacheForLoop(slug,prov) {
+  if (!slug||!prov) return;
+  const prefix=slug+':'+prov+':';
+  let n=0;
+  for (const k of plCache.keys()) if (k.startsWith(prefix)) { plCache.delete(k); n++; }
+  segStat.loopInvalidate++;
+}
+
+// --- VAVOO HEALTH ----------------------------------------------------------
+function getVavooHealth(slug) {
+  const h=vavooHealth.get(slug);
+  if (!h) return {prefer7:false,t:0,fails6:0,fails7:0};
+  if (Date.now()-h.t>VAVOO_HEALTH_TTL) { vavooHealth.delete(slug); return {prefer7:false,t:0,fails6:0,fails7:0}; }
+  return h; }
+function updateVavooHealth(slug,num) {
+  const h=getVavooHealth(slug);
+  h.t=Date.now(); h.prefer7=(num===7);
+  if (num===6||num===0) h.fails6=0;
+  if (num===7||num===0) h.fails7=0;
+  vavooHealth.set(slug,h); }
+function vavooFlip(slug) {
+  const h=getVavooHealth(slug);
+  h.t=Date.now(); h.prefer7=!h.prefer7; h.fails6=0; h.fails7=0;
+  vavooHealth.set(slug,h); vavooURLCache.delete(slug);
+  log('vavoo '+slug+': flip'); }
+function recordVavooFail(slug,idNum) {
+  const h=getVavooHealth(slug); h.t=Date.now();
+  if (idNum===6) h.fails6++; else h.fails7++;
+  if (h.fails6>=3) h.prefer7=true;
+  if (h.fails7>=3) h.prefer7=false;
+  vavooHealth.set(slug,h); }
+
+const plCacheSet = (ck,txt) => { if (ck) plCache.set(ck,{txt,t:Date.now()}); };
+
+function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
+  const now=Date.now(); const st=upFresh.get(key);
+  if (!st || upSeq!==st.seq) {
+    upFresh.set(key,{seq:upSeq,t:now});
+    if (freezeDetected.has(key)) {
+      freezeDetected.delete(key);
+      segStat.freezeRecover++;
+    }
+    return;
+  }
+  const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
+  if (now-st.t>maxAge) {
+    freezeDetected.set(key,now);
+    cbForceCooldown(slug,prov);
+    invalidatePlCacheForLoop(slug,prov);
+    // v10.42: invalida anche lastWin per questo provider, cosi' il SWR non serve cache stale
+    for (const [wk,wv] of lastWin) { if (wv.prov===prov && wk.indexOf(slug+'|')===0) lastWin.delete(wk); }
+    segStat.loopDetect++;
+    throw new Error(prov+' FREEZE '+Math.round((now-st.t)/1000)+'s');
+  }
+}
+
+// --- H265 ------------------------------------------------------------------
+const h265Bad = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<H265_TTL&&e.bad); };
+const noteH265 = (key,bad) => { if (key) h265Memo.set(key,{bad:!!bad,t:Date.now()}); };
+function tsParseVideoCodec(b) {
+  try {
+    const nPkts=Math.min(Math.floor(b.length/188),140);
+    const pmtPids=new Set();
+    let has={h264:false,h265:false,audio:false};
+    const sections=[];
+    for (let i=0;i<nPkts;i++) {
+      const o=i*188;
+      if (b[o]!==0x47) continue;
+      const afc=(b[o+3]>>4)&0x3;
+      if (afc===0||afc===2) continue;
+      if ((b[o+1]&0x40)!==0x40) continue;
+      let p=o+4;
+      if (afc===3) p+=1+b[p];
+      if (p>=o+188) continue;
+      p+=1+b[p];
+      if (p+8>o+188) continue;
+      const pid=((b[o+1]&0x1f)<<8)|b[o+2];
+      const secLen=((b[p+1]&0x0f)<<8)|b[p+2];
+      if (pid===0) {
+        const end=Math.min(p+3+Math.max(0,secLen-4),o+188);
+        for (let q=p+8;q+4<=end;q+=4) {
+          const prog=(b[q]<<8)|b[q+1];
+          const pmt=((b[q+2]&0x1f)<<8)|b[q+3];
+          if (prog!==0&&pmt) pmtPids.add(pmt);
+        }
+      } else sections.push({pid,o:p,end:Math.min(p+3+Math.max(0,secLen-4),o+188)});
+    }
+    for (const sec of sections) {
+      if (!pmtPids.has(sec.pid)) continue;
+      let c=sec.o+3+2+1+1+1+2;
+      if (c+2>sec.end) continue;
+      const pil=((b[c]&0x0f)<<8)|b[c+1];
+      c+=2+pil;
+      while (c+5<=sec.end) {
+        const st=b[c];
+        const esLen=((b[c+3]&0x0f)<<8)|b[c+4];
+        if (st===0x1b) has.h264=true;
+        else if (st===0x24) has.h265=true;
+        else if (st===0x0f||st===0x11) has.audio=true;
+        c+=5+esLen;
+      }
+    }
+    if (has.h264&&has.h265) return 'both';
+    if (has.h264) return 'h264';
+    if (has.h265) return 'h265';
+    return 'unknown';
+  } catch (e) { return 'unknown'; }
 }
 function masterCodecVerdict(txt) {
-  const s = String(txt || "");
-  if (/CODECS="[^"]*(hvc1|hev1|h265)/i.test(s)) return "hevc";
-  if (/CODECS="[^"]*avc1/i.test(s)) return "h264";
-  return null;
+  const lines=String(txt).split(/\r?\n/);
+  let video=0,avc=0,hevc=0,declared=0,audioGroups=0;
+  for (const raw of lines) {
+    const line=raw.trim();
+    if (line.startsWith('#EXT-X-MEDIA')&&/TYPE=AUDIO/i.test(line)) audioGroups++;
+    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+    const cx=(line.match(/CODECS="([^"]+)"/)||[])[1]||'';
+    const isAudioOnly = !/RESOLUTION=/.test(line) && !/(avc|hevc|hvc|vp09|av01)/i.test(cx);
+    if (isAudioOnly) continue;
+    video++;
+    if (cx) declared++;
+    if (/(hevc|hvc1|hev1|h265|dvh)/i.test(cx)) hevc++;
+    else if (/avc1|avc3/i.test(cx)) avc++;
+  }
+  return { video,avc,hevc,declared,audioGroups,
+    onlyHevc:(declared>0&&video>0&&avc===0&&hevc>0) };
 }
-async function probeH265(segUrl, headers) {
-  const ck = `probe:${segUrl}`;
-  const c = probeMap.get(ck);
-  if (c && Date.now() - c.ts < 300000) return c.v;
-  let v = null;
+async function probeH265(slug,prov,absUrl,ctx) {
+  if (!slug||!prov||!absUrl) return;
+  const key=slug+'|'+prov;
+  const e=h265Memo.get(key);
+  if (e&&Date.now()-e.t<H265_TTL) return;
+  noteH265(key,false);
   try {
-    const r = await withTimeout(fetch(segUrl, { headers: { ...headers, Range: "bytes=0-200000" } }), 2500, "probe");
-    if (r.ok) v = tsParseVideoCodec(await r.arrayBuffer());
-  } catch {}
-  probeMap.set(ck, { v, ts: Date.now() });
-  return v;
+    const ref=(ctx&&ctx.ref)||'https://thedaddy.li/';
+    const h=getBrowserHeaders(ref,slug+'|'+prov);
+    const o=ctx&&ctx.origin; if (o) h['Origin']=o;
+    if (/newkso|ksohls/i.test(absUrl)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+    else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+    h['Range']='bytes=0-32767';
+    const r=await fetchT(absUrl+(absUrl.includes('?')?'&':'?')+'_p265=1',{headers:h},7000);
+    if (!r.ok) return;
+    const ab=await r.arrayBuffer();
+    const codec=tsParseVideoCodec(new Uint8Array(ab.slice(0,131072)));
+    if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; }
+  } catch (e) {}
 }
 
-/* ───────── 15. SEGMENT CACHE + SINGLE-FLIGHT ───────── */
-function segCacheKey(url) { return stripBust(url); }
-function validateSegment(buf, url = "") {
-  if (!buf || buf.byteLength === 0) return { ok: false, why: "empty" };
-  if (buf.byteLength < SEG_CACHE_MIN_BYTES) return { ok: false, why: "too-small" };
-  if (/\.ts(\?|$)/i.test(url)) {
-    const b = new Uint8Array(buf);
-    if (b[0] !== 0x47) return { ok: false, why: "no-ts-sync" };
-  }
-  return { ok: true };
+// --- CACHE -----------------------------------------------------------------
+function segCacheKey(abs) {
+  const qi=abs.indexOf('?');
+  if (qi<0) return abs;
+  const base=abs.slice(0,qi); const keep=[];
+  for (const kv of abs.slice(qi+1).split('&')) {
+    const name=(kv.split('=')[0]||'').toLowerCase();
+    if (name==='_t'||name==='_b'||name==='_p265'||name==='_bt'||name==='_codec') continue;
+    keep.push(kv); }
+  const q=keep.length?'?'+keep.join('&'):'';
+  return base+q+'#k'+strHash(base+q).toString(36);
 }
-function segCacheSet(key, entry) {
-  if (entry.bytes > SEG_CACHE_MAX_BYTES) return;
-  const old = segCache.get(key);
-  if (old) segCacheBytes -= old.bytes || 0;
-  segCache.delete(key);
-  segCache.set(key, entry);
-  segCacheBytes += entry.bytes || 0;
-  while (segCache.size > SEG_CACHE_CAP || segCacheBytes > SEG_CACHE_BYTES_CAP) {
-    const oldest = segCache.keys().next().value;
-    if (oldest === undefined) break;
-    const e = segCache.get(oldest);
-    segCacheBytes -= e?.bytes || 0;
-    segCache.delete(oldest);
-  }
+function plBust(url) {
+  if (/[?&]_b=\d+/.test(url)) return url;
+  const b = Math.floor(Date.now()/PL_BUST_MS)*PL_BUST_MS;
+  return url+(url.includes('?')?'&':'?')+'_b='+b;
 }
-function withSegSingleFlight(key, fn) {
-  const cur = segInflight.get(key);
-  if (cur) return cur;
-  const p = (async () => { try { return await fn(); } finally { segInflight.delete(key); } })();
-  segInflight.set(key, p);
+const CF_NO_CACHE_PL = () => ({ cf:{cacheTtl:0,cacheEverything:false} });
+async function fetchPlaylistSmart(url,headers,timeoutMs) {
+  const host=String(url).split('/')[2]||'';
+  const banned=noBustHosts.get(host)||0;
+  if (Date.now()-banned>NO_BUST_TTL) {
+    const r=await fetchT(plBust(url),Object.assign({headers},CF_NO_CACHE_PL()),timeoutMs);
+    if (r.status===403||r.status===400) noBustHosts.set(host,Date.now());
+    else return r; }
+  return await fetchT(url,Object.assign({headers},CF_NO_CACHE_PL()),timeoutMs);
+}
+function fetchUpstreamPl(key,url,headers,timeoutMs) {
+  const now=Date.now();
+  const e=plFetchCache.get(key);
+  if (e&&e.txt&&now-e.t<PLAYLIST_FRESH_MS) return Promise.resolve(e.txt);
+  if (e&&e.inflight) return e.inflight;
+  const prevTxt = e&&e.txt ? e.txt : null;
+  const p=(async () => {
+    const r=await fetchPlaylistSmart(url,headers,timeoutMs);
+    const txt=r.ok?await r.text():'';
+    if (!txt.includes('#EXTM3U')) throw new Error('upstream '+r.status);
+    return txt; })();
+  plFetchCache.set(key,{t:now,inflight:p});
+  return p.then(txt => { plFetchCache.set(key,{t:Date.now(),txt,inflight:null}); return txt; })
+    .catch(err => {
+      plFetchCache.delete(key);
+      if (prevTxt) return prevTxt;
+      throw err;
+    }); }
+function withSegSingleFlight(key,fn) {
+  const e=segInflight.get(key);
+  if (e&&e.p&&!e.done&&Date.now()-e.t<25000) {
+    segStat.joined++;
+    return e.p.then(()=>fn(), ()=>fn());
+  }
+  const entry={p:null,done:false,t:Date.now()};
+  const p=fn();
+  entry.p=p;
+  segInflight.set(key,entry);
+  const fin=()=>{ entry.done=true;
+    const cur=segInflight.get(key); if(cur===entry) segInflight.delete(key); };
+  p.then(fin,fin);
   return p;
 }
-async function fetchSegmentWithCache(url, headers, slug = "") {
-  const key = segCacheKey(url);
-  const now = Date.now();
-  const hit = segCache.get(key);
-  if (hit && now - hit.ts < SEG_CACHE_TTL) {
-    segCache.delete(key); segCache.set(key, hit);
-    return { buf: hit.buf, ct: hit.ct, cached: true, hevc: !!hit.hevc };
+function isVideoCt(ct) { ct=String(ct||'').toLowerCase(); return /mpegurl|mp2t|mp4|octet-stream|video\//.test(ct)&&!/html|json|xml/.test(ct); }
+function validateSegment(b) {
+  if (!b || b.length < 188) return { ok:false, reason:'too small' };
+  if (b[0] !== 0x47) return { ok:false, reason:'no sync byte' };
+  let syncHits=0, checked=0;
+  const max=Math.min(Math.floor(b.length/188), 12);
+  for (let i=0;i<max;i++) { checked++; if (b[i*188]===0x47) syncHits++; }
+  if (checked>=4 && syncHits < Math.ceil(checked*0.60))
+    return { ok:false, reason:'sync misaligned '+syncHits+'/'+checked };
+  return { ok:true, reason:'ok' };
+}
+function stripHevc(url) {
+  let s = String(url||'');
+  s = s.replace(/\/hevc\//i,'/').replace(/\/h265\//i,'/');
+  const collapse = u => u.replace(/([^:])\/{2,}/g,'$1/');
+  const qi=s.indexOf('?');
+  if (qi<0) return collapse(s);
+  const base=collapse(s.slice(0,qi));
+  const keep=[];
+  for (const kv of s.slice(qi+1).split('&')) {
+    const eq=kv.indexOf('=');
+    const name=(eq>=0?kv.slice(0,eq):kv).toLowerCase();
+    const val=eq>=0?kv.slice(eq+1):'';
+    if (name==='codec' && /^(h265|hevc|hvc1|hev1)$/i.test(val)) continue;
+    if (name==='hevc') continue;
+    keep.push(kv);
   }
-  return withSegSingleFlight(key, async () => {
-    const t0 = Date.now();
-    const r = await withTimeout(fetch(url, { headers }), 3500, "seg");
-    if (!r.ok) throw new Error(`seg upstream ${r.status}`);
-    const ct = r.headers.get("Content-Type") || "video/mp2t";
-    const buf = await r.arrayBuffer();
-    const v = validateSegment(buf, url);
-    if (!v.ok) throw new Error(`seg invalid: ${v.why}`);
-    noteSegLatency(slug, Date.now() - t0);
-    const codec = tsParseVideoCodec(buf);
-    const isHevc = codec === "hevc";
-    if (isHevc) hevcMap.set(key, Date.now());
-    if (isHevc && !SEG_STORE_HEVC) return { buf, ct, cached: false, hevc: true };
-    segCacheSet(key, { buf, ct, ts: Date.now(), bytes: buf.byteLength, hevc: isHevc });
-    return { buf, ct, cached: false, hevc: isHevc };
-  });
+  return keep.length ? base+'?'+keep.join('&') : base;
 }
-
-/* ───────── 16. NTV ───────── */
-let _ntvInflight = null;
-async function ntvToken(env, ref = PREFERRED_REF, force = false) {
-  const k = `${TOKEN_PREFIX}:${ref}:${NTV_KEY}`;
-  if (!force) {
-    const cached = await kvGetJson(env, k);
-    if (cached && Date.now() < cached.exp) return cached;
-  }
-  if (_ntvInflight) return _ntvInflight;
-  _ntvInflight = (async () => {
-    try {
-      const h = getNavHeaders(ref);
-      const r = await withTimeout(fetch(`${NTV_BASE}/auth`, {
-        method: "POST",
-        headers: { ...h, "Content-Type": "application/json" },
-        body: JSON.stringify({ key: NTV_KEY }),
-      }), 4000, "ntv-auth");
-      if (!r.ok) throw new Error(`ntv-auth ${r.status}`);
-      const j = await r.json();
-      const m3u8 = j.m3u8 || j.url || j.playlist;
-      if (!m3u8) throw new Error("ntv-auth: nessun url in risposta");
-      const tok = { m3u8, exp: Date.now() + TOKEN_TTL, ref };
-      await kvPutJson(env, k, tok, KV_TTL);
-      return tok;
-    } finally { _ntvInflight = null; }
-  })();
-  return _ntvInflight;
-}
-async function ntvTokenRefresh(env, ref = PREFERRED_REF) {
-  let lastErr = null;
-  for (let i = 0; i < 3; i++) {
-    try { return await ntvToken(env, ref, true); }
-    catch (e) {
-      lastErr = e;
-      if (!/503|timeout/.test(e?.message || "")) break;
-      await new Promise(r => setTimeout(r, (NTV_REFRESH_BACKOFF / 10) * (i + 1)));
-    }
-  }
-  throw lastErr;
-}
-async function ntvPlaylist(env, ref = PREFERRED_REF) {
-  const tok = await ntvToken(env, ref);
-  const h = getNavHeaders(ref);
-  let r = await withTimeout(fetch(tok.m3u8, { headers: h }), NTV_PLAYLIST_TIMEOUT, "ntv-pl");
-  if (r.status === 401 || r.status === 403) {
-    const t2 = await ntvTokenRefresh(env, ref);
-    r = await withTimeout(fetch(t2.m3u8, { headers: h }), NTV_PLAYLIST_TIMEOUT, "ntv-pl2");
-  }
-  if (!r.ok) throw new Error(`ntv-pl ${r.status}`);
-  return await r.text();
-}
-async function resolveNtv(slug, env) {
-  const ch = findCh(slug);
-  if (!ch?.ntv?.length) return null;
-  const pl = await ntvPlaylist(env, PREFERRED_REF);
-  const lines = pl.split("\n");
-  const ids = ch.ntv.map(String);
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    const next = (lines[i + 1] || "").trim();
-    if (ids.some(id => l.includes(id) || next.includes(id)) && /^https?:\/\//.test(next)) {
-      return { m3u8: next, headers: getNavHeaders(PREFERRED_REF), ok: true, prov: "ntv", method: "api" };
-    }
-  }
-  return null;
-}
-
-/* ───────── 17. FETCH CON TIMEOUT ───────── */
-async function fetchT(url, opts = {}, timeout = 3000) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeout);
-  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
-  finally { clearTimeout(t); }
-}
-
-/* ═══ FINE PARTE 1 di 2 — ora copia il BLOCCO 2 e incollalo sotto ═══ */
-```
-
-**BLOCCO 2 di 2** — incollalo subito sotto il Blocco 1, nello stesso file.
-
-```javascript
-
-/* ═══════════════ 18. DADDY / DLHD ═══════════════ */
-const DADDY_BUDGET = { used: 0, max: 10 };
-async function fetchD(url, opts = {}) {
-  if (DADDY_BUDGET.used >= DADDY_BUDGET.max) throw new Error("daddy-budget-exhausted");
-  DADDY_BUDGET.used++;
-  return withTimeout(fetch(url, opts), 2500, "fetchD");
-}
-function dlhdCleanHtml(html) {
-  return String(html || "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .trim();
-}
-function dlhdAbsUrl(base, ref) { try { return new URL(ref, base).href; } catch { return null; } }
-function dlhdIframes(html, base) {
-  const out = [];
-  const re = /<iframe[^>]+src=["']([^"']+)["']/gi;
-  let m;
-  while ((m = re.exec(html))) {
-    const u = dlhdAbsUrl(base, m[1]);
-    if (u && !out.includes(u)) out.push(u);
-    if (out.length >= MAX_PLAYERS) break;
-  }
-  return out;
-}
-function econfigDecode(s) {
-  try { return atob(String(s).replace(/-/g, "+").replace(/_/g, "/")); } catch { return null; }
-}
-function xorDecodeScript(js, key) {
-  try {
-    const re = /['"]([A-Za-z0-9+/=_-]{20,})['"]/g;
-    let m;
-    while ((m = re.exec(js))) {
-      try {
-        const raw = atob(m[1].replace(/-/g, "+").replace(/_/g, "/"));
-        let out = "";
-        for (let i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ key.charCodeAt(i % key.length));
-        if (/^https?:\/\//.test(out)) return out;
-      } catch {}
-    }
-  } catch {}
-  return null;
-}
-function dlhdVerify(html) {
-  const m = String(html || "").match(/verify[_-]?token['"]?\s*[:=]\s*['"]([a-zA-Z0-9_-]{8,})['"]/);
-  return m ? m[1] : null;
-}
-function dlhdTokenMint(html) {
-  const m = String(html || "").match(/token['"]?\s*[:=]\s*['"]([a-zA-Z0-9_-]{16,})['"]/);
-  return m ? m[1] : null;
-}
-async function dlhdChain(startUrl, ref, key = NTV_KEY, depth = 0, seen = new Set()) {
-  if (depth > 5 || seen.has(startUrl) || seen.size >= DADDY_CHAIN_URLS) return null;
-  seen.add(startUrl);
-  try {
-    const r = await fetchD(startUrl, { headers: getBrowserHeaders(ref, key), redirect: "follow" });
-    if (!r.ok) return null;
-    const html = (await r.text()).slice(0, DADDY_HTML_MAX);
-    const hls = html.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-    if (hls) return hls[0];
-    const tok = dlhdTokenMint(html);
-    if (tok) {
-      const m2 = html.match(/https?:\/\/[^\s"'<>]+token=[^\s"'<>]*/);
-      if (m2) return m2[0];
-    }
-    for (const ifr of dlhdIframes(html, startUrl)) {
-      const got = await dlhdChain(ifr, ref, key, depth + 1, seen);
-      if (got) return got;
-    }
-  } catch {}
-  return null;
-}
-function extractMasterFromPlayer(html, base) {
-  const m = String(html || "").match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-  return m ? dlhdAbsUrl(base, m[0]) : null;
-}
-async function daddyResolveWatch(slug, env) {
-  const k = `daddy:watch:${slug}`;
-  const c = watchCache.get(k);
-  if (c && Date.now() - c.ts < WATCH_TTL) return c.v;
-  const ch = findCh(slug);
-  if (!ch?.daddy?.length) return null;
-  const id = ch.daddy[0];
-  const url = `https://daddylive.sx/watch/${id}.php`;
-  let v = null;
-  try {
-    const r = await fetchD(url, { headers: getBrowserHeaders(PREFERRED_REF), redirect: "follow" });
-    if (r.ok) {
-      const html = (await r.text()).slice(0, DADDY_HTML_MAX);
-      const master = extractMasterFromPlayer(html, url);
-      if (master) v = { m3u8: master, ref: url, method: "watch" };
-    }
-  } catch {}
-  watchCache.set(k, { v, ts: Date.now() });
-  return v;
-}
-async function daddyPlayersResolve(slug) {
-  const k = `daddy:players:${slug}`;
-  const c = playersCache.get(k);
-  if (c && Date.now() - c.ts < PLAYERS_TTL_MS) return c.v;
-  const ch = findCh(slug);
-  if (!ch?.daddy?.length) return [];
-  const out = [];
-  for (const id of ch.daddy.slice(0, MAX_PLAYERS)) {
-    try {
-      const pageUrl = `https://daddylive.sx/stream/${id}.php`;
-      const r = await fetchD(pageUrl, { headers: getBrowserHeaders(PREFERRED_REF), redirect: "follow" });
-      if (!r.ok) continue;
-      const html = (await r.text()).slice(0, DADDY_PLAYER_FETCH);
-      const master = extractMasterFromPlayer(html, pageUrl);
-      if (master) out.push({ m3u8: master, ref: pageUrl, id });
-    } catch {}
-    if (out.length >= MIN_PLAYERS) break;
-  }
-  playersCache.set(k, { v: out, ts: Date.now() });
-  return out;
-}
-function daddyResolveEdge(id) {
-  return { m3u8: `${EDGE_RELAY_URL}${id}/master.m3u8`, ref: "https://daddylive.sx/", method: "edge" };
-}
-async function daddyResolveDirect(ch) {
-  for (const edge of DADDY_EDGE_IDS) {
-    const url = `${EDGE_RELAY_URL}${ch.daddy[0]}/master.m3u8?edge=${edge}`;
-    try {
-      const r = await withTimeout(fetch(url, { method: "HEAD", headers: getBrowserHeaders(PREFERRED_REF) }), DIR_RESOLVE_TIMEOUT, "daddy-edge");
-      if (r.ok) return { m3u8: url, ref: PREFERRED_REF, method: `edge-${edge}` };
-    } catch {}
-  }
-  return null;
-}
-async function daddyResolveChain(slug) {
-  const ch = findCh(slug);
-  if (!ch?.daddy?.length) return null;
-  for (const id of ch.daddy) {
-    const got = await dlhdChain(`https://daddylive.sx/watch/${id}.php`, PREFERRED_REF);
-    if (got) return { m3u8: got, ref: `https://daddylive.sx/watch/${id}.php`, method: "chain" };
-  }
-  return null;
-}
-async function daddyResolve(slug, env) {
-  const ch = findCh(slug);
-  if (!ch?.daddy?.length) return null;
-  const cached = preloadMap.get(`daddy:${slug}`);
-  if (cached && Date.now() - cached.ts < DADDY_CACHE_EXPIRES_MS) return cached.v;
-  const strategies = [
-    () => daddyResolveWatch(slug, env),
-    async () => { const p = await daddyPlayersResolve(slug); return p[0] ? { ...p[0], method: "players" } : null; },
-    () => daddyResolveDirect(ch),
-    () => daddyResolveEdge(ch.daddy[0]),
-    () => daddyResolveChain(slug),
-  ];
-  for (const s of strategies) {
-    try {
-      const got = await withTimeout(Promise.resolve(s()), PLAYERS_TIMEOUT, "daddy-strategy");
-      if (got?.m3u8) {
-        const v = { ...got, ok: true, prov: "daddy" };
-        preloadMap.set(`daddy:${slug}`, { v, ts: Date.now() });
-        return v;
+// PATCH D: buffer unico, cache dal buffer, nessun clone/tee.
+async function fetchSegmentWithCache(target,h,range,opts) {
+  const skipApi=opts&&opts.skipApiCache;
+  const skipCf=opts&&opts.skipCfCache;
+  const ch=opts&&opts.ch, prov=opts&&opts.prov;
+  const to=(opts&&opts.timeoutMs)||SEG_TIMEOUT;
+  const fzKey=(ch||'')+'|'+(prov||'');
+  const fz=freezeDetected.get(fzKey);
+  const skipForFreeze = fz&&(Date.now()-fz<FREEZE_TTL);
+  const key=segCacheKey(target);
+  if (SEGCACHE&&!range&&!skipApi&&!skipForFreeze) { try {
+      const hit=await SEGCACHE.match(key);
+      if (hit) { segStat.apiHits++;
+        const hh={ 'content-type':hit.headers.get('content-type')||'video/mp2t',
+          'cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0',
+          'access-control-allow-origin':'*' };
+        const cl=hit.headers.get('x-content-length'); if (cl) hh['content-length']=cl;
+        return { resp:new Response(hit.body,{status:200,headers:hh}), fromCache:'api' };
       }
-    } catch {}
+    } catch (e) {}
   }
-  return null;
-}
-async function resolveDaddy(slug, env) { return daddyResolve(slug, env); }
-
-/* ═══════════════ 19. VAVOO ═══════════════ */
-async function ensureVavooMap() {
-  const k = "vavoo:map";
-  const cached = vavooMapCache.get(k);
-  if (cached && Date.now() - cached.ts < VAVOO_MAP_TTL_MS) return cached.v;
-  const r = await withTimeout(fetch(VAVOO_MAP_URL, { headers: getNavHeaders("https://vavoo.to/"), redirect: "follow" }), 5000, "vavoo-map");
-  if (!r.ok) throw new Error(`vavoo-map ${r.status}`);
-  const j = await r.json();
-  if (vavooMapCache.size > VAVOO_RESOLVE_CAP) vavooMapCache.delete(vavooMapCache.keys().next().value);
-  vavooMapCache.set(k, { v: j, ts: Date.now() });
-  return j;
-}
-function vavooMapFind(j, name) {
-  const n = norm(name);
-  if (!n) return null;
-  for (const c of j || []) {
-    if (norm(c.name || "") === n || norm(c.id || "") === n) return c;
-  }
-  for (const c of j || []) {
-    if (norm(c.name || "").includes(n) || norm(c.group || "").includes(n)) return c;
-  }
-  return null;
-}
-async function vavooResolveId(id) {
-  const k = `vavoo:id:${id}`;
-  const cached = vavooMapCache.get(k);
-  if (cached && Date.now() - cached.ts < VAVOO_RESOLVE_TTL) return cached.v;
-  const j = await ensureVavooMap();
-  const c = vavooMapFind(j, id);
-  const v = (c && (c.url || c.link)) ? { url: c.url || c.link, ref: "https://vavoo.to/" } : null;
-  vavooMapCache.set(k, { v, ts: Date.now() });
-  return v;
-}
-async function vavooLiveFind(name) {
-  const j = await ensureVavooMap();
-  return vavooMapFind(j, name);
-}
-async function vavooResolveDual(id) {
-  try {
-    const fromId = await vavooResolveId(id);
-    if (fromId?.url) return { m3u8: fromId.url, headers: { Referer: fromId.ref }, ok: true, prov: "vavoo", method: "id" };
-    const live = await vavooLiveFind(id);
-    if (live && (live.url || live.link)) return { m3u8: live.url || live.link, headers: { Referer: "https://vavoo.to/" }, ok: true, prov: "vavoo", method: "live" };
-  } catch (e) { console.log("vavooResolveDual", e?.message); }
-  return null;
-}
-async function resolveVavoo(slug, env) {
-  const ch = findCh(slug);
-  if (!ch?.vavoo?.length) return null;
-  return vavooResolveDual(ch.vavoo[0]);
-}
-
-/* ═══════════════ 20. HLS PARSE & REWRITE ═══════════════ */
-function parseMediaPl(txt) {
-  const lines = String(txt || "").split("\n");
-  const segs = [];
-  let isMaster = false, upSeq = null, upTarget = null;
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i].trim();
-    if (l.startsWith("#EXT-X-STREAM-INF")) isMaster = true;
-    else if (l.startsWith("#EXT-X-MEDIA-SEQUENCE:")) upSeq = parseInt(l.split(":")[1]) || 0;
-    else if (l.startsWith("#EXT-X-TARGETDURATION:")) upTarget = parseFloat(l.split(":")[1]) || 3;
-    else if (l.startsWith("#EXTINF:")) {
-      const dur = parseFloat(l.split(":")[1]) || 3;
-      const url = (lines[i + 1] || "").trim();
-      if (url && !url.startsWith("#")) segs.push({ dur, url });
+  const cfOpt=(skipCf||skipForFreeze)?{cacheTtl:0,cacheEverything:false}
+    :(range?{cacheTtl:0}:{cacheTtl:SEG_CACHE_TTL,cacheEverything:true});
+  let r; const t0=Date.now();
+  try { r=await fetchT(target,{headers:h,cf:cfOpt},to); }
+  catch (e) { segStat.timeouts++; throw e; }
+  const ms=Date.now()-t0;
+  if (r.status===200) { segStat.origin++; noteSegLatency(ch,prov,ms); }
+  const ct=r.headers.get('content-type')||'';
+  if (r.status===200 && !range && isVideoCt(ct)) {
+    const clh=parseInt(r.headers.get('content-length')||'0',10);
+    if (clh && clh>SEG_BUFFER_MAX) {
+      segStat.bigStream++;
+      return { resp:r, fromCache:'origin-big' };
     }
+    try {
+      const buf=await r.arrayBuffer();
+      segStat.buffered++;
+      if (SEGCACHE&&!skipCf&&!skipForFreeze) {
+        try {
+          const stored=new Response(buf,{ headers:{
+            'content-type':ct||'video/mp2t',
+            'cache-control':'public, max-age='+SEG_API_TTL,
+            'x-content-length':String(buf.byteLength) } });
+          bg(() => SEGCACHE.put(key,stored));
+        } catch (e) {}
+      }
+      return { resp:new Response(buf,{status:200,headers:{'content-type':ct||'video/mp2t'}}),
+               fromCache:'buffered', buf };
+    } catch (e) { return { resp:r, fromCache:'origin' }; }
   }
-  return { isMaster, segs, upSeq, upTarget };
+  return { resp:r, fromCache:(skipApi||skipForFreeze)?'origin-fresh':'origin' };
 }
-function absSegUrl(base, u) { try { return new URL(u, base).href; } catch { return u; } }
-function proxUrl(u, slug = "") {
-  return `/fetch/${encodeURIComponent(u)}${slug ? `?ch=${encodeURIComponent(slug)}` : ""}`;
-}
-function rewriteMaster(txt, base, slug) {
-  const out = [];
-  for (const l of String(txt).split("\n")) {
-    const t = l.trim();
-    if (t && !t.startsWith("#")) out.push(proxUrl(absSegUrl(base, t), slug));
-    else out.push(l);
+async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
+  const p=parseMediaPl(txt);
+  if (p.isMaster) {
+    const v=masterCodecVerdict(txt);
+    if (v.onlyHevc) { noteH265(slug+'|'+prov,true); segStat.hevcBlock++; }
   }
-  return out.join("\n");
-}
-function rewriteMediaPl(txt, base, slug) {
-  const out = [];
-  for (const l of String(txt).split("\n")) {
-    const t = l.trim();
-    if (t && !t.startsWith("#")) out.push(proxUrl(absSegUrl(base, t), slug));
-    else out.push(l);
+  let published = [];
+  if (!p.isMaster && p.segs.length) {
+    checkFreshOrThrow(slug+'|'+prov,p.upSeq,p.upTarget,prov,slug);
+    const durs=p.segs.map(s=>s.dur||p.upTarget);
+    noteSegDur(slug,prov,durs);
+    const plan=pickWindow(durs,prov,slug,ctx&&ctx.forceSegs,ctx&&ctx.wide);
+    published = p.segs.slice(-plan.count);
   }
-  return out.join("\n");
-}
-function rewriteAny(txt, base, slug) {
-  const parsed = parseMediaPl(txt);
-  return parsed.isMaster ? rewriteMaster(txt, base, slug) : rewriteMediaPl(txt, base, slug);
-}
-function trimMediaPl(txt, keep) {
-  const lines = String(txt).split("\n");
-  const head = [], pairs = [], foot = [];
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    if (l.startsWith("#EXTINF:")) { pairs.push(l, lines[i + 1] || ""); i++; }
-    else if (!pairs.length) head.push(l);
-    else foot.push(l);
+  if (!p.isMaster) noteSrcLag(slug+'|'+prov,srcLagOf(p));
+  const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
+  if (published.length) {
+    const first=published[0];
+    const rest=published.slice(1);
+    // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
+    // (worker attendeva 2.5s il primo segmento prima di rispondere).
+    // Ora solo bg warm: la playlist torna subito al player, il primo segmento
+    // viene cachato in background. Player fa la prima richiesta /seg e nel
+    // frattempo la cache si sta riempiendo.
+    try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
+    for (const s of rest) {
+      try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
+    }
+    try {
+      const last=published[published.length-1];
+      const next1=predictNextSeg(last.url,baseUrl);
+      if (next1) bg(() => warmSeg(next1,ctx));
+    } catch (e) {}
+    try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
   }
-  const segLines = pairs.slice(-keep * 2);
-  const out = [...head, ...segLines];
-  if (foot.some(f => f.includes("#EXT-X-ENDLIST"))) out.push("#EXT-X-ENDLIST");
-  return out.join("\n");
+  plCacheSet(ck,out);
+  if (ctx&&ctx.winKey) lastWin.set(ctx.winKey,{prov,t:Date.now()});
+  return R(out,200,HLS_NO_CACHE());
 }
-function predictNextSeg(lastSegUrl) {
-  if (!lastSegUrl) return null;
-  const m = lastSegUrl.match(/(\d+)\.(ts|mp4|m4s)/);
+function predictNextSeg(lastUrl,baseUrl) {
+  const abs = absSegUrl(lastUrl,baseUrl);
+  const m = abs.match(/^(.*[\/\-_.])(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
   if (!m) return null;
-  return lastSegUrl.replace(m[0], `${parseInt(m[1]) + 1}.${m[2]}`);
+  const prefix=m[1], numStr=m[2], ext=m[3]||'', qs=m[4]||'';
+  const next = (parseInt(numStr,10)+1).toString().padStart(numStr.length,'0');
+  return prefix+next+ext+qs;
 }
-async function warmSeg(url, headers) {
-  try { return (await withTimeout(fetch(url, { headers, method: "HEAD" }), 2000, "warmseg")).ok; }
-  catch { return false; }
+async function warmSeg(abs,ctx,force) {
+  if (!force && !subFree(1)) return;
+  subSpend(1);
+  const ref=(ctx&&ctx.ref)||'https://thedaddy.li/';
+  const ch=(ctx&&ctx.ch)||'', prov=(ctx&&ctx.prov)||'';
+  const h=getBrowserHeaders(ref,ch+'|'+prov);
+  const o=ctx&&ctx.origin; if (o) h['Origin']=o;
+  if (/newkso|ksohls/i.test(abs)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+  else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+  try {
+    await withSegSingleFlight(segCacheKey(abs)+'|r1',
+      () => fetchSegmentWithCache(abs,h,null,{ch,prov,timeoutMs:SEG_TIMEOUT}));
+  } catch (e) {}
 }
 
-/* ═══════════════ 21. EMIT PLAYLIST ═══════════════ */
-async function emitPlaylist(ck, slug, prov, txt, baseUrl, ctx) {
-  const parsed = parseMediaPl(txt);
-  if (!parsed.isMaster) {
-    if (parsed.upSeq != null) trackSeq(slug, prov, parsed.upSeq);
-    if (parsed.segs.length > PROXY_WINDOW) {
-      const win = pickWindow(parsed.segs, PROXY_WINDOW);
-      txt = trimMediaPl(txt, win.count);
+// --- HEARTBEAT / WARM ------------------------------------------------------
+const HEARTBEAT_MS=5*60*1000;
+let lastHeartbeat=0;
+function heartbeat() {
+  const now=Date.now();
+  if (now-lastHeartbeat<HEARTBEAT_MS) return;
+  lastHeartbeat=now; warmNext(4,20);
+}
+const WARM_BATCH=2;
+let warmCursor=0, lastWarm=0;
+function warmNext(n,reserve) {
+  const avail=Math.max(0,SUB_BUDGET-(reserve||0));
+  const n2=Math.min(n,Math.floor(avail/6));
+  if (!n2) return;
+  if (Date.now()-lastWarm<10000) return;
+  lastWarm=Date.now(); subSpend(n2*6);
+  const jobs=[];
+  for (let i=0;i<n2&&i<CHANNELS.length;i++) {
+    const c=CHANNELS[(warmCursor+i)%CHANNELS.length];
+    jobs.push((async () => {
+      try { if (c.ntv) await ntvToken(c.ntv,c.slug); } catch (e) {}
+      try { if (c.daddy) await daddyResolve(c.daddy,c.slug); } catch (e) {}
+      try { if (c.vavoo||c.vid6||c.vid7) await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7); } catch (e) {}
+    })()); }
+  warmCursor=(warmCursor+n2)%CHANNELS.length;
+  const p=Promise.all(jobs).catch(() => {});
+  if (MODULE_CTX) { try { MODULE_CTX.waitUntil(p); } catch (e) {} }
+  return p; }
+async function preWarmProv(p,c) {
+  if (!subFree(6)) return;
+  subSpend(4); try {
+    if (p==='ntv'&&c.ntv) await ntvToken(c.ntv,c.slug);
+    else if (p==='vavoo'&&(c.vavoo||c.vid6||c.vid7)) await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
+    else if (p==='daddy'&&c.daddy) await daddyResolve(c.daddy,c.slug);
+  } catch (e) {}
+}
+
+// --- PROVIDER NTV ----------------------------------------------------------
+const NTV_API='https://chat.cfbu247.sbs/api/resolve-dlstream/';
+async function ntvToken(id,slug) {
+  const now=Date.now()/1000;
+  const c=tokenCache.get(id);
+  if (c&&c.exp-now>NTV_REFRESH_MARGIN) return c;
+  if (c && c.exp-now>0 && c.exp-now<60) {
+    bg(() => ntvTokenRefresh(id,slug).catch(()=>{}));
+    return c;
+  }
+  return ntvTokenRefresh(id,slug);
+}
+async function ntvTokenRefresh(id,slug) {
+  const now=Date.now()/1000;
+  if (tokenCache.size>MAX_TOKEN_CACHE) {
+    const ks=Array.from(tokenCache.keys());
+    for (let i=0;i<ks.length-MAX_TOKEN_CACHE;i++) tokenCache.delete(ks[i]);
+  }
+  ntvStats.resolve++;
+  const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);  // v10.45: 10s
+  if (r.status===401 || r.status===403 || r.status===429) {
+    ntvStats.err++; throw new Error('ntv transient '+r.status);
+  }
+  if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
+  const j=await r.json().catch(() => null);
+  const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
+  if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
+  let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
+  if (exp-now < 120) exp = now + 120;
+  const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
+  tokenCache.set(id,entry); cbClear(slug,'ntv');
+  return entry;
+}
+async function ntvPlaylist(id,slug) {
+  let tk=await ntvToken(id,slug);
+  const H=() => getBrowserHeaders(tk.ref,(slug||'')+'|ntv');
+  let txt;
+  try { txt=await fetchUpstreamPl('ntv|'+id,tk.m3u8,H(),8000); }
+  catch (e) {
+    tokenCache.delete(id); ntvStats.refresh++;
+    tk=await ntvToken(id,slug);
+    txt=await fetchUpstreamPl('ntv|'+id+'|r',tk.m3u8,H(),8000);  // v10.45: 8s
+  }
+  return { txt, ref:tk.ref, base:tk.m3u8 };
+}
+
+// --- PROVIDER DADDY --------------------------------------------------------
+// v10.49: catena DLHD completa. Strategie in ordine:
+//  1) Catena pagina: {base}/embed/stream-<id>.php (poi watch.php) -> iframe
+//     thatframe -> estrattori: data-config JSON, const SRC/EDGE/CHANNEL con
+//     playlist-token, window._econfig, script XOR con loadStreamUrl/ticketUrl,
+//     atob /three/secure/, m3u8 in chiaro verificata, flusso
+//     premiumtv -> server_lookup.php -> iosplayer mono.m3u8 (referer
+//     ilovetoplay.xyz), iframe annidati (max 2 hop). Ogni URL candidata viene
+//     VERIFICATA (risponde #EXTM3U) prima di essere usata.
+//  2) Edge relay edge.wedd48c.top/premium<id>/index.m3u8 (fallback storico).
+const DADDY_WORKING_TTL = 5 * 60 * 1000;
+// v10.50: budget subrequest esplicito (Cloudflare: max 50 fetch/invocazione).
+// La catena v10.49 bruciava il budget con pagine shell e iframe pubblicitari.
+function fetchD(url,opt,ms) {
+  // v10.54: blocca anche se il budget TOTALE dell'invocazione e' quasi esaurito
+  if (DADDY_FETCHES >= DADDY_FETCH_MAX || SUB_BUDGET < 10) throw new Error('daddy: budget subrequest esaurito');
+  DADDY_FETCHES++; SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
+  return fetchT(url,opt,ms); }
+// v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
+function dlhdCleanHtml(html) {
+  return String(html)
+    .replace(/window\[['"][A-Za-z0-9]{8,24}['"]\]\s*=\s*['"][^'"]{500,}['"]/g, '')
+    .replace(/<script[^>]*>[^<]*aclib\.run[^<]*<\/script>/gi, ''); }
+const dlhdOriginOf = u => { const m=String(u||'').match(/^https?:\/\/[^/]+/); return m?m[0]:''; };
+function dlhdAbsUrl(src,base) {
+  if (src.startsWith('//')) return 'https:'+src;
+  if (/^https?:/i.test(src)) return src;
+  if (src.startsWith('/')) return dlhdOriginOf(base)+src;
+  return base.replace(/[^/]*$/,'')+src.replace(/^\.\//,'');
+}
+function dlhdIframes(html) {
+  const out=[];
+  for (const m of String(html).matchAll(/<iframe[^>]*>/gi)) {
+    const tag=m[0];
+    const src=(tag.match(/src=["']([^"']+)["']/i)||[])[1];
+    if (!src) continue;
+    // v10.50: filtra gli iframe pubblicitari (bruciano subrequest)
+    if (/google|facebook|twitter|histats|doubleclick|adcash|aclib|googlesyndication|amazon-adsystem|criteo|outbrain|taboola|scorecard|adnxs|rubicon|pubmatic|openx|smartadserver|adservice|propellerads|adsterra|popads|zedo|recaptcha|\/ads\/|\bad\b/i.test(src)) continue;
+    const fid=(tag.match(/id=["']([^"']+)["']/i)||[])[1]||'';
+    const fcls=(tag.match(/class=["']([^"']+)["']/i)||[])[1]||'';
+    out.push({src,fid,fcls});
+  }
+  return out.filter(f=>f.fid==='thatframe')
+    .concat(out.filter(f=>f.fid!=='thatframe'&&/video/i.test(f.fcls)),
+            out.filter(f=>f.fid!=='thatframe'&&!/video/i.test(f.fcls)));
+}
+// econfig DLHD: base64 -> 4 parti, riordino [2,0,3,1], tolgo il 4o char di
+// ogni parte, di nuovo base64 -> JSON con stream_url / stream_url_nop2p
+function econfigDecode(b64) {
+  try {
+    let raw; try { raw=atob(b64); } catch(e) { return null; }
+    const size=Math.ceil(raw.length/4);
+    const parts=['','','','']; const ORDER=[2,0,3,1];
+    for (let i=0;i<4;i++) {
+      const chunk=raw.slice(i*size,(i+1)*size);
+      let dec; try { dec=atob(chunk.slice(0,3)+chunk.slice(4)); } catch(e) { return null; }
+      parts[ORDER[i]]=dec;
     }
-    for (const s of parsed.segs.slice(-3)) noteSegDur(slug, s.dur);
-  }
-  const out = rewriteAny(txt, baseUrl, slug);
-  return new Response(out, {
-    headers: {
-      "Content-Type": "application/vnd.apple.mpegurl",
-      "Access-Control-Allow-Origin": "*",
-      "Cache-Control": "no-cache, no-store, must-revalidate",
-      "X-Provider": prov,
-      "X-Slug": slug,
-      "X-Ver": VER,
-    },
-  });
+    const bin=parts.join('');
+    const bytes=new Uint8Array(bin.length);
+    for (let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i)&255;
+    const cfg=JSON.parse(new TextDecoder().decode(bytes));
+    if (cfg&&(cfg.stream_url||cfg.stream_url_nop2p))
+      return (cfg.p2p===false||cfg.url_nop2p)?(cfg.stream_url_nop2p||cfg.stream_url):(cfg.stream_url||cfg.stream_url_nop2p);
+    return null;
+  } catch (e) { return null; }
 }
-
-/* ═══════════════ 22. /live ═══════════════ */
-async function live(u, P, env, ctx) {
-  const url = new URL(u);
-  const rawCh = url.searchParams.get("ch") || "";
-  const ch = findCh(rawCh);
-  if (!ch) {
-    return R(`Canale sconosciuto: ${rawCh}\n\nDisponibili:\n${CHANNELS.map(c => c.slug).join(", ")}`, 404);
-  }
-  const slug = ch.slug;
-  const ck = `live:${slug}`;
-  const tried = [];
-  for (const prov of ["daddy", "ntv", "vavoo"]) {
-    if (cbInPermBlock(prov, slug) || cbInHardBlock(prov, slug)) { tried.push(`${prov}:blocked`); continue; }
-    if (cbInCooldown(prov, slug)) { tried.push(`${prov}:cooldown`); continue; }
-    if (prov === "vavoo" && !vavooHealthy()) { tried.push("vavoo:unhealthy"); continue; }
-    if (subFree() < 3) { tried.push("budget:low"); break; }
-    if (!roomEnter(prov)) { tried.push(`${prov}:room-full`); continue; }
+// script offuscato: var _gr<N>=[num,...],_mzN=X,_mzN=Y -> chr(((n^X)-Y)&255)
+function xorDecodeScript(html) {
+  const m=String(html).match(/var\s+\w+=\[([0-9,\s]+)\]\s*,\s*\w+=(\d+)\s*,\s*\w+=(\d+)/);
+  if (!m) return null;
+  const nums=m[1].split(',').map(n=>parseInt(n.trim(),10)).filter(n=>!isNaN(n));
+  if (nums.length<200) return null;
+  const xor=parseInt(m[2],10), sub=parseInt(m[3],10);
+  let s='';
+  for (const n of nums) s+=String.fromCharCode((((n^xor)-sub)+256)&255);
+  return s;
+}
+async function dlhdVerify(url,h) {
+  try {
+    const r=await fetchD(url,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},6000);
+    if (!r.ok) return null;
+    const t=await r.text();
+    return t.includes('#EXTM3U')?t:null;
+  } catch (e) { return null; }
+}
+async function dlhdTokenMint(edge,channelSlug,ticket,embOrigin) {
+  try {
+    let tu=edge.replace(/\/$/,'')+'/api/playlist-token?slug='+encodeURIComponent(channelSlug);
+    if (ticket) tu+='&tk='+encodeURIComponent(ticket);
+    const r=await fetchD(tu,{headers:{'User-Agent':uaFor('daddy'),'Accept':'*/*','Origin':embOrigin,'Referer':embOrigin+'/'}},6000);
+    if (!r.ok) return null;
+    const t=await r.text();
+    let tk=null;
+    try { const j=JSON.parse(t); tk=j.token||j.tk||j.key||null; } catch(e) { tk=t.trim(); }
+    return (tk&&tk.length<600)?tk:null;
+  } catch (e) { return null; }
+}
+async function dlhdChain(html,pageUrl,id,depth) {
+  html=dlhdCleanHtml(html);  // v10.50: via il blob ads prima di tutto
+  const embOrigin=dlhdOriginOf(pageUrl);
+  const hp=() => getBrowserHeaders(pageUrl,(id||'')+'|daddy');
+  const wref={ref:pageUrl,origin:embOrigin};
+  // 1) data-config JSON (sorgenti dichiarate)
+  const dc=String(html).match(/data-config=["']([^"']+)["']/);
+  if (dc) {
     try {
-      let resolved = null;
-      if (prov === "daddy") resolved = await resolveDaddy(slug, env);
-      else if (prov === "ntv") resolved = await resolveNtv(slug, env);
-      else resolved = await resolveVavoo(slug, env);
-      if (resolved?.m3u8) {
-        const txt = await fetchPlaylistSmart(resolved.m3u8, slug, resolved.headers || null);
-        if (txt) {
-          noteProviderOk(prov, slug);
-          bg(() => warmNextSegs(txt, resolved.m3u8, slug), "warm-next");
-          return await emitPlaylist(ck, slug, prov, txt, resolved.m3u8, ctx);
+      const cu=dlhdAbsUrl(dc[1],pageUrl);
+      const cr=await fetchD(cu,{headers:hp(),cf:{cacheTtl:0,cacheEverything:false}},6000);
+      if (cr.ok) {
+        const cj=await cr.json().catch(() => null);
+        const srcs=(cj&&Array.isArray(cj.sources))?cj.sources:[];
+        for (const s of srcs.slice(0,3)) {
+          if (typeof s!=='string'||s.indexOf('.m3u8')<0) continue;
+          const u=dlhdAbsUrl(s,pageUrl);
+          if (await dlhdVerify(u,hp())) return Object.assign({url:u},wref);
         }
-        tried.push(`${prov}:pl-fail`);
-      } else {
-        tried.push(`${prov}:no-resolve`);
       }
-      cbRecordFail(prov, slug);
-    } catch (e) {
-      cbRecordFail(prov, slug);
-      tried.push(`${prov}:err:${e?.message || e}`);
-    } finally { roomLeave(prov); }
+    } catch (e) {}
   }
-  if (slug !== FALLBACK_STANDBY_CHANNEL && FALLBACK_STANDBY_URL) {
+  // 2) famiglia dembed: const SRC/EDGE/CHANNEL + token playlist-token
+  const src=String(html).match(/const\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/);
+  const edge=String(html).match(/const\s+EDGE\s*=\s*["']([^"']+)["']/);
+  const chan=String(html).match(/const\s+CHANNEL\s*=\s*["']([^"'\s]+)["']/);
+  if (src&&edge&&chan) {
     try {
-      const txt = await fetchPlaylistSmart(FALLBACK_STANDBY_URL, slug, FALLBACK_STANDBY_HEADERS);
-      if (txt) return await emitPlaylist(ck, slug, FALLBACK_STANDBY_PROVIDER, txt, FALLBACK_STANDBY_URL, ctx);
-    } catch {}
+      if (dlhdOriginOf(src[1])===dlhdOriginOf(edge[1])) {
+        const ticket=(String(html).match(/const\s+TICKET\s*=\s*["']([^"']+)["']/)||[])[1];
+        const tk=await dlhdTokenMint(edge[1],chan[1],ticket,embOrigin);
+        const sep=src[1].includes('?')?'&':'?';
+        if (tk) {
+          for (const pn of ['token','tk']) {
+            const u=src[1]+sep+pn+'='+encodeURIComponent(tk);
+            if (await dlhdVerify(u,hp())) return Object.assign({url:u},wref);
+          }
+        }
+        if (await dlhdVerify(src[1],hp())) return Object.assign({url:src[1]},wref);
+      }
+    } catch (e) {}
   }
-  return R(`Nessun provider disponibile per ${slug}\n${tried.join("\n")}`, 502);
+  // 3) window._econfig (base64 4 parti)
+  const ec=String(html).match(/window\._econfig\s*=\s*["']([^"']+)["']/);
+  if (ec) {
+    const u=econfigDecode(ec[1]);
+    if (u&&await dlhdVerify(u,hp())) return Object.assign({url:u},wref);
+  }
+  // 4) script XOR -> loadStreamUrl/ticketUrl -> token nel path -> XOR bytes
+  const dec=xorDecodeScript(html);
+  if (dec) {
+    const link=dec.match(/loadStreamUrl\(\s*["']([^"']+)/)||dec.match(/"ticketUrl"\s*:\s*"([^"]+)/);
+    if (link) {
+      try {
+        const tu=dlhdAbsUrl(link[1].replace(/\\\//g,'/'),pageUrl);
+        const token=tu.split('?')[0].replace(/\/+$/,'').split('/').pop();
+        const tr=await fetchD(tu,{headers:hp()},6000);
+        if (tr.ok) {
+          const b=new Uint8Array(await tr.arrayBuffer());
+          if (b.length>2&&token) {
+            const seed=b[0]; let su='';
+            for (let i=1;i<b.length;i++) su+=String.fromCharCode(b[i]^token.charCodeAt((i-1)%token.length)^((seed+i-1)&255));
+            if (/^https?:\/\//.test(su)&&su.includes('.m3u8')&&await dlhdVerify(su,hp()))
+              return Object.assign({url:su},wref);
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  // 5) daddy3: atob('...') -> m3u8 (three/secure)
+  const ab=String(html).match(/atob\(["']([A-Za-z0-9+/=]+)["']\)/);
+  if (ab) {
+    try {
+      const u=atob(ab[1]);
+      if (/^https?:\/\//.test(u)&&u.includes('.m3u8')&&await dlhdVerify(u,hp()))
+        return Object.assign({url:u},wref);
+    } catch (e) {}
+  }
+  // 6) m3u8 in chiaro nell'HTML (max 2 candidate, sempre verificate)
+  let tried=0;
+  for (const m of String(html).matchAll(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g)) {
+    if (tried>=2) break;
+    tried++;
+    if (await dlhdVerify(m[0],hp())) return Object.assign({url:m[0]},wref);
+  }
+  // 7) flusso premiumtv -> server_lookup.php -> iosplayer mono.m3u8
+  const frs=dlhdIframes(html);
+  for (const f of frs) {
+    const abs=dlhdAbsUrl(f.src,pageUrl);
+    if (/premiumtv/i.test(abs)) {
+      try {
+        const parent=abs.split('/premiumtv')[0];
+        const lr=await fetchD(parent+'/server_lookup.php?channel_id='+id,{headers:hp()},6000);
+        if (lr.ok) {
+          const j=await lr.json().catch(() => null);
+          const sk=j&&(j.server_key||j.key);
+          if (sk) {
+            const su='https://'+sk+'new.iosplayer.ru/'+sk+'/'+id+'/mono.m3u8';
+            const hi={ 'User-Agent':uaFor((id||'')+'|daddy'),'Accept':'*/*',
+              'Referer':IOSPLAYER_REF,'Origin':'https://ilovetoplay.xyz' };
+            if (await dlhdVerify(su,hi)) return {url:su,ref:IOSPLAYER_REF,origin:'https://ilovetoplay.xyz'};
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  // 8) iframe annidati (max 2 hop)
+  if (depth>0) {
+    for (const f of frs.slice(0,3)) {
+      const abs=dlhdAbsUrl(f.src,pageUrl);
+      if (!/^https?:/i.test(abs)) continue;
+      try {
+        const ir=await fetchD(abs,{headers:getNavHeaders(pageUrl,(id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        if (!ir.ok) continue;
+        const ihtml=await ir.text();
+        const w=await dlhdChain(ihtml,abs,id,depth-1);
+        if (w) return w;
+      } catch (e) {}
+    }
+  }
+  return null; }
+async function daddyResolveWatch(id, slug) {
+  for (const base of DADDY_WATCH_BASES) {
+    const pages=[base+'/embed/stream-'+id+'.php', base+'/watch.php?id='+id];
+    for (const pageUrl of pages) {
+      try {
+        const r=await fetchD(pageUrl,{headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
+        if (!r.ok) { log('daddy pagina '+base+' HTTP '+r.status); continue; }
+        const html=await r.text();
+        const w=await dlhdChain(html,pageUrl,id,2);
+        if (w) return w;
+      } catch (e) { log('daddy '+base+' err: '+(e&&e.message)); }
+    }
+  }
+  return null; }
+
+// v10.51: blob base64 lungo che decodifica in m3u8 firmato (?md5=...&expires=...)
+function extractMasterFromPlayer(html) {
+  // v10.53: prima il chiaro (dembed.st: const SRC = "https://...m3u8"), poi base64
+  const s0 = String(html);
+  const srcM = s0.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i)
+           || s0.match(/["'](https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)["']/i);
+  if (srcM && /^https?:\/\//i.test(srcM[1])) return srcM[1].trim();
+  for (const m of s0.matchAll(/[A-Za-z0-9+/]{40,}={0,2}/g)) {
+    let d = null; try { d = atob(m[0]); } catch (e) { continue; }
+    if (/^https?:\/\/\S+\.m3u8/i.test(d)) return d.trim();
+  }
+  const ab = String(html).match(/atob\(["']([A-Za-z0-9+/=]+)["']\)/);
+  if (ab) { try { const u = atob(ab[1]); if (/^https?:\/\/\S+\.m3u8/i.test(u)) return u.trim(); } catch (e) {} }
+  return null;
 }
-async function warmNextSegs(txt, baseUrl, slug) {
-  const parsed = parseMediaPl(txt);
-  if (parsed.isMaster || !parsed.segs.length) return;
-  const last = parsed.segs[parsed.segs.length - 1];
-  const next = predictNextSeg(last.url);
-  if (!next) return;
-  const abs = absSegUrl(baseUrl, next);
-  if (!hostAllowed(abs)) return;
-  await warmSeg(abs, getBrowserHeaders(pickSegRef(new URL(abs).hostname)));
+// v10.52: i 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano entro
+// ore (verificato live 1 dic 2026: P1/P3/P7=dembed.st, P2=waterera.net,
+// P4=livelive24, P6=wideiptv, P5=morto). Enumerazione dai data-url reali,
+// poi per ognuno l'estrattore giusto: premiumtv (romponalis/dembed) -> 3-hop
+// atob; gli altri -> dlhdChain. Header da navigazione per le pagine.
+async function daddyPlayersResolve(id, slug) {
+  const sk2 = (slug || '') + '|daddy';
+  const navRef = b => getNavHeaders(b + '/', sk2);
+  const deadProv = new Set();  // v10.54: provider gia' falliti in questo resolve, non bruciare budget
+  for (const base of DADDY_WATCH_BASES.slice(0, 2)) {
+    let players = [];
+    try {
+      const wr = await fetchD(base + '/watch.php?id=' + id, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
+      if (wr.ok) {
+        const seen = new Set();
+        for (const m of String(await wr.text()).matchAll(/data-url=["'][^"']*?(\/[a-z]+\/stream-\d+\.php)["']/gi)) {
+          const p = m[1].toLowerCase();
+          if (!seen.has(p)) { seen.add(p); players.push(base + p); }
+        }
+      } else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
+    } catch (e) { log('daddy-players watch err: ' + (e && e.message)); }
+    if (!players.length) players = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
+    for (const pageUrl of players.slice(0, 4)) {
+      try {
+        const r1 = await fetchD(pageUrl, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        if (!r1.ok) { log('daddy-players pagina HTTP ' + r1.status); continue; }
+        const h1 = dlhdCleanHtml(await r1.text());
+        let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
+        if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
+        if (pm) {
+          const po = dlhdOriginOf(pm) + '/';
+          if (deadProv.has(po)) continue;  // v10.54: stesso provider gia' morto poco fa
+          deadProv.add(po);
+          let r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r2.ok && r2.status === 403) {
+            // v10.53: dembed.st accetta il profilo fetch ma 403 col profilo navigate
+            r2 = await fetchD(pm, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          }
+          if (!r2.ok) { log('daddy-players player HTTP ' + r2.status + ' ' + dlhdOriginOf(pm)); continue; }
+          const h2 = dlhdCleanHtml(await r2.text());
+          const mu = extractMasterFromPlayer(h2);
+          if (mu) {
+            const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+            const mt = r3.ok ? await r3.text() : '';
+            if (mt.includes('#EXTM3U')) {
+              const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
+              const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
+              log('daddy-players ' + id + ' OK ' + dlhdOriginOf(mu));
+              return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
+            }
+            log('daddy-players master HTTP ' + r3.status + ' su ' + dlhdOriginOf(mu));
+          }
+          // v10.54: catena completa solo con marker reali di catena (su dembed
+          // l'unica via e' l'edge, morto: non bruciare 8+ fetch a vuoto)
+          if (/data-config|_econfig|loadStreamUrl|window\._/.test(h2)) {
+            const w2 = await dlhdChain(h2, pm, id, 1);
+            if (w2) { log('daddy-players ' + id + ' OK chain ' + dlhdOriginOf(w2.url)); return w2; }
+          }
+          if (!mu) log('daddy-players: nessun master in ' + dlhdOriginOf(pm));
+          continue;
+        }
+        // player non-premiumtv (waterera/wideiptv/livelive24/ecc.): catena completa
+        const w = await dlhdChain(h1, pageUrl, id, 1);
+        if (w) return w;
+      } catch (e) { log('daddy-players err: ' + (e && e.message)); }
+    }
+  }
+  return null;
+}
+// v10.50: flusso JWT newkso (ora 3o tentativo: newkso e' dietro Cloudflare e
+// blocca i Worker con 403 "Attention Required"; costo 1 fetch quando morto).
+async function daddyResolveDirect(id, slug) {
+  if (!id || !/^\d+$/.test(String(id))) return null;
+  const sk2 = (slug || '') + '|daddy';
+  // v10.52: multi-player PRIMA (resiliente alla rotazione dei provider)
+  const mp = await daddyPlayersResolve(id, slug);
+  if (mp) return mp;
+  const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
+  if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
+  const jh = await jr.text();
+  const jm = jh.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+  if (!jm) { log('daddy-direct: JWT non trovato'); return null; }
+  const jwt = jm[0];
+  let exp = Date.now() + 30 * 60 * 1000;
+  try {
+    const pb = jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pj = JSON.parse(atob(pb + '='.repeat((4 - pb.length % 4) % 4)));
+    if (pj && pj.exp) exp = Math.max(Date.now() + 60000, Math.min(pj.exp * 1000 - 45000, Date.now() + 6 * 3600 * 1000));
+  } catch (e) {}
+  let sk = null;
+  try {
+    const lr = await fetchD(DADDY_LOOKUP_URL + '?channel_id=premium' + id, { headers: getBrowserHeaders(DADDY_STREAM_REF, sk2) }, 7000);
+    if (lr.ok) { const lj = await lr.json().catch(() => null); sk = lj && (lj.server_key || lj.key); }
+  } catch (e) {}
+  const servers = (sk ? [sk] : []).concat(DADDY_KNOWN_SERVERS.filter(s => !sk || s !== sk)).slice(0, 3);
+  const dom0 = DADDY_STREAM_DOMAINS[0];
+  const hh = getBrowserHeaders(DADDY_STREAM_REF, sk2);
+  for (const sv of servers) {
+    for (const bu of ['https://chevy.' + dom0 + '/proxy/' + sv + '/premium' + id + '/mono.css',
+                      'https://' + sv + '.' + dom0 + '/hls/premium' + id + '/mono.m3u8']) {
+      const t1 = await dlhdVerify(bu, hh);
+      if (t1) {
+        log('daddy-direct ' + id + ' OK ' + sv + ' (' + (t1.includes('#EXT-X-KEY') ? 'con KEY' : 'plain') + ')');
+        return { url: bu, ref: DADDY_STREAM_REF, origin: DADDY_STREAM_REF.replace(/\/$/, ''), exp };
+      }
+    }
+  }
+  log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
+  return null; }
+
+async function daddyResolve(id,slug,noWatch) {
+  if (!id) return null; const now=Date.now();
+  const cached=daddyCache.get(id);
+  if (cached&&cached.exp>now) return cached.url;
+  if (daddyCache.size>MAX_DADDY_CACHE) {
+    const ks=Array.from(daddyCache.keys());
+    for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
+  }
+  // v10.50: flusso diretto PRIMA di tutto (economico, senza parsing)
+  const dd = await daddyResolveDirect(id, slug).catch(() => null);
+  if (dd) {
+    daddyCache.set(id,{url:dd.url,ref:dd.ref,origin:dd.origin,exp:dd.exp});
+    return dd.url; }
+  // v10.49: catena DLHD completa, ma solo se il budget lo consente
+  if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 12) {
+    const w=await daddyResolveWatch(id,slug);
+    if (w) {
+      const eS=(w.url.match(/[?&]e=(\d+)/)||[])[1];
+      const exp=eS?Math.max(now+30000,Math.min(+eS*1000-45000,now+DADDY_WATCH_TTL)):now+DADDY_WATCH_TTL;
+      daddyCache.set(id,{url:w.url,ref:w.ref,origin:w.origin,exp});
+      log('daddy dlhd '+id+' OK: '+w.url.slice(0,90));
+      return w.url; }
+  }
+  if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
+    const failedAt=daddyEdgeFail.get(String(id))||0;
+    if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
+    // Strategia 2: edge relay (backward compat, piu' veloce se torna vivo)
+    const bases = DADDY_EDGE_BASES.slice().sort((a,b) => {
+      const wa = daddyEdgeWorking.get(a)||0;
+      const wb = daddyEdgeWorking.get(b)||0;
+      return wb - wa;
+    });
+    const h = getBrowserHeaders('https://dembed.st/', (slug||'')+'|daddy');
+    for (const base of bases) {
+      const eu = base + '/premium' + id + '/index.m3u8';
+      try {
+        const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
+        if (r.status === 200) {
+          // Verifica che sia davvero un m3u8, non HTML 404
+          const ct = r.headers.get('content-type')||'';
+          if (/mpegurl|mp2t|octet-stream|video\//.test(ct) || /x-mpegurl/.test(ct)) {
+            daddyEdgeWorking.set(base, now);
+            daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
+            return eu;
+          }
+          // Se e' HTML, non e' un m3u8 valido
+          continue;
+        }
+        if (r.status === 403 || r.status === 401 || r.status === 429 || r.status === 404) continue;
+        continue;
+      } catch (e) { continue; }
+    }
+    // Tutti i base hanno fallito
+    daddyEdgeFail.set(String(id), now);
+  }
+  return null; }
+// v10.49: referer/origin per famiglia dalla cache (iosplayer -> ilovetoplay.xyz)
+function daddyRefOf(id) {
+  const e=daddyCache.get(id);
+  return (e&&e.ref)?{ref:e.ref,origin:e.origin||''}:{ref:'https://dembed.st/',origin:'https://dembed.st'}; }
+function getBrowserHeaders(referer,uaKey) {
+  return {
+    'User-Agent':uaFor(uaKey||referer),'Accept':'*/*',
+    'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer':referer,'Origin':referer.replace(/\/$/,''),
+    'Sec-Fetch-Dest':'empty','Sec-Fetch-Mode':'cors','Sec-Fetch-Site':'cross-site',
+    'Upgrade-Insecure-Requests':'1'
+  }; }
+// v10.52: profilo NAVIGAZIONE per le pagine HTML (iframe in pagina DLHD): un
+// browser reale manda Accept html, Sec-Fetch-Dest iframe, Sec-Fetch-Mode
+// navigate e NESSUN Origin; il profilo fetch() (cors/empty + Origin) viene
+// riconosciuto e bloccato dai WAF e dai gate "not available on your domain".
+function getNavHeaders(referer,uaKey) {
+  return {
+    'User-Agent':uaFor(uaKey||referer),
+    'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer':referer,
+    'Sec-Fetch-Dest':'iframe','Sec-Fetch-Mode':'navigate','Sec-Fetch-Site':'cross-site',
+    'Upgrade-Insecure-Requests':'1'
+  }; }
+
+// --- PROVIDER VAVOO --------------------------------------------------------
+const VAVOO_MIRRORS=['https://geil.to','https://geil.app','https://geil.win','https://vavoo.to','https://kool.to','https://vavoo.net','https://kool.ws','https://huhu.to','https://oha.to','https://voltop.net'];
+const VAVOO_SOURCES=['https://raw.githubusercontent.com/aphrodite747/VvOo/main/index_Italy.m3u','https://raw.githubusercontent.com/BontAce/VVOOITV/main/index_Italy.m3u'];
+let vavooMap={map:null,t:0,src:''};
+const vavooMapGet = () => (vavooMap.map&&Date.now()-vavooMap.t<VAVOO_MAP_TTL)?vavooMap.map:null;
+async function ensureVavooMap(force) {
+  const cached=vavooMapGet();
+  if (cached&&!force) return cached;
+  for (const src of VAVOO_SOURCES) {
+    try {
+      const r=await fetchT(src,{headers:{'User-Agent':'VAVOO/1.0'}},8000);
+      if (!r.ok) continue;
+      const t=await r.text(); const m=new Map();
+      for (const b of t.split('#EXTINF')) {
+        const nm=(b.match(/tvg-name="([^"]+)"/)||[])[1];
+        const id=(b.match(/vavoo\/(\d+)\.m3u8/)||[])[1];
+        if (nm&&id) { const k=norm(nm.replace(/\s*\(\d+\)\s*$/,'')); if (k&&!m.has(k)) m.set(k,id); }
+      }
+      if (m.size>50) { vavooMap={map:m,t:Date.now(),src}; return m; }
+    } catch (e) {}
+  }
+  return cached; }
+function vavooMapFind(query,m) {
+  if (!m||!query) return null;
+  const q=norm(query);
+  if (m.has(q)) return m.get(q);
+  const qTok=q.split('-').filter(Boolean);
+  let best=null,bestScore=-1;
+  for (const [k,id] of m) {
+    const kTok=k.split('-').filter(Boolean);
+    if (qTok.every(w=>kTok.includes(w))) {
+      const score=qTok.length-(kTok.length-qTok.length);
+      if (score>bestScore) { bestScore=score; best=id; }
+    }
+  }
+  return best; }
+const vavooHeaders = extra => Object.assign({
+  'User-Agent':'MediaHubMX/2','Accept':'application/json',
+  'Origin':'https://vavoo.to','Referer':'https://vavoo.to/' },extra||{});
+async function vavooResolveId(base,id) {
+  const play=base+'/live/play/'+id;
+  try {
+    const r=await fetchT(base+'/live/resolve?url='+encodeURIComponent(play),{headers:getBrowserHeaders(base+'/',base)},3000);
+    if (r.ok) { const j=await r.json().catch(()=>null); if (j&&j.url) return j.url; }
+  } catch (e) {}
+  try {
+    const r=await fetchT(base+'/mediahubmx-resolve.json',{method:'POST',
+      headers:vavooHeaders({'Content-Type':'application/json','Origin':base,'Referer':base+'/'}),
+      body:JSON.stringify({language:'de',region:'DE',url:play,clientVersion:'3.0.2'})},3000);
+    if (r.ok) { const j=await r.json().catch(()=>null); if (j&&j.url) return j.url; }
+  } catch (e) {}
+  return null; }
+async function vavooLiveFind(base,query) {
+  try {
+    const rl=await fetchT(base+'/mediahubmx-list.json',{method:'POST',
+      headers:vavooHeaders({'Content-Type':'application/json','Origin':base,'Referer':base+'/'}),
+      body:JSON.stringify({language:'it',region:'IT',clientVersion:'3.0.2',url:base+'/live'})},3000);
+    if (!rl.ok) return null;
+    const j=await rl.json().catch(()=>null);
+    const items=(j&&(j.items||j.channels||j.entries))||[];
+    const tmp=new Map();
+    for (const it of items) {
+      const nm=it.name||it.title||'';
+      const iid=it.id||((it.url||'').match(/play\/(\d+)/)||[])[1];
+      if (nm&&iid) { const k=norm(nm.replace(/\s*\(\d+\)\s*$/,'')); if (k&&!tmp.has(k)) tmp.set(k,String(iid)); }
+    }
+    return vavooMapFind(query,tmp);
+  } catch (e) { return null; }
+}
+const VAVOO_HOST_DEFAULT='https://7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com';
+let vavooGoodHost=VAVOO_HOST_DEFAULT;
+let vavooHostFails=0;
+function vavooFixIpUrl(u) { const s=String(u||'');
+  if (!/^http:\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+\//.test(s)) return s;
+  return s.replace(/^http:\/\/[^/]+\//,vavooGoodHost+'/');
+}
+function noteVavooGoodHost(u) {
+  const m=String(u||'').match(/^https:\/\/([^/]+)\//);
+  if (!m) return;
+  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(m[1])) return;
+  if (m[1].length<8||!/\./.test(m[1])) return;
+  if (vavooGoodHost!=='https://'+m[1]) { vavooGoodHost='https://'+m[1]; vavooHostFails=0; }
+}
+function noteVavooHostResult(ok) {
+  if (ok) { vavooHostFails=0; return; }
+  vavooHostFails++;
+  if (vavooHostFails>=3&&vavooGoodHost!==VAVOO_HOST_DEFAULT) {
+    vavooGoodHost=VAVOO_HOST_DEFAULT; vavooHostFails=0;
+  }
+}
+async function tryVavooId(id) {
+  for (const base of VAVOO_MIRRORS.slice(0,2)) {
+    try { const u=await vavooResolveId(base,id); if (u) return u; } catch (e) {}
+  }
+  return null; }
+async function vavooResolveDual(slug,query,vid6,vid7) {
+  const t0=Date.now();
+  const cacheKey=slug||('q:'+norm(query));
+  const cachedUrl=vavooURLCache.get(cacheKey);
+  if (cachedUrl&&cachedUrl.exp>t0) return cachedUrl.url;
+  const healthKey=slug||norm(query);
+  const health=getVavooHealth(healthKey);
+  const m=(vid6||vid7)?null:await ensureVavooMap();
+  const mapId=m?vavooMapFind(query||'',m):null;
+  const cands=[];
+  if (mapId) cands.push({id:mapId,num:0});
+  const rest=[];
+  if (vid6&&vid6!==mapId) rest.push({id:vid6,num:6});
+  if (vid7&&vid7!==mapId) rest.push({id:vid7,num:7});
+  if (health.prefer7) rest.reverse();
+  cands.push(...rest);
+  if (!cands.length&&query) {
+    for (const base of VAVOO_MIRRORS.slice(0,2)) {
+      if (Date.now()-t0>RESOLVE_BUDGET) break;
+      try { const id2=await vavooLiveFind(base,query); if (id2) { cands.push({id:id2,num:0}); break; } } catch (e) {}
+    }
+  }
+  for (const cand of cands.slice(0,3)) {
+    if (Date.now()-t0>RESOLVE_BUDGET) break;
+    const url=vavooFixIpUrl(await tryVavooId(cand.id));
+    noteVavooGoodHost(url);
+    if (url) {
+      updateVavooHealth(healthKey,cand.num);
+      vavooURLCache.set(cacheKey,{url,exp:Date.now()+VAVOO_URL_TTL});
+      cbClear(slug,'vavoo'); return url;
+    }
+    if (cand.num) recordVavooFail(healthKey,cand.num);
+  }
+  cbRecordFail(slug,'vavoo'); return null;
+}
+async function vavooResolve(query,vid) {
+  const c=findCh(query);
+  if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7);
+  return await vavooResolveDual(null,query,vid,null);
 }
 
-/* ═══════════════ 23. /seg + /fetch ═══════════════ */
-async function seg(u, P, env, ctx) {
-  const url = new URL(u);
-  let target = "";
-  let slug = url.searchParams.get("ch") || "";
-  if (url.pathname.startsWith("/fetch/")) {
-    target = decodeURIComponent(url.pathname.slice("/fetch/".length));
+// --- ROTTA /live -----------------------------------------------------------
+async function live(u,P,env,legacy) {
+  countReq('live');
+  // v10.42: auto-warm ogni 3 min
+  const _nowAw=Date.now();
+  if (_nowAw-lastAutoWarm>AUTO_WARM_INTERVAL_MS) { lastAutoWarm=_nowAw; bg(()=>warm().catch(()=>{})); }
+  const t0Live=Date.now();
+  const nowMs=Date.now();
+  if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
+    lastCleanupLive=nowMs;
+    cleanupStaleState(true);
+  }
+  const q=u.searchParams.get('ch')||u.searchParams.get('c')||'';
+  if (!q) return R('uso: /live?ch=<slug>\n\n'+elencoCanali(),200,TXT());
+  const c=findCh(q);
+  if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
+  const wide=u.searchParams.get('w')==='1';
+  const strict264=u.searchParams.get("strict264")==="1";
+  const dParam=parseInt(u.searchParams.get('d')||'0',10);
+  const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
+  const prefParam=legacy||u.searchParams.get('p')||'';
+  const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
+  const allProvs=['ntv','vavoo','daddy'];
+  const available=allProvs.filter(p => {
+    if (p==='ntv') return !!c.ntv;
+    if (p==='vavoo') return !!(c.vavoo||c.vid6||c.vid7);
+    if (p==='daddy') return !!c.daddy;
+    return false; });
+  if (!available.length) return R('NESSUN provider mappato per '+c.name,200,TXT());
+
+  // v10.46: PROVIDER ROOM - stanza esclusiva per provider.
+  // Se l'utente ha esplicitato 1 provider (/daddy, /ntv, /vavoo, ?p=daddy),
+  // quello e' l'UNICO provider provato. Niente cascade. Gli altri provider
+  // per lo stesso canale vengono disattivati. Se fallisce, errore (cosi'
+  // l'utente vede che daddy davvero non parte, non viene "salvato" da vavoo).
+  const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
+  const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
+  const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
+  const lw=lastWin.get(winKey);
+
+  if (exclusiveMode) {
+    const prov = prefList[0];
+    // Attiva stanza: disattiva altre stanze per questo slug, reset CB/freeze
+    activateRoom(c.slug, prov);
+  }
+
+  let tryOrder;
+  if (exclusiveMode) {
+    // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
+    tryOrder = [prefList[0]];
   } else {
-    target = decodeURIComponent(url.searchParams.get("u") || "");
+    // Modalita' auto (/live senza ?p=): cascade come prima, ma con preferiti primi
+    const ordered=[];
+    for (const p of prefList) if (available.includes(p)&&!ordered.includes(p)) ordered.push(p);
+    const fallback=[];
+    for (const p of available) if (!ordered.includes(p)) fallback.push(p);
+    fallback.sort((a,b)=>provRank(c.slug,b)-provRank(c.slug,a));
+    for (const p of fallback) ordered.push(p);
+    const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
+    const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
+    const finalOrder=good.concat(bad);
+    const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p) && !isSkipped(c.slug,p));
+    const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p));
+    const hurt=k=>lagBad(k)||h265Bad(k);
+    tryOrder=cbLive.filter(p=>!hurt(c.slug+'|'+p))
+      .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
+    if (!tryOrder.length) tryOrder=finalOrder;
   }
-  if (!target || !/^https?:\/\//.test(target)) return R("Parametro u mancante o invalido", 400);
-  if (!hostAllowed(target)) return R(`Host non in whitelist: ${new URL(target).hostname}`, 403);
-  const host = new URL(target).hostname;
-  const ref = pickSegRef(host);
-  const h = getBrowserHeaders(ref);
-  const isPl = /\.m3u8(\?|$)/i.test(target);
-  if (isPl) {
-    const txt = await fetchPlaylistSmart(target, slug, h);
-    if (!txt) return R("Playlist upstream non disponibile", 502);
-    return new Response(rewriteAny(txt, target, slug), {
-      headers: {
-        "Content-Type": "application/vnd.apple.mpegurl",
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-      },
-    });
-  }
-  try {
-    const t0 = Date.now();
-    const { buf, ct, cached, hevc } = await fetchSegmentWithCache(target, h, slug);
-    return new Response(buf, {
-      headers: {
-        "Content-Type": ct,
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "public, max-age=5",
-        "X-Cache": cached ? "HIT" : "MISS",
-        "X-Upstream-Ms": String(Date.now() - t0),
-        ...(hevc ? { "X-Codec": "hevc" } : {}),
-      },
-    });
-  } catch (e) {
-    return R(`Segmento fallito: ${e?.message || e}`, 502);
-  }
-}
 
-/* ═══════════════ 24. /warm + /heartbeat ═══════════════ */
-async function warm(u, P, env, ctx) {
-  const slug = new URL(u).searchParams.get("ch");
-  if (!slug || !findCh(slug)) return jsonResp({ ok: false, why: "ch mancante o sconosciuto" }, 400);
-  const job = (async () => {
-    try { await resolveDaddy(slug, env); } catch {}
-    try { await resolveNtv(slug, env); } catch {}
-    try { await resolveVavoo(slug, env); } catch {}
-  })();
-  if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
-  return jsonResp({ ok: true, warming: slug });
-}
-async function heartbeat(u, P, env, ctx) {
-  return jsonResp({ ok: true, ts: Date.now(), ver: VER, subFree: subFree(), segCacheBytes });
-}
+  const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
 
-/* ═══════════════ 25. DIAGNOSTICHE ═══════════════ */
-async function resolveForDiag(slug, env) {
-  const out = {};
-  for (const prov of ["daddy", "ntv", "vavoo"]) {
-    const t0 = Date.now();
-    try {
-      let r = null;
-      if (prov === "daddy") r = await resolveDaddy(slug, env);
-      else if (prov === "ntv") r = await resolveNtv(slug, env);
-      else r = await resolveVavoo(slug, env);
-      out[prov] = r?.m3u8
-        ? { ok: true, ms: Date.now() - t0, method: r.method || "-", m3u8: r.m3u8.substring(0, 140) }
-        : { ok: false, ms: Date.now() - t0 };
-    } catch (e) { out[prov] = { ok: false, ms: Date.now() - t0, err: String(e?.message || e) }; }
-  }
-  return out;
-}
-async function why(u, P, env, ctx) {
-  const slug = new URL(u).searchParams.get("ch") || FALLBACK_STANDBY_CHANNEL;
-  return jsonResp({ slug, resolved: await resolveForDiag(slug, env) });
-}
-async function diag(u, P, env, ctx) {
-  return jsonResp({
-    ver: VER, ts: Date.now(),
-    daddyBudget: { ...DADDY_BUDGET },
-    subFree: subFree(),
-    rooms: Object.fromEntries(roomCounters),
-    cb: Object.fromEntries(cbCounters),
-    cbPerma: Object.fromEntries(cbPerma),
-    vavooHealth: Object.fromEntries(vavooHealth),
-    adapt: adaptReport(),
-  });
-}
-async function debug(u, P, env, ctx) {
-  return jsonResp({
-    ver: VER, subFree: subFree(),
-    plCache: playlistCache.size, segCache: segCache.size, segCacheBytes,
-    segInflight: segInflight.size, preload: preloadMap.size,
-    watchCache: watchCache.size, playersCache: playersCache.size,
-    vavooMapCache: vavooMapCache.size, trackMap: trackMap.size,
-    hevcMap: hevcMap.size, kvMem: kvMem.size,
-  });
-}
-async function healthcheck(u, P, env, ctx) {
-  return jsonResp({ ok: true, ver: VER, ts: Date.now() });
-}
-async function rawu(u, P, env, ctx) {
-  const t = new URL(u).searchParams.get("u") || "";
-  let info = { url: t, allowed: false };
-  try {
-    info.allowed = hostAllowed(t);
-    if (info.allowed) {
-      const h = getBrowserHeaders(pickSegRef(new URL(t).hostname));
-      const t0 = Date.now();
-      const r = await withTimeout(fetch(t, { method: "HEAD", headers: h }), 2500, "rawu");
-      info.status = r.status; info.ms = Date.now() - t0;
-      info.ct = r.headers.get("Content-Type");
+  const provs={
+    vavoo: async (ctxIn) => {
+      if (!c.vavoo&&!c.vid6&&!c.vid7) return null;
+      if (segFailCount(c.slug,'vavoo')>=SEGFAIL_MAX) {
+        vavooFlip(c.slug); clearSegFails(c.slug,'vavoo');
+      } else if (segFailCount(c.slug,'vavoo')>=SEGFAIL_EARLY) {
+        const ent=vavooURLCache.get(c.slug);
+        if (ent&&ent.exp-Date.now()<40000) vavooURLCache.delete(c.slug);
+      }
+      const vu=await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
+      if (!vu) return null;
+      if (/\.m3u8(\?|$)/i.test(vu)) {
+        let txt;
+        try {
+          txt=await fetchUpstreamPl('vavoo|'+c.slug,vu,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
+          noteVavooHostResult(true);
+        } catch (e) {
+          noteVavooHostResult(false);
+          vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo'); return null;
+        }
+        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',txt,vu,
+          Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
+      }
+      return R('redirect vavoo',302,{Location:vu,...CORS()});
+    },
+    ntv: async (ctxIn) => {
+      if (!c.ntv) return null;
+      const pl=await ntvPlaylist(c.ntv,c.slug);
+      return await emitPlaylist(ckOf('ntv'),c.slug,'ntv',pl.txt,pl.base,
+        Object.assign({},baseCtx,ctxIn||{},{prov:'ntv',ref:pl.ref,origin:''}));
+    },
+    daddy: async (ctxIn) => {
+      if (!c.daddy) return null;
+      // v10.49: referer/origin per famiglia dalla cache del resolve
+      const du=await daddyResolve(c.daddy,c.slug);
+      const dr=daddyRefOf(c.daddy);
+      const dh=getBrowserHeaders(dr.ref,c.slug+'|daddy');
+      let txt=null;
+      if (du&&/\.m3u8/i.test(du)) {
+        try { txt=await fetchUpstreamPl('daddy|'+c.daddy,du,dh,8000); }
+        catch (e) {
+          if (/wedd48c|edge\./i.test(du)) {
+            daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
+          }
+          cbRecordFail(c.slug,'daddy'); return null;
+        }
+      }
+      if (!du||!txt) { cbRecordFail(c.slug,'daddy'); return null; }
+      const pchk=parseMediaPl(txt);
+      if (!pchk.isMaster&&pchk.segs.length) {
+        checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug);
+        noteSegDur(c.slug,'daddy',pchk.segs.map(s=>s.dur||pchk.upTarget));
+        noteServedSeq(c.slug,'daddy',pchk.upSeq);
+      }
+      if (pchk.isMaster) {
+        const v=masterCodecVerdict(txt);
+        if (v.onlyHevc) { noteH265(c.slug+'|daddy',true); segStat.hevcBlock++; }
+      }
+      const cc=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:dr.ref,origin:dr.origin});
+      let published=[];
+      if (!pchk.isMaster&&pchk.segs.length) {
+        const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
+        published=pchk.segs.slice(-plan.count);
+        // v10.46: awaitFirst sync RIMOSSO (causa scatti). Solo bg warm.
+        if (published.length) {
+          try { bg(() => warmSeg(absSegUrl(published[0].url,du),cc)); } catch (e) {}
+        }
+        for (const s of published.slice(1)) {
+          try { bg(() => warmSeg(absSegUrl(s.url,du),cc)); } catch (e) {}
+        }
+        try {
+          const last=published[published.length-1];
+          const next1=predictNextSeg(last.url,du);
+          if (next1) bg(() => warmSeg(next1,cc));
+        } catch (e) {}
+        try { bg(() => probeH265(c.slug,'daddy',absSegUrl(published[published.length-1].url,du),{ref:dr.ref,origin:dr.origin})); } catch (e) {}
+      }
+      const body=rewriteAny(txt,du,Object.assign({},cc,{stateKey:c.slug+'|daddy'}));
+      const lines=body.split('\n');
+      if (lines[0]==='#EXTM3U')
+        lines.splice(1,0,'#EXTVLCOPT:http-referrer='+dr.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
+      const out=lines.join('\n');
+      plCacheSet(ckOf('daddy'),out);
+      lastWin.set(winKey,{prov:'daddy',t:Date.now()});
+      cbClear(c.slug,'daddy');
+      return R(out,200,HLS_NO_CACHE());
     }
-  } catch (e) { info.err = String(e?.message || e); }
-  return jsonResp(info);
-}
-async function grepEp(u, P, env, ctx) {
-  const slug = new URL(u).searchParams.get("ch") || "";
-  const ch = findCh(slug);
-  return jsonResp({ slug, found: !!ch, ids: ch ? { ntv: ch.ntv, daddy: ch.daddy, vavoo: ch.vavoo } : null });
-}
-async function probe(u, P, env, ctx) {
-  const t = new URL(u).searchParams.get("u") || "";
-  if (!hostAllowed(t)) return jsonResp({ ok: false, why: "host non consentito" }, 403);
-  const h = getBrowserHeaders(pickSegRef(new URL(t).hostname));
-  const codec = await probeH265(t, h);
-  return jsonResp({ url: t, codec });
-}
-async function vmap(u, P, env, ctx) {
-  try {
-    const j = await ensureVavooMap();
-    const sample = (j || []).slice(0, 10).map(c => c.name || c.id);
-    return jsonResp({ ok: true, size: (j || []).length, sample });
-  } catch (e) { return jsonResp({ ok: false, err: String(e?.message || e) }, 502); }
-}
-async function byteTest(u, P, env, ctx) {
-  const t = new URL(u).searchParams.get("u") || "";
-  if (!hostAllowed(t)) return R("host non consentito", 403);
-  const h = getBrowserHeaders(pickSegRef(new URL(t).hostname));
-  const t0 = Date.now();
-  try {
-    const r = await withTimeout(fetch(t, { headers: { ...h, Range: "bytes=0-1023" } }), 2500, "bytetest");
-    const buf = await r.arrayBuffer();
-    return R(`status=${r.status} bytes=${buf.byteLength} ms=${Date.now() - t0}`);
-  } catch (e) { return R(`err: ${e?.message || e}`, 502); }
-}
-async function freezeTest(u, P, env, ctx) {
-  return R(`ok ${Date.now()}`);
-}
-async function codecScan(u, P, env, ctx) {
-  const slug = new URL(u).searchParams.get("ch") || "";
-  const res = await resolveForDiag(slug, env);
-  const verdicts = {};
-  for (const [prov, r] of Object.entries(res)) {
-    if (!r?.ok) { verdicts[prov] = "n/a"; continue; }
-    try {
-      const txt = await fetchPlaylistSmart(r.m3u8, slug);
-      verdicts[prov] = txt ? (masterCodecVerdict(txt) || (parseMediaPl(txt).isMaster ? "master-no-codecs" : "media")) : "pl-fail";
-    } catch { verdicts[prov] = "err"; }
-  }
-  return jsonResp({ slug, verdicts });
-}
-async function segtest(u, P, env, ctx) {
-  const t = new URL(u).searchParams.get("u") || "";
-  if (!hostAllowed(t)) return jsonResp({ ok: false, why: "host non consentito" }, 403);
-  const h = getBrowserHeaders(pickSegRef(new URL(t).hostname));
-  const t0 = Date.now();
-  try {
-    const { buf, cached, hevc } = await fetchSegmentWithCache(t, h, "");
-    return jsonResp({ ok: true, bytes: buf.byteLength, ms: Date.now() - t0, cached, hevc });
-  } catch (e) { return jsonResp({ ok: false, err: String(e?.message || e) }, 502); }
-}
-async function checkseg(u, P, env, ctx) {
-  const t = new URL(u).searchParams.get("u") || "";
-  const key = segCacheKey(t);
-  const e = segCache.get(key);
-  return jsonResp({ cached: !!e, bytes: e?.bytes || 0, age: e ? Date.now() - e.ts : -1, hevc: hevcMap.has(key) });
-}
+  };
 
-/* ═══════════════ 26. HELPER RESPONSE ═══════════════ */
-function jsonResp(obj, status = 200) {
-  return new Response(JSON.stringify(obj, null, 2), {
-    status,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" },
-  });
-}
-function TXT(body, status = 200, extra = {}) {
-  return new Response(body, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*", ...extra } });
-}
-function HLS_NO_CACHE(txt) {
-  return new Response(txt, { headers: { "Content-Type": "application/vnd.apple.mpegurl", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache, no-store, must-revalidate" } });
-}
-function CORS(r) { r.headers.set("Access-Control-Allow-Origin", "*"); return r; }
-function R(body, status = 200, extra = {}) {
-  return new Response(body, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*", ...extra } });
-}
-function uso() {
-  return R(`${VER}
-GET  /live?ch=sky-sport-24   → playlist HLS proxata
-GET  /seg?u=<url>            → proxy segmento/playlist
-GET  /fetch/<urlenc>?ch=..   → proxy (usato nelle playlist riscritte)
-GET  /why?ch=slug            → test risoluzione per provider
-GET  /diag                   → stato interno
-GET  /debug                  → stato cache
-GET  /healthcheck            → health
-GET  /warm?ch=slug           → pre-risoluzione canale
-GET  /probe?u=<seg>          → rileva codec segmento
-GET  /codecScan?ch=slug      → codec per provider
-GET  /segtest?u=<seg>        → test fetch segmento con cache
-GET  /byteTest?u=<url>       → fetch primi 1KB
-GET  /rawu?u=<url>           → HEAD request test
-GET  /vmap                   → stato mappa Vavoo
-GET  /grepEp?ch=slug         → ID canale per provider
-GET  /checkseg?u=<seg>       → stato cache segmento
-
-Canali: ${CHANNELS.map(c => c.slug).join(", ")}`);
-}
-
-/* ═══════════════ 27. CLEANUP STATO ═══════════════ */
-function cleanupStaleState() {
-  const now = Date.now();
-  for (const [k, v] of trackMap) if (now - (v.ts || 0) > 300000) trackMap.delete(k);
-  for (const [k, v] of playlistCache) if (now - (v.ts || 0) > PL_TTL) playlistCache.delete(k);
-  for (const [k, v] of preloadMap) if (now - (v.ts || 0) > PREFETCH_TTL) preloadMap.delete(k);
-  for (const [k, v] of segCache) { if (now - (v.ts || 0) > SEG_CACHE_TTL) { segCacheBytes -= v.bytes || 0; segCache.delete(k); } }
-  for (const [k, v] of watchCache) if (now - (v.ts || 0) > WATCH_TTL) watchCache.delete(k);
-  for (const [k, v] of playersCache) if (now - (v.ts || 0) > PLAYERS_TTL_MS * 10) playersCache.delete(k);
-  for (const [k, v] of probeMap) if (now - (v.ts || 0) > 300000) probeMap.delete(k);
-  for (const [k, t] of hevcMap) if (now - t > 300000) hevcMap.delete(k);
-  for (const [k, v] of kvMem) if (now > v.exp) kvMem.delete(k);
-  DADDY_BUDGET.used = 0;
-  MODULE_CTX.gRuntimeSubrequestsLeft = MODULE_CTX.hardBudgetCap;
-}
-
-/* ═══════════════ 28. ROUTER PRINCIPALE ═══════════════ */
-export default {
-  async fetch(req, env, ctx) {
-    const u = req.url;
-    const url = new URL(u);
-    const P = url.origin;
-    const path = url.pathname;
-
-    if (req.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-          "Access-Control-Allow-Headers": "*",
-          "Access-Control-Max-Age": "86400",
-        },
-      });
+  // v10.46: SWR - se l'ultima risposta e' fresca (<2s), riservi SUBITO dal cache
+  if (lw && Date.now()-lw.t<PL_STALE_MS) {
+    for (const prov of allProvs) {
+      const ck=ckOf(prov);
+      const ent=plCache.get(ck);
+      if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
     }
-    if (req.method !== "GET" && req.method !== "HEAD") return R("Metodo non supportato", 405);
+  }
 
-    const routes = {
-      "/live": live,
-      "/seg": seg,
-      "/warm": warm,
-      "/heartbeat": heartbeat,
-      "/why": why,
-      "/diag": diag,
-      "/debug": debug,
-      "/healthcheck": healthcheck,
-      "/rawu": rawu,
-      "/grepEp": grepEp,
-      "/probe": probe,
-      "/vmap": vmap,
-      "/byteTest": byteTest,
-      "/freezeTest": freezeTest,
-      "/codecScan": codecScan,
-      "/segtest": segtest,
-      "/checkseg": checkseg,
-    };
+  // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
+  if (!lw) {
+    for (const prov of tryOrder) {
+      const k=cbKey(c.slug,prov);
+      const st=plState.get(k);
+      const needsWarm=!st||Date.now()-st.t>1500;
+      if (needsWarm&&SUB_BUDGET>5) {
+        bg(async()=>{ try { const fn=provs[prov]; if (fn) await fn({warm:true}); } catch (e) {} });
+      }
+    }
+  }
 
-    let handler = routes[path];
-    if (!handler && path.startsWith("/fetch/")) handler = seg;
-    if (!handler && (path === "/" || path === "")) handler = null;
+  // v10.46: stanza esclusiva non ha bisogno di awaitFirst (nessun fallback che aspetta)
+  const awaitFirst=false;
 
+  let lastErr='nessun provider provato';
+  let firstErrObj=null;
+  for (const prov of tryOrder) {
+    const remaining=LIVE_DEADLINE_MS-(Date.now()-t0Live);
+    if (remaining<3000) break;
     try {
-      if (handler) return await handler(u, P, env, ctx);
-      return uso();
+      const res=await withTimeout(provs[prov]({}),Math.min(PROV_TIMEOUT_MS,remaining),prov+' timeout');
+      if (res) return res;
+      lastErr=prov+': null';
+      roomRecordFail(c.slug,prov);
     } catch (e) {
-      console.log(`[router] ${path}`, e?.message || e);
-      return R(`Errore interno: ${e?.message || e}`, 500);
+      const msg=e&&e.message?e.message:String(e);
+      lastErr=prov+': '+msg;
+      roomRecordFail(c.slug,prov);
+      if (!firstErrObj&&/FREEZE/i.test(msg)) firstErrObj=msg;
+      if (msg.indexOf('timeout')>=0) cbRecordFail(c.slug,prov);
     }
-  },
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => {
-      try { cleanupStaleState(); } catch (e) { console.log("[cron]", e?.message || e); }
-    })());
-  },
-};
+  }
 
-/* ═══ FINE FILE ═══ */
+  // v10.42: graceful retry - se tutti KO ma c'era un vincitore recente, servi
+  // l'ultima playlist buona invece di un errore (playback continua)
+  for (const prov of allProvs) {
+    const ck=ckOf(prov);
+    const ent=plCache.get(ck);
+    if (ent&&Date.now()-ent.t<CLAMP_RELEASE_MS) {
+      const gk='gr:'+winKey;
+      if (!gracefulRetriedMap.has(gk)) {
+        gracefulRetriedMap.set(gk,Date.now());
+        segStat.gracefulReset++;
+        log('graceful '+ck+' (eta '+Math.round((Date.now()-ent.t)/1000)+'s)');
+        return R(ent.txt,200,HLS_NO_CACHE());
+      }
+    }
+  }
+
+  if (exclusiveMode) {
+    return R('ERRORE: provider '+prefList[0].toUpperCase()+' KO per '+c.name+
+      ' (stanza esclusiva: nessun fallback). Ultimo: '+lastErr+
+      '\nRiprova tra qualche secondo o togli ?p='+prefList[0]+' per la modalita\' auto.'+
+      '\n/why?ch='+c.slug,200,TXT());
+  }
+  return R('ERRORE: provider KO ('+tryOrder.join(' -> ')+') per '+c.name+'. Ultimo: '+lastErr+
+    '\n/why?ch='+c.slug,200,TXT());
+}
+
+// --- RISCRITTURA -----------------------------------------------------------
+function rewriteAny(txt,baseUrl,ctx) {
+  txt=String(txt);
+  if (!txt.includes('#EXTM3U')) throw new Error('non-HLS');
+  return /#EXT-X-STREAM-INF/.test(txt)?rewriteMaster(txt,baseUrl,ctx):rewriteMediaPl(txt,baseUrl,ctx);
+}
+function parseMediaPl(txt) {
+  let upSeq=0,upTarget=4,upVersion=1,map=null,isMaster=false,endlist=false;
+  const segs=[];
+  let pending=null,disc=false,brange=null,pdt=null;
+  for (const raw of String(txt).split(/\r?\n/)) {
+    const line=raw.trim(); if (!line) continue;
+    if (line.startsWith('#EXT-X-STREAM-INF')) { isMaster=true; break; }
+    if (line.startsWith('#EXTM3U')) continue;
+    if (line.startsWith('#EXT-X-VERSION:')) { upVersion=parseInt(line.split(':')[1])||1; continue; }
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) { upTarget=parseInt(line.split(':')[1])||4; continue; }
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { upSeq=parseInt(line.split(':')[1])||0; continue; }
+    if (line.startsWith('#EXT-X-MAP')) { map=line; continue; }
+    if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME')) { pdt=line; if (pending) pending.pdt=line; continue; }
+    if (line.startsWith('#EXT-X-ENDLIST')) { endlist=true; continue; }
+    if (line.startsWith('#EXT-X-DISCONTINUITY')) { disc=true; continue; }
+    if (line.startsWith('#EXT-X-BYTERANGE')) { brange=line; if (pending) pending.brange=line; continue; }
+    if (line.startsWith('#EXTINF')) {
+      pending={extinf:line,dur:parseFloat((line.match(/#EXTINF:([\d.]+)/)||[])[1])||0,disc,brange,pdt};
+      disc=false; brange=null; pdt=null; continue; }
+    if (line.startsWith('#')) continue;
+    if (pending) { pending.url=line; segs.push(pending); pending=null; }
+  }
+  return { upSeq,upTarget,upVersion,map,segs,isMaster,endlist };
+}
+function pickWindow(durs,prov,slug,forceSegs,wide) {
+  const n=durs.length;
+  if (!n) return {count:0,sum:0,segDur:0,runway:0,extra:0};
+  const cfg=PROV_CFG[prov]||PROV_CFG.ntv;
+  const a=(slug&&prov)?getAdapt(slug,prov):null;
+  const valid=durs.filter(d=>d>0.2&&d<60);
+  const localAvg=valid.length?valid.reduce((x,y)=>x+y,0)/valid.length:(durs[n-1]||4);
+  const segDur=(a&&a.segDur)?a.segDur:localAvg;
+  const runway=wide?12:(a?a.runway:cfg.runwayBase);
+  const extra=(a?a.extraSegs:0)+(latRisk(a)?1:0);
+  let want;
+  if (forceSegs) want=forceSegs;
+  else want=Math.max(cfg.segsMin,Math.ceil(runway/Math.max(segDur,0.5)))+extra;
+  const count=Math.max(1,Math.min(want,n));
+  const kept=durs.slice(-count);
+  const sum=kept.reduce((x,y)=>x+y,0);
+  if (a) { a.lastCount=count; a.t=Date.now(); }
+  return {count,sum,segDur,runway,extra};
+}
+function absSegUrl(url,baseUrl) {
+  if (/^https?:\/\//i.test(url)) return url;
+  let abs;
+  if (url.startsWith('/')) abs=new URL(baseUrl).origin+url;
+  else abs=baseUrl.replace(/[^/]*$/,'')+url.replace(/^\.\//,'');
+  return abs.replace(/([^:])\/{2,}/g,'$1/');
+}
+function proxUrl(abs,ctx) {
+  let u=ctx.P+'/seg?u='+encodeURIComponent(abs);
+  if (ctx.ref) u+='&ref='+encodeURIComponent(ctx.ref);
+  if (ctx.origin) u+='&o='+encodeURIComponent(ctx.origin);
+  if (ctx.ch) u+='&ch='+encodeURIComponent(ctx.ch);
+  if (ctx.prov) u+='&p='+encodeURIComponent(ctx.prov);
+  if (ctx.strict264) u+='&strict264=1';
+  return u; }
+function isAudioOnlyStreamInf(line) {
+  if (/RESOLUTION=/.test(line)) return false;
+  const codecs=(line.match(/CODECS="([^"]+)"/)||[])[1]||'';
+  return !/(avc|hevc|hvc|vp09|av01)/i.test(codecs);
+}
+function rewriteMaster(txt,baseUrl,ctx) {
+  const lines=String(txt).split(/\r?\n/);
+  const media=[],iframes=[],variants=[];
+  let pending=null,maxBw=0,maxRes='';
+  for (const raw of lines) { const line=raw.trim();
+    if (!line||line.startsWith('#EXTM3U')) continue;
+    if (line.startsWith('#EXT-X-MEDIA')) {
+      const mu=line.match(/URI="([^"]+)"/);
+      media.push(mu?line.replace(/URI="[^"]+"/,'URI="'+proxUrl(absSegUrl(mu[1],baseUrl),ctx)+'"'):line);
+      continue; }
+    if (line.startsWith('#EXT-X-I-FRAME-STREAM-INF')) {
+      const mu=line.match(/URI="([^"]+)"/);
+      iframes.push(mu?line.replace(/URI="[^"]+"/,'URI="'+proxUrl(absSegUrl(mu[1],baseUrl),ctx)+'"'):line);
+      continue; }
+    if (line.startsWith('#EXT-X-STREAM-INF')) { pending=line; continue; }
+    if (line.startsWith('#')) { media.push(line); continue; }
+    if (pending) {
+      const bw=parseInt((pending.match(/BANDWIDTH=(\d+)/)||[])[1]||'0');
+      const rm=pending.match(/RESOLUTION=(\d+)x(\d+)/);
+      if (!isAudioOnlyStreamInf(pending)&&bw>maxBw) { maxBw=bw; maxRes=rm?rm[1]+'x'+rm[2]:'?'; }
+      variants.push({line:pending,url:line,audioOnly:isAudioOnlyStreamInf(pending),bw});
+      pending=null; }
+  }
+  if (maxBw&&ctx&&ctx.ch) log('quality '+ctx.ch+': max '+maxRes+' @ '+Math.round(maxBw/1000)+'kbps');
+  const allVideo=variants.filter(v=>!v.audioOnly).sort((a,b)=>b.bw-a.bw);
+  const isHevc=v=>/CODECS="/.test(v.line)&&/(hevc|hvc1|hev1|h265|dvh)/i.test(v.line);
+  const hasExplicit=allVideo.some(v=>/CODECS="/.test(v.line));
+  const hasAvc=allVideo.some(v=>!isHevc(v));
+  let video=allVideo;
+  if (hasExplicit&&hasAvc) {
+    const filtered=allVideo.filter(v=>!isHevc(v));
+    if (filtered.length>0) video=filtered;
+  }
+  if (video.length!==allVideo.length)
+    log('h264 '+((ctx&&ctx.ch)||'?')+': tenute '+video.length+'/'+allVideo.length);
+  const audio=variants.filter(v=>v.audioOnly);
+  const out=['#EXTM3U']; out.push(...media);
+  for (const v of video) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
+  for (const v of audio) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
+  out.push(...iframes);
+  return out.join('\n');
+}
+
+// --- LAG FONTE -------------------------------------------------------------
+function srcLagOf(p) {
+  const last=p.segs[p.segs.length-1];
+  if (!last||!last.pdt) return null;
+  const t=Date.parse(String(last.pdt).replace(/^#EXT-X-PROGRAM-DATE-TIME:(\s*)/,''));
+  if (!isFinite(t)) return null;
+  return Math.max(0,(Date.now()-(t+(last.dur||0)*1000))/1000);
+}
+function noteSrcLag(key,lagS) {
+  if (lagS==null||!isFinite(lagS)) return;
+  const now=Date.now(); let e=lagMemo.get(key);
+  if (!e||now-e.t>LAG_TTL_MS) e={lag:lagS,t:now,n:1};
+  else { e.lag=e.lag*0.7+lagS*0.3; e.t=now; e.n++; }
+  lagMemo.set(key,e); }
+const lagBad = key => { const e=lagMemo.get(key); return !!(e&&Date.now()-e.t<LAG_TTL_MS&&e.lag>=LAG_BAD_S); };
+
+function rewriteMediaPl(txt,baseUrl,ctx) {
+  const p=parseMediaPl(txt);
+  if (p.isMaster||!p.segs.length) return rewriteMaster(txt,baseUrl,ctx);
+  const durs=p.segs.map(s=>s.dur||p.upTarget);
+  const plan=pickWindow(durs,ctx&&ctx.prov,ctx&&ctx.ch,ctx&&ctx.forceSegs,ctx&&ctx.wide);
+  const kept=p.segs.slice(-plan.count);
+  const dropped=p.segs.length-kept.length;
+  let seq=p.upSeq+dropped; let discontTop=false;
+  const st=ctx&&ctx.stateKey?getPlState(ctx.stateKey):null;
+  if (st) {
+    if (st.base&&st.base!==baseUrl) { st.base=baseUrl; st.discont=true; }
+    else if (!st.base) st.base=baseUrl;
+    // v10.43: RIMOSSO clamp. Se la fonte restart con seq piu' bassa,
+    // serviamo la nuova seq. Il clamp bloccava la playlist indietro -> delay crescente.
+    st.clampAt=0;
+    st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.t=Date.now();
+    if (st.discont&&kept.length) { discontTop=true; st.discont=false; segStat.discont++; }
+  }
+  noteServedSeq(ctx&&ctx.ch,ctx&&ctx.prov,seq);
+  let version=p.upVersion||1;
+  if (p.map&&version<6) version=6;
+  const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
+  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');  // v10.44: forza player al live edge
+  if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
+  if (p.map) {
+    const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
+    if (mu) out.push('#EXT-X-MAP:URI="'+proxUrl(absSegUrl(mu,baseUrl),ctx)+'"');
+  }
+  if (discontTop) out.push('#EXT-X-DISCONTINUITY');
+  kept.forEach((s,idx) => {
+    if (s.disc&&idx>0) out.push('#EXT-X-DISCONTINUITY');
+    out.push(s.extinf);
+    if (s.pdt) out.push(s.pdt);
+    if (s.brange) out.push(s.brange);
+    out.push(proxUrl(absSegUrl(s.url,baseUrl),ctx));
+  });
+  return out.join('\n'); }
+
+// --- ROTTA /seg ------------------------------------------------------------
+async function seg(u,req,env) { countReq('seg');
+  const target=u.searchParams.get('u');
+  if (!target) return R('uso: /seg?u=<url>',200,TXT());
+  if (!hostAllowed(target)) return R('host non consentito',403,TXT());
+  const ref=u.searchParams.get('ref')||'https://thedaddy.li/';
+  const ch=u.searchParams.get('ch')||'';
+  const prov=u.searchParams.get('p')||'';
+  const strict264=u.searchParams.get("strict264")==="1";
+  const effTarget = strict264 ? stripHevc(target) : target;
+  const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
+  const o=u.searchParams.get('o'); if (o) h['Origin']=o;
+  const rangeParam=u.searchParams.get('range');
+  const playerRange=req&&req.headers?req.headers.get('Range'):null;
+  if (rangeParam) h['Range']=rangeParam;
+  else if (playerRange) h['Range']=playerRange;
+  const range=h['Range']||null;
+  if (/newkso|ksohls/i.test(effTarget)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
+  else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
+  if (/\.m3u8(\?|$)/i.test(effTarget)) {
+    const clean=stripBust(effTarget);
+    let txt;
+    try { txt=await fetchUpstreamPl('m|'+prov+'|'+clean,effTarget,h,8000); }
+    catch (e) { return R('upstream playlist',502,TXT()); }
+    const baseDir=effTarget.substring(0,effTarget.lastIndexOf('/')+1)||effTarget;
+    const out=rewriteAny(txt,baseUrl_of(baseDir),
+      {P:u.origin,ref,origin:o||'',ch,prov,strict264,stateKey:'m|'+prov+'|'+clean});
+    return R(out,200,HLS_NO_CACHE());
+  }
+  if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
+    bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
+  }
+  let r=null, attempts=0, validatedBuf=null, signed=null;
+  const maxAttempts=2;
+  while (attempts<maxAttempts) {
+    attempts++;
+    validatedBuf=null;
+    const o2={ch,prov,timeoutMs:SEG_TIMEOUT};
+    if (attempts>=2) { o2.skipApiCache=true; o2.skipCfCache=true; }
+    try {
+      if (range) {
+        signed=await fetchSegmentWithCache(effTarget,h,range,o2);
+      } else {
+        signed=await withSegSingleFlight(segCacheKey(effTarget)+'|r'+attempts,() =>
+          fetchSegmentWithCache(effTarget,h,range,o2));
+      }
+    } catch (e) {
+      noteRetry(ch,prov);
+      if (attempts<maxAttempts) continue;
+      return R('upstream timeout',504,TXT());
+    }
+    r=signed.resp;
+    const ct=r.headers.get('content-type')||'';
+    const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
+    if (r.status===429 || r.status===503) {
+      segStat.cdnBlip++;
+      return R('upstream '+r.status,r.status,TXT());
+    }
+    // validazione solo sul retry, riusa il buffer gia' letto
+    if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
+      try {
+        const ab = signed.buf || await r.arrayBuffer();
+        const v = validateSegment(new Uint8Array(ab));
+        if (!v.ok) {
+          segStat.segCorrupt++;
+          log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);
+          recordSegFail(ch,prov);
+          if (attempts<maxAttempts) continue;
+          return R('upstream corrotto: '+v.reason,502,TXT());
+        }
+        validatedBuf = ab;
+      } catch (e) {}
+    }
+    if (!r.ok&&!range) { recordSegFail(ch,prov);
+      if (attempts<maxAttempts) continue;
+      return R('upstream '+r.status,r.status,TXT());
+    } else if (isHtmlBody&&!range) { recordSegFail(ch,prov);
+      if (attempts<maxAttempts) continue;
+      return R('upstream corrotto',502,TXT());
+    } else if (!r.ok) { recordSegFail(ch,prov);
+      return R('upstream '+r.status,r.status,TXT());
+    }
+    break; }
+  const hh={
+    'content-type':r.headers.get('content-type')||'video/mp2t',
+    'access-control-allow-origin':'*','access-control-allow-methods':'GET, HEAD, OPTIONS',
+    'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept',
+    'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges',
+    'accept-ranges':'bytes',
+    'cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0'
+  };
+  const cr=r.headers.get('content-range');
+  if (cr) hh['content-range']=cr;
+  const outBuf = validatedBuf || (signed && signed.buf);
+  if (outBuf) {
+    hh['content-length']=String(outBuf.byteLength);
+    return new Response(outBuf,{status:200,headers:hh});
+  }
+  return new Response(r.body,{status:r.status,headers:hh});
+}
+
+// --- DIAGNOSTICA -----------------------------------------------------------
+async function resolveForDiag(prov,c) {
+  if (prov==='ntv') {
+    if (!c.ntv) return null;
+    const tk=await ntvToken(c.ntv,c.slug);
+    return {url:tk.m3u8,headers:getBrowserHeaders(tk.ref,c.slug+'|ntv'),label:'NTV'};
+  }
+  if (prov==='vavoo') {
+    const vu=await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
+    if (!vu) return null;
+    return {url:vu,headers:vavooHeaders({'User-Agent':'VAVOO/1.0'}),label:'VAVOO'};
+  }
+  if (prov==='daddy') {
+    if (!c.daddy) return null;
+    const du=await daddyResolve(c.daddy,c.slug);
+    if (!du) return null;
+    // v10.49: referer dalla famiglia del resolve (iosplayer -> ilovetoplay.xyz)
+    const dr=daddyRefOf(c.daddy);
+    return {url:du,headers:getBrowserHeaders(dr.ref,c.slug+'|daddy'),label:'DADDY'};
+  }
+  return null;
+}
+async function why(u,env) {
+  if (!diagOk(u,env)) return 'token richiesto';
+  const q=u.searchParams.get('ch')||'sky-sport-24';
+  const c=findCh(q);
+  if (!c) return 'canale non mappato: '+q;
+  const L=['=== PERCHE\' '+c.name+' ===',''];
+  for (const prov of ['ntv','vavoo','daddy']) {
+    const mapped=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
+    L.push('--- '+prov.toUpperCase()+' ---');
+    if (!mapped) { L.push('  non mappato',''); continue; }
+    L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOL':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
+      ' | segFail '+segFailCount(c.slug,prov)+
+      ' | H265 '+(h265Bad(c.slug+'|'+prov)?'SI':'no')+' | freeze '+(freezeDetected.has(c.slug+'|'+prov)?'SI':'no'));
+    L.push('  adapt: '+adaptLine(c.slug,prov));
+    if (!subFree(3)) { L.push('  budget',''); continue; }
+    subSpend(2);
+    try {
+      const R0=await resolveForDiag(prov,c);
+      if (!R0) { L.push('  >>> NON PARTE (resolve)',''); continue; }
+      const tPl=Date.now();
+      const r=await fetchPlaylistSmart(R0.url,R0.headers,8000);
+      L.push('  playlist HTTP '+r.status+' in '+(Date.now()-tPl)+'ms');
+      if (!r.ok) { L.push('  >>> NON PARTE QUI',''); continue; }
+      const txt=await r.text();
+      if (!txt.includes('#EXTM3U')) { L.push('  >>> non-HLS',''); continue; }
+      const p=parseMediaPl(txt);
+      if (p.isMaster) {
+        const v=masterCodecVerdict(txt);
+        L.push('  master video '+v.video+' avc '+v.avc+' hevc '+v.hevc+(v.onlyHevc?' [HEVC-ONLY]':''));
+      } else {
+        if (!p.segs.length) { L.push('  >>> zero segmenti',''); continue; }
+        const plan=pickWindow(p.segs.map(s=>s.dur||p.upTarget),prov,c.slug,0,false);
+        L.push('  media '+p.segs.length+' seg | target '+p.upTarget+'s | servirei '+plan.count+' = '+plan.sum.toFixed(1)+'s');
+        const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
+        const t0=Date.now();
+        try {
+          const rs=await fetchT(su,{headers:R0.headers},SEG_TIMEOUT);
+          const ms=Date.now()-t0;
+          L.push('  seg HTTP '+rs.status+' in '+ms+'ms');
+          if (rs.ok) {
+            const b=new Uint8Array(await rs.arrayBuffer());
+            const vv=validateSegment(b);
+            L.push('  size '+b.length+' valid '+(vv.ok?'SI':'NO ('+vv.reason+')')+
+              (b[0]===0x47?' codec '+tsParseVideoCodec(b.slice(0,131072)):''));
+            L.push('  >>> '+(ms>3000?'LENTO':'fluido'));
+          } else L.push('  >>> seg '+rs.status);
+        } catch (e) { L.push('  >>> seg timeout'); }
+      }
+    } catch (e) { L.push('  >>> ERR '+(e&&e.message)); }
+    L.push('');
+  }
+  return L.join('\n');
+}
+async function byteTest(u,env) {
+  if (!diagOk(u,env)) return 'token richiesto';
+  const q=u.searchParams.get('ch')||'sky-sport-24';
+  const prov=(u.searchParams.get('p')||'ntv').toLowerCase();
+  const c=findCh(q); if (!c) return 'canale non mappato';
+  const R0=await resolveForDiag(prov,c); if (!R0) return prov+' non risolto';
+  const r=await fetchT(plBust(R0.url),{headers:R0.headers,cf:{cacheTtl:0,cacheEverything:false}},10000);
+  if (!r.ok) return R0.label+' HTTP '+r.status;
+  const p=parseMediaPl(await r.text());
+  if (p.isMaster||p.segs.length<2) return R0.label+': master o <2 seg';
+  const urlA=absSegUrl(p.segs[0].url,R0.url), urlB=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
+  const bust=Date.now();
+  const rA=await fetchT(urlA+(urlA.includes('?')?'&':'?')+'_bt='+bust,{headers:Object.assign({},R0.headers),cf:{cacheTtl:0,cacheEverything:false}},SEG_TIMEOUT);
+  const rB=await fetchT(urlB+(urlB.includes('?')?'&':'?')+'_bt='+bust,{headers:Object.assign({},R0.headers),cf:{cacheTtl:0,cacheEverything:false}},SEG_TIMEOUT);
+  if (!rA.ok||!rB.ok) return 'fetch fallito';
+  const bA=new Uint8Array(await rA.arrayBuffer()), bB=new Uint8Array(await rB.arrayBuffer());
+  const fA=contentFingerprint(bA), fB=contentFingerprint(bB);
+  return ['=== BYTETEST '+R0.label+' ===','A '+bA.length+'B fp '+fA,'B '+bB.length+'B fp '+fB,'',
+    fA===fB?'BYTE IDENTICI: congelato':'BYTE DIVERSI: sano'].join('\n');
+}
+async function freezeTest(u,env) {
+  if (!diagOk(u,env)) return 'token richiesto';
+  const q=u.searchParams.get('ch')||'sky-sport-24';
+  const prov=(u.searchParams.get('p')||'ntv').toLowerCase();
+  const c=findCh(q); if (!c) return 'canale non mappato';
+  const R0=await resolveForDiag(prov,c); if (!R0) return prov+' non risolto';
+  const r=await fetchT(plBust(R0.url),{headers:R0.headers,cf:{cacheTtl:0,cacheEverything:false}},10000);
+  if (!r.ok) return R0.label+' HTTP '+r.status;
+  const p=parseMediaPl(await r.text());
+  if (p.isMaster) return R0.label+': master';
+  const nowSeq=p.upSeq;
+  const key=c.slug+'|'+prov, prev=freezeSamples.get(key);
+  if (!prev||Date.now()-prev.t>5*60*1000) {
+    freezeSamples.set(key,{seq:nowSeq,t:Date.now()});
+    return 'PRIMO CAMPIONE seq '+nowSeq+'\n>>> richiama tra 30-60s';
+  }
+  const d=nowSeq-prev.seq;
+  freezeSamples.set(key,{seq:nowSeq,t:Date.now()});
+  return 'seq '+prev.seq+' -> '+nowSeq+' (delta '+d+')\n'+(d===0?'CONGELATA':'AVANZA');
+}
+async function codecOne(c,prov) {
+  const out=[prov.toUpperCase()+': '];
+  try {
+    const R0=await resolveForDiag(prov,c);
+    if (!R0) { out.push('N/A'); return out.join(''); }
+    if (!subFree(2)) { out.push('budget'); return out.join(''); }
+    subSpend(2);
+    const r=await fetchT(plBust(R0.url),{headers:R0.headers,cf:{cacheTtl:0,cacheEverything:false}},8000);
+    if (!r.ok) { out.push('HTTP '+r.status); return out.join(''); }
+    const txt=await r.text(); const p=parseMediaPl(txt);
+    if (p.isMaster) { const v=masterCodecVerdict(txt);
+      out.push('master avc '+v.avc+' hevc '+v.hevc); return out.join(''); }
+    if (!p.segs.length) { out.push('vuota'); return out.join(''); }
+    const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
+    const hh=Object.assign({},R0.headers); hh['Range']='bytes=0-32767';
+    const rs=await fetchT(su+(su.includes('?')?'&':'?')+'_p265=1',{headers:hh},7000);
+    if (!rs.ok) { out.push('seg HTTP '+rs.status); return out.join(''); }
+    const b=new Uint8Array(await rs.arrayBuffer());
+    out.push('codec '+(b[0]===0x47?tsParseVideoCodec(b.slice(0,131072)):'non-TS'));
+    return out.join('');
+  } catch (e) { out.push('ERR'); return out.join(''); }
+}
+async function codecScan(u) {
+  const one=u.searchParams.get('ch');
+  const all=u.searchParams.get('all')==='1';
+  const page=Math.max(1,parseInt(u.searchParams.get('page')||'1',10));
+  const L=['=== CODEC SCAN ===',''];
+  if (one) {
+    const c=findCh(one); if (!c) return 'canale non mappato';
+    L.push('--- '+c.name+' ---');
+    for (const prov of ['ntv','vavoo','daddy']) {
+      const has=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
+      if (has) L.push(await codecOne(c,prov));
+    }
+    return L.join('\n');
+  }
+  if (!all) return L.concat(['/codec?ch=<slug> | /codec?all=1&page=N']).join('\n');
+  const per=2, start=(page-1)*per, slice=CHANNELS.slice(start,start+per);
+  L.push('pagina '+page+'/'+Math.ceil(CHANNELS.length/per),'');
+  for (const c of slice) {
+    L.push('--- '+c.name+' ---');
+    for (const prov of ['ntv','vavoo','daddy']) {
+      const has=prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
+      if (has) L.push(await codecOne(c,prov));
+    }
+    L.push('');
+  }
+  if (start+per<CHANNELS.length) L.push('>>> /codec?all=1&page='+(page+1));
+  return L.join('\n');
+}
+async function player(u,P) {
+  const ch=u.searchParams.get('ch')||'sky-sport-f1';
+  const c=findCh(ch);
+  if (!c) return R('Canale non trovato: '+ch,404,TXT());
+  const wide=u.searchParams.get('w')==='1';
+  const strict264=u.searchParams.get("strict264")==="1";
+  const d=parseInt(u.searchParams.get('d')||'0',10);
+  const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
+  const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
+  const sd=(a&&a.segDur)?a.segDur:6;
+  const sync=Math.max(1,Math.round(sd-5));  // v10.44: sync 1s
+  const maxLat=sync+6;  // v10.44: era sync+9
+  const html=`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
+<style>*{box-sizing:border-box}body{margin:0;background:#000;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:100vh;font-family:monospace}
+video{width:100%;max-width:1200px;background:#000}
+.c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
+.ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
+<div class="c"><div><b>${c.name}</b></div>
+<div>${VER} | sync ${sync}s | buffer 20s | cache ${SEG_CACHE_TTL}s</div>
+<div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div></div>
+<video id="v" controls autoplay muted playsinline></video>
+<script>
+var v=document.getElementById('v'),st=document.getElementById('st'),q=document.getElementById('q'),
+bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),
+ur=document.getElementById('ur'),dc=document.getElementById('dc');
+var src='${P}/live?ch=${qs}';
+var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
+if(Hls.isSupported()){
+  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
+    liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.2,
+    maxBufferLength:3,
+    maxMaxBufferLength:${MAX_BUFFER_SECS},
+    maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
+    manifestLoadingTimeOut:12000,manifestLoadingMaxRetry:4,manifestLoadingRetryDelay:500,
+    levelLoadingTimeOut:12000,levelLoadingMaxRetry:4,levelLoadingRetryDelay:500,
+    fragLoadingTimeOut:15000,fragLoadingMaxRetry:6,fragLoadingRetryDelay:500,
+    nudgeMaxRetry:15,nudgeOffset:0.5});
+  var t0=performance.now();
+  h.loadSource(src);h.attachMedia(v);
+  h.on(Hls.Events.MANIFEST_PARSED,function(e,dd){st.textContent='Caricato';st.className='ok';v.play().catch(function(){});
+    if(dd.levels&&dd.levels.length){var bi=0;dd.levels.forEach(function(l,i){if((l.bitrate||0)>(dd.levels[bi].bitrate||0))bi=i});
+    h.currentLevel=bi;var l=dd.levels[bi];q.textContent=l.width+'x'+l.height+' @'+Math.round((l.bitrate||0)/1000)+'kbps';}});
+  h.on(Hls.Events.FRAG_CHANGED,function(){ if(tFirst<0){tFirst=Math.round(performance.now()-t0);
+    st.textContent='Primo frame in '+tFirst+'ms';st.className=tFirst>5000?'load':'ok';} });
+  h.on(Hls.Events.FRAG_LOADED,function(e,dd){ frags++;
+    if(dd&&dd.frag&&dd.frag.stats){ bytes+=(dd.frag.stats.loaded||0); }
+    dc.textContent='frag '+frags+' | '+(bytes/1048576).toFixed(1)+'MB | disc '+disc;
+    dc.className=frags>0?'ok':'load'; });
+  h.on(Hls.Events.LEVEL_LOADED,function(e,dd){var s=dd.details?dd.details.startSN:-1;
+    if(s>=0){if(s===lastSN)stalls++;else{stalls=0;lastSN=s}
+    sn.textContent='SN: '+s+(stalls>3?' FERMO x'+stalls:' avanza');sn.className=stalls>3?'err':'ok';}});
+  h.on(Hls.Events.BUFFER_EMPTY,function(){underruns++;ur.textContent='Underrun: '+underruns;ur.className=underruns>2?'err':'load';});
+  h.on(Hls.Events.ERROR,function(e,dd){
+    if(dd&&dd.details&&String(dd.details).indexOf('iscont')>=0){disc++;}
+    if(dd.fatal){
+    if(dd.type===Hls.ErrorTypes.NETWORK_ERROR){st.textContent='Rete retry';st.className='load';setTimeout(function(){h.startLoad()},800);}
+    else if(dd.type===Hls.ErrorTypes.MEDIA_ERROR){st.textContent='Media recovery '+dd.details;st.className='load';h.recoverMediaError();}
+    else{st.textContent='Errore '+dd.type+' '+dd.details;st.className='err';h.destroy();}}});
+  setInterval(function(){var b=0;
+    if(v.buffered.length){b=v.buffered.end(v.buffered.length-1)-v.currentTime;bf.textContent='Buffer: '+b.toFixed(1)+'s';}
+    var t=v.currentTime;
+    if(t===lastTime&&t>0)tStalls++;else{tStalls=0;lastTime=t}
+    pt.textContent='Playhead: '+t.toFixed(1)+'s'+(tStalls>3?' BLOCCATO x'+tStalls:' avanza');
+    pt.className=tStalls>3?'err':'ok';},1000);
+}else if(v.canPlayType('application/vnd.apple.mpegurl')){st.textContent='Safari';st.className='ok';v.src=src;}
+else{st.textContent='Non supportato';st.className='err';}
+<\/script></body></html>`;
+  return R(html,200,{'content-type':'text/html; charset=utf-8',...CORS()});
+}
+async function segtest(u,env) {
+  const t=u.searchParams.get('u');
+  if (!t) return R('uso: /segtest?u=<url>',200,TXT());
+  if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  if (!hostAllowed(t)) return R('host non consentito',403,TXT());
+  const ref=u.searchParams.get('ref')||'https://tvnow247.today/';
+  const L=['=== SEGTEST ===',''];
+  try {
+    const t0=Date.now();
+    const r=await fetchT(t+(t.includes('?')?'&':'?')+'_bt='+Date.now(),{headers:getBrowserHeaders(ref,'segtest'),cf:{cacheTtl:0,cacheEverything:false}},SEG_TIMEOUT);
+    L.push('HTTP '+r.status+' in '+(Date.now()-t0)+'ms');
+    if (!r.ok) return R(L.join('\n'),200,TXT());
+    const b=new Uint8Array(await r.arrayBuffer());
+    const vv=validateSegment(b);
+    L.push('size '+b.length,'valid '+(vv.ok?'SI':'NO ('+vv.reason+')'),'fp '+contentFingerprint(b));
+    if (b[0]===0x47) L.push('codec '+tsParseVideoCodec(b.slice(0,131072)));
+    return R(L.join('\n'),200,TXT());
+  } catch (e) { return R(L.concat(['ERR '+e.message]).join('\n'),200,TXT()); }
+}
+const baseUrl_of = d => d.startsWith('http')?d:'https://'+d.replace(/^\/{2,}/,'');
+async function checksegOne(source,ch) {
+  const cc=findCh(ch); const slug=cc?cc.slug:'';
+  const L=['--- '+source.toUpperCase()+' ---'];
+  try {
+    if (!cc) return L.concat(['canale non trovato']);
+    const R0=await resolveForDiag(source,cc);
+    if (!R0) return L.concat(['non risolto']);
+    const r=await fetchPlaylistSmart(R0.url,R0.headers,8000);
+    if (!r.ok) return L.concat(['HTTP '+r.status]);
+    const txt=await r.text(); const p=parseMediaPl(txt);
+    L.push('seq '+p.upSeq+' | segs '+p.segs.length+' | target '+p.upTarget);
+    if (p.isMaster) { const v=masterCodecVerdict(txt); L.push('master avc '+v.avc+' hevc '+v.hevc); return L; }
+    if (!p.segs.length) return L.concat(['nessun segmento']);
+    const su=absSegUrl(p.segs[p.segs.length-1].url,R0.url);
+    const t0=Date.now();
+    const rs=await fetchT(su,{headers:R0.headers},SEG_TIMEOUT);
+    const b=new Uint8Array(await rs.arrayBuffer());
+    const vv=validateSegment(b);
+    L.push('seg HTTP '+rs.status+' in '+(Date.now()-t0)+'ms size '+b.length+' valid '+(vv.ok?'SI':'NO'));
+    if (b[0]===0x47) L.push('codec '+tsParseVideoCodec(b.slice(0,131072)));
+    L.push('adapt: '+adaptLine(slug,source));
+    return L;
+  } catch (e) { return L.concat(['ERR '+(e&&e.message)]); }
+}
+async function checkseg(u) {
+  const all=u.searchParams.get('all')==='1';
+  const source=u.searchParams.get('s')||'ntv';
+  const ch=u.searchParams.get('ch')||'869';
+  const L=['=== CHECK SEG ===',''];
+  if (all) {
+    const res=await Promise.all(['ntv','vavoo','daddy'].map(async s => {
+      try { return await checksegOne(s,ch); } catch(e){ return ['--- '+s+' ---','ERR']; } }));
+    for (const part of res) L.push(...part,'');
+    return R(L.join('\n'),200,TXT());
+  }
+  L.push(...(await checksegOne(source,ch)),'');
+  return R(L.join('\n'),200,TXT());
+}
+async function warm() { const t0=Date.now();
+  let ok=0,err=0;
+  for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
+    await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
+  const ntvList=CHANNELS.filter(c=>c.ntv);
+  for (let i=0;i<ntvList.length;i+=8)
+    await Promise.all(ntvList.slice(i,i+8).map(async c => { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }));
+  const vvList=CHANNELS.filter(c=>c.vavoo||c.vid6||c.vid7);
+  for (let i=0;i<vvList.length;i+=4)
+    await Promise.all(vvList.slice(i,i+4).map(async c => { try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);ok++}catch(e){err++} }));
+  try{await ensureVavooMap()}catch(e){}
+  const msg='WARM ok='+ok+' err='+err+' ('+(Date.now()-t0)+'ms)';
+  log(msg); return R(msg,200,TXT());
+}
+async function probe(u) {
+  const q=u.searchParams.get('ch')||'';
+  const c=findCh(q);
+  if (!c) return 'canale non mappato\n\n'+elencoCanali();
+  const L=['PROBE '+c.name,''];
+  for (const pv of ['ntv','vavoo','daddy']) {
+    L.push(pv+': '+adaptLine(c.slug,pv));
+    const s=servedSeq.get(c.slug+'|'+pv);
+    if (s) L.push('   seq '+s.seq+' ('+Math.round((Date.now()-s.t)/1000)+'s fa)');
+    const st=plState.get(c.slug+'|'+pv);
+    if (st) L.push('   plState lastSeq '+st.lastSeq+' clampAt '+(st.clampAt?Math.round((Date.now()-st.clampAt)/1000)+'s fa':'no'));
+  }
+  L.push('');
+  for (const pv of ['ntv','vavoo','daddy']) {
+    const has=pv==='ntv'?!!c.ntv:pv==='daddy'?!!c.daddy:!!(c.vavoo||c.vid6||c.vid7);
+    if (!has) continue;
+    try { const R0=await resolveForDiag(pv,c);
+      L.push(pv.toUpperCase()+': '+(R0?'OK':'null'));
+      if (R0) L.push('   '+R0.url);
+    } catch(e){ L.push(pv.toUpperCase()+': ERR '+e.message); }
+  }
+  L.push('','/why?ch='+c.slug);
+  return L.join('\n'); }
+const vmap = async () => { const m=await ensureVavooMap(true);
+  return m?'VMAP: '+m.size+' ('+vavooMap.src+')':'VMAP: nessuna'; };
+async function diag(u) {
+  const q=u.searchParams.get('ch')||'sky-sport-24';
+  const c=findCh(q);
+  if (!c) return 'Canale non trovato';
+  const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
+    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
+    'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
+  const tryP=async(label,prov) => {
+    try {
+      const R0=await resolveForDiag(prov,c);
+      if (!R0) throw new Error('non risolto');
+      const r=await fetchPlaylistSmart(R0.url,R0.headers,8000);
+      if (!r.ok) throw new Error('HTTP '+r.status);
+      const txt=await r.text();
+      const p=parseMediaPl(txt);
+      L.push('-- '+label+' --');
+      if (p.isMaster) {
+        const v=masterCodecVerdict(txt);
+        L.push('   master avc '+v.avc+' hevc '+v.hevc);
+      } else {
+        const durs=p.segs.map(s=>s.dur||p.upTarget);
+        noteSegDur(c.slug,prov,durs);
+        const plan=pickWindow(durs,prov,c.slug,0,false);
+        L.push('   '+p.segs.length+' seg | target '+p.upTarget+'s | PUBBLICO '+plan.count+' = '+plan.sum.toFixed(1)+'s');
+        const out=rewriteMediaPl(txt,R0.url,{P:'https://x',ch:c.slug,prov,stateKey:c.slug+'|'+prov});
+        L.push('   DISCONT in output: '+(out.indexOf('#EXT-X-DISCONTINUITY')>=0?'SI':'no'));
+      }
+      L.push('   adapt: '+adaptLine(c.slug,prov));
+    } catch(e){ L.push('-- '+label+' --','   ERR '+(e&&e.message)); }
+    L.push('');
+  };
+  if (c.vavoo||c.vid6||c.vid7) await tryP('VAVOO','vavoo');
+  if (c.ntv) await tryP('NTV','ntv');
+  if (c.daddy) await tryP('DADDY','daddy');
+  L.push('/why?ch='+c.slug+' | /probe?ch='+c.slug);
+  return L.join('\n'); }
+function debug() {
+  const now=Date.now();
+  const sf=[];
+  for (const [k,arr] of segFails) { const l=arr.filter(t=>now-t<SEGFAIL_TTL); if (l.length) sf.push(k+'='+l.length); }
+  const cds=[]; for (const [k,u] of cbCooldown) if (u>now) cds.push(k);
+  const h265=Array.from(h265Memo.entries()).filter(([,e])=>e.bad&&now-e.t<H265_TTL).map(([k])=>k);
+  const fz=Array.from(freezeDetected.entries()).filter(([,t])=>now-t<FREEZE_TTL).map(([k])=>k);
+  const est=[];
+  for (const [k,a] of chAdapt) {
+    if (now-a.t>15*60*1000) continue;
+    const d=(a.segDur&&a.lastCount)?(a.segDur*a.lastCount).toFixed(1)+'s':'n/d';
+    est.push(k+' ~'+d+' ('+a.lastCount+'seg lat '+(a.segLat?Math.round(a.segLat)+'ms':'?')+')');
+  }
+  const dch=Array.from(daddyCache.entries()).filter(([,e])=>Date.now()<e.exp).map(([k,e])=>k);
+  return [VER,
+    'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+    'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
+    'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
+    'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
+    'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
+    'DELAY: '+(est.sort().join(' | ')||'nessuna'),
+    'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
+    'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'SEQ: '+servedSeqManual(),
+    'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
+    'live='+reqStats.live+' seg='+reqStats.seg,
+    'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
+  ].join('\n'); }
+function uso(P) { return [VER,'',
+    '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
+    '  /live?ch=<slug>&strict264=1  forza H264',
+    '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
+    '  /why?ch=<slug>             tempi playlist e segmento + validazione',
+    '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
+    '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
+    '  /debug                     contatori completi',
+    '',
+    'v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy, fetchD',
+    '  blocca anche sul budget totale), player dello stesso provider morto',
+    '  saltati, catena di fallback solo con marker reali; v10.53: fallback',
+    '  profilo fetch() sul 403 del player, master in chiaro (const SRC);',
+    '  v10.52: watch.php -> 7 player (provider che ruotano), header',
+    '  da navigazione per le pagine, budget subrequest, blob ads rimosso;',
+    '  /grep e /rawu?off= per diag.',''].join('\n'); }
+
+// --- HELPERS ---------------------------------------------------------------
+function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
+function HLS_NO_CACHE() {
+  return { 'content-type':'application/vnd.apple.mpegurl',
+    'cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0',...CORS() };
+}
+function CORS() { return {
+  'access-control-allow-origin':'*',
+  'access-control-allow-methods':'GET, HEAD, OPTIONS',
+  'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept, Accept-Language',
+  'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges'
+}; }
+function R(body,status,headers) {
+  const h=Object.assign({'content-type':'text/plain; charset=utf-8'},headers||{});
+  if (status===302) delete h['content-type'];
+  return new Response(body,{status:status||200,headers:h});
+}
+async function rawu(u,env) {
+  const t=u.searchParams.get('u');
+  if (!t) return R('uso: /rawu?u=<url>',200,TXT());
+  if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  if (!hostAllowed(t)) return R('host non consentito',403,TXT());
+  const h=getBrowserHeaders(u.searchParams.get('ref')||'https://thedaddy.li/','rawu');
+  if (u.searchParams.get('o')) h['Origin']=u.searchParams.get('o');
+  let r; try {
+    r=/\.m3u8(\?|$)/i.test(t)?await fetchPlaylistSmart(t,h,12000)
+      :await fetchT(t,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},12000);
+  } catch(e){ return R('ERR: '+(e&&e.message),200,TXT()); }
+  let body=''; try{body=await r.text()}catch(e){body='(no body)'}
+  const p=/\.m3u8(\?|$)/i.test(t)?parseMediaPl(body):null;
+  const head=p?('SEQ '+p.upSeq+' | segs '+p.segs.length+'\n\n'):'';
+  const off=Math.max(0,parseInt(u.searchParams.get('off')||'0',10)||0);
+  const lim=Math.min(20000,Math.max(100,parseInt(u.searchParams.get('l')||'3000',10)||3000));
+  return R('status '+r.status+' | len '+body.length+' | offset '+off+'\n'+head+body.slice(off,off+lim),200,TXT());
+}
+// v10.50: /grep?u=<url>&pat=<regex>&ref=&o=&n= : cerca pattern nel corpo della
+// pagina e restituisce i match con contesto (indispensabile per le pagine DLHD)
+async function grepEp(u,env) {
+  if (!diagOk(u,env)) return R('token richiesto',200,TXT());
+  const t=u.searchParams.get('u');
+  const pat=u.searchParams.get('pat')||'';
+  if (!t||!pat) return R('uso: /grep?u=<url>&pat=<regex>&ref=<referer>',200,TXT());
+  if (!hostAllowed(t)) return R('host non consentito',403,TXT());
+  const h=getBrowserHeaders(u.searchParams.get('ref')||'https://thedaddy.pk/','grep');
+  if (u.searchParams.get('o')) h['Origin']=u.searchParams.get('o');
+  let body; try {
+    const r=await fetchT(t,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},15000);
+    if (!r.ok) return R('status '+r.status,200,TXT());
+    body=await r.text();
+  } catch(e){ return R('ERR: '+(e&&e.message),200,TXT()); }
+  if (u.searchParams.get('strip')!=='0') body=dlhdCleanHtml(body);
+  let re; try { re=new RegExp(pat,'gi'); } catch(e){ return R('regex non valida',200,TXT()); }
+  const nMax=Math.min(60,Math.max(1,parseInt(u.searchParams.get('n')||'20',10)||20));
+  const outL=[]; let m; let n=0;
+  while ((m=re.exec(body))!==null && n<nMax) {
+    const at=m.index;
+    outL.push('@'+at+': '+body.slice(Math.max(0,at-50),at+180).replace(/\s+/g,' '));
+    n++; if (!m[0].length) re.lastIndex++;
+  }
+  return R('len '+body.length+' | match '+outL.length+'\n\n'+outL.join('\n\n'),200,TXT());
+}
+async function fetchT(url,opt,ms) {
+  const o=Object.assign({},opt||{});
+  if (ms&&typeof AbortController!=='undefined') {
+    const ac=new AbortController();
+    const t=setTimeout(()=>{try{ac.abort()}catch(e){}},ms);
+    o.signal=ac.signal;
+    try { return await fetch(url,o); } finally { clearTimeout(t); }
+  }
+  return fetch(url,o); }
