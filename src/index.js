@@ -1675,7 +1675,6 @@ async function rewriteMediaPl(text, baseUrl, u, env, ctx, slug) {
   return out.join('\n');
 }
 
-async function emitPlaylist(url, headers, u, env, ctx, slug) {
   const t0 = Date.now();
   try {
     const r = await fetchT(url, { headers: headers || getBrowserHeaders() }, 8000);
@@ -2094,15 +2093,6 @@ async function fetchT(url, opts, timeout) {
 }
 
 // ─── Router ─────────────────────────────────────────────────────────────
-
-export default {
-  async fetch(request, env, ctx) {
-    const u = new URL(request.url);
-    const path = u.pathname;
-
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS() });
-    }
 
     switch (path) {
       case '/live': return await live(u, env, ctx);
