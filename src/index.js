@@ -1538,16 +1538,20 @@ const vavooHeaders = extra => Object.assign({
   'Origin':'https://vavoo.to','Referer':'https://vavoo.to/' },extra||{});
 async function vavooResolveId(base,id) {
   const play=base+'/live/play/'+id;
+  // Metodo 1: /live/resolve (GET)
   try {
     const r=await fetchT(base+'/live/resolve?url='+encodeURIComponent(play),{headers:getBrowserHeaders(base+'/',base)},3000);
     if (r.ok) { const j=await r.json().catch(()=>null); if (j&&j.url) return j.url; }
   } catch (e) {}
-  try {
-    const r=await fetchT(base+'/mediahubmx-resolve.json',{method:'POST',
-      headers:vavooHeaders({'Content-Type':'application/json','Origin':base,'Referer':base+'/'}),
-      body:JSON.stringify({language:'de',region:'DE',url:play,clientVersion:'3.0.2'})},3000);
-    if (r.ok) { const j=await r.json().catch(()=>null); if (j&&j.url) return j.url; }
-  } catch (e) {}
+  // Metodo 2: /mediahubmx-resolve.json (POST) — prova IT poi DE
+  for (const lr of [{language:'it',region:'IT'},{language:'de',region:'DE'}]) {
+    try {
+      const r=await fetchT(base+'/mediahubmx-resolve.json',{method:'POST',
+        headers:vavooHeaders({'Content-Type':'application/json','Origin':base,'Referer':base+'/'}),
+        body:JSON.stringify({language:lr.language,region:lr.region,url:play,clientVersion:'3.0.2'})},3000);
+      if (r.ok) { const j=await r.json().catch(()=>null); if (j&&j.url) return j.url; }
+    } catch (e) {}
+  }
   return null; }
 async function vavooLiveFind(base,query) {
   try {
@@ -1584,7 +1588,10 @@ function vavooFixIpUrl(u) { const s=String(u||'');
 function noteVavooGoodHost(u) {}
 function noteVavooHostResult(ok) {}
 async function tryVavooId(id) {
-  for (const base of VAVOO_MIRRORS.slice(0,2)) {
+  // v10.60: 5 mirror invece di 2, con guardia sul budget subrequest
+  for (const base of VAVOO_MIRRORS.slice(0,5)) {
+    if (!subFree(3)) break;
+    subSpend(2);
     try { const u=await vavooResolveId(base,id); if (u) return u; } catch (e) {}
   }
   return null; }
@@ -2418,6 +2425,7 @@ async function checkseg(u) {
   return R(L.join('\n'),200,TXT());
 }
 async function warm() { const t0=Date.now();
+  SUB_BUDGET=45; DADDY_FETCHES=0;  // v10.60: reset (in scheduled() non lo fa il fetch handler)
   let ok=0,err=0;
   for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
     await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
