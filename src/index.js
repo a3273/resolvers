@@ -1,87 +1,27 @@
 // ============================================================================
-// TVNOW-CF v10.54 - DADDY: BUDGET REALE + DEDUPE PROVIDER
+// TVNOW-CF v10.55 - FIX NTV ORIGIN/TOKEN + DADDY PLAYER HUNTER + BODY-ONLY PARSING
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.54 - Test live v10.53: i 3 fix funzionano (player raggiunto col
-//    profilo fetch, master "const SRC" estratto), ma la catena di fallback
-//    su 3 player che puntano allo stesso edge morto (dembed.st ->
-//    edge.wedd48c.top 403) ha esaurito i subrequest VERI di Cloudflare
-//    ("Too many subrequests", limite 50/invocazione): SUB_BUDGET partiva a
-//    60 (sopra il limite), fetchD contava solo i fetch daddy (38) e il warm
-//    concorrente aggiunge fetch fuori dal contatore. Fix: SUB_BUDGET 45,
-//    DADDY_FETCH_MAX 30, fetchD blocca anche con SUB_BUDGET basso; i player
-//    dello stesso provider morto vengono saltati (memo per resolve); la
-//    catena di fallback sui player premiumtv parte solo se la pagina
-//    contiene marker di catena (data-config/_econfig/loadStreamUrl).
-//
-// v10.53 - Test live v10.52 (1 dic): l'enumerazione dei player funziona
-//    (watch.php 200, 7 data-url, iframe estratti), ma: (1) dembed.st/
-//    premiumtv/daddy.php risponde 403 col profilo NAVIGAZIONE e 200 col
-//    profilo fetch() (verificato via /rawu con e senza Referer: il gate non
-//    e' il referer); (2) la pagina player dembed contiene const SRC =
-//    "https://...m3u8" IN CHIARO che extractMasterFromPlayer (solo base64)
-//    non vedeva; (3) se il master trovato e' morto (edge.wedd48c.top 403
-//    anche oggi, con e senza token) si proseguiva senza provare la catena.
-//    Fix: retry col profilo fetch() quando il player da' 403; SRC/quoted
-//    m3u8 in chiaro in extractMasterFromPlayer; se il master non verifica
-//    -> dlhdChain sulla pagina player prima di passare oltre.
-//
-// v10.52 - Test live v10.51: la catena 3-hop trova l'iframe del player
-//    (romponalis.st) ma il player risponde 403 "This content is not available
-//    on your domain" (gate sul dominio, non aggirabile da solo il Referer);
-//    newkso 403 (Cloudflare); ksohls 530; edge.wedd48c 403; waterera giu'
-//    (502 anche dal proxy NTV); wideiptv/livelive24 irraggiungibili dal
-//    Worker. I 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano.
-//    Fix: daddyPlayersResolve: watch.php -> data-url (7 player) -> per ognuno
-//    l'estrattore giusto (3-hop atob per premiumtv/romponalis, catena
-//    completa per gli altri), header da NAVIGAZIONE browser per le pagine
-//    (Sec-Fetch-Dest iframe, Sec-Fetch-Mode navigate, Accept html, no Origin)
-//    invece del profilo fetch() (che i WAF riconoscono e bloccano).
-//
-// v10.51 - Test live v10.50: il flusso JWT newkso riceve 403 "Attention
-//    Required" (newkso.ru e' dietro Cloudflare e blocca l'uscita dei Worker).
-//    Fix: nuovo flusso 3-hop da masqueradarr/d-combine (nov 2026): pagina
-//    stream sul mirror -> iframe premiumtv/daddy<n>.php su player che ruota
-//    (romponalis.st, 403 senza Referer del mirror) -> blob base64 che
-//    decodifica in m3u8 firmato (?md5=...&expires=...) -> master col
-//    Referer dell'origine del player. 4-7 fetch; newkso resta come 2o
-//    tentativo; whitelist + romponalis.st.
-//
-// v10.50 - Test live 30 nov: la catena v10.49 moriva per "Too many
-//    subrequests" (limite Cloudflare 50/invocazione: 3 basi x 2 pagine x 8
-//    strategie x iframe annidati). Inoltre le pagine embed/player sono
-//    ingombrate dal blob pubblicitario Adcash (~660KB,
-//    window['ZpQw9XkLmN8c3vR3']: solo ads, NON contiene lo stream).
-//    Fix: (1) budget fetch esplicito per la catena daddy; (2) nuovo flusso
-//    DIRETTO senza parsing delle pagine: JWT da newkso.ru/premiumtv/
-//    daddyhd.php?id= -> server_lookup -> playlist mono (server_key +
-//    pattern proxy/hls su domini noti); (3) blob ads rimosso prima del
-//    parsing; (4) /rawu con offset e nuovo /grep (regex con contesto) per
-//    la diagnostica delle pagine; (5) whitelist estesa ai domini stream
-//    DLHD attuali (newkso.ru, hitsplay.fun, dvalna.ru, ecc).
-//
-// v10.49 - Daddy: catena DLHD completa su thedaddy.pk (embed/stream-<id>.php ->
-//    iframe thatframe -> estrattori multipli: m3u8 diretta, data-config JSON,
-//    window._econfig (base64 4 parti riordino [2,0,3,1]), script XOR con
-//    token loadStreamUrl, const SRC/EDGE/CHANNEL con playlist-token, atob
-//    /three/secure/, flusso server_lookup -> iosplayer mono.m3u8 con referer
-//    ilovetoplay.xyz). Il vecchio watch.php con regex semplice non poteva
-//    funzionare: le pagine embed DLHD non contengono l'm3u8 in chiaro.
-//    Edge relay edge.wedd48c.top/premium<id> resta come fallback (403 oggi).
-//    Header referer/origin per famiglia memorizzati in daddyCache.
-//
-// v10.48 - Daddy usa watch.php?id=<id> su thedaddy.li/thedaddy.pk/dlive.sx.
-//    L'edge relay edge.wedd48c.top/premium<id>/index.m3u8 e' 403, ma il sito
-//    sorgente thedaddy.li funziona con pattern watch.php -> iframe -> m3u8.
-//    daddyResolveWatch() parsa l'HTML, estrae iframe, cerca m3u8 nel JS.
-//    Fix errore "stanza DADDY KO: daddy: null" del 403 di edge.wedd48c.top.
-//
-// EREDITA DA v10.47: multi-sorgente edge relay.
-// EREDITA DA v10.46: ProviderRoom (stanza esclusiva), awaitFirst RIMOSSO,
-//    STALE_FACTOR 4, runway 0, SWR 2s, CB cooldown 3s, FREEZE_TTL 20s.
-// EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
+// v10.55 - Fix mirati dopo test live:
+//    NTV: (1) getBrowserHeaders ora genera Origin pulito via URL.origin (prima
+//    copiava il path dell'URL referer, causando 403 sul chunk server per i
+//    canali chain=cast); (2) ntvExpOf decodifica il JWT del token per estrarre
+//    ts reale e calcolare scadenza (prima il fallback now+3600 teneva vivo un
+//    token morto per 45min); (3) ntvPlaylist forza referer live.tvnow247.today
+//    quando il referer e' waterera.net (chain cast morta); (4) fetchUpstreamPl
+//    serve stale solo se <2.5s (prima nascondeva il 403 da token scaduto).
+//    DADDY: (5) daddyPlayersResolve riscritto: enumerazione corretta dei 7
+//    player da data-url (non piu' URL ibridi), dedupe per URL reale (non per
+//    origin), ordine Player 4->3->5->6->7, daddyGoodPath memorizza il player
+//    funzionante per risparmiare budget; (6) dlhdCleanHtml analizza solo il
+//    <body> (i 650KB di ads nel <head> non contengono il player); (7) warm()
+//    non risolve piu' daddy (la catena costa 5-15 fetch per id); (8) auto-warm
+//    in /live ridotto a warmNext(2,30); (9) tsParseVideoCodec scansiona 350
+//    pacchetti (era 140, non trovava la PMT su stream ad alto bitrate);
+//    (10) server_lookup.php rimosso (404 su dembed.st); (11) prefN per
+//    forzare il player Daddy con ?pl=N; (12) matchora.to in whitelist.
 // ============================================================================
-let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.54: 45 sotto il limite reale CF di 50
+let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;
 const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); } catch (e) {} };
@@ -159,21 +99,21 @@ const EXTRA_SEGS_MAX = 1;
 const BACKOFF_FAIL_MIN = 1;
 const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
-const SEG_TIMEOUT = 10000;  // v10.43: era 6s
+const SEG_TIMEOUT = 10000;
 const SEG_BUFFER_MAX = 8 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
-const STALE_FACTOR = 4;  // v10.46: era 6. Freeze detection piu' veloce, meno stalli
+const STALE_FACTOR = 4;
 const MAX_BUFFER_SECS = 30;
 const SEG_CACHE_TTL = 120;
 const SEG_API_TTL = 120;
 const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
-const PLAYLIST_FRESH_MS = 1200;  // v10.46: era 1500. Bilanciato per SWR e upstream
+const PLAYLIST_FRESH_MS = 1200;
 const PL_BUST_MS = 1000;
-const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
-const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s. Riprende piu' in fretta
+const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;
+const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;
 const CB_HARD_THRESHOLD = 3;
 const CB_HARD_BLOCK_MS = 5*60*1000;
 const CB_HARD_WIN_MS = 5*60*1000;
@@ -181,24 +121,26 @@ const CB_PERM_THRESHOLD = 99;
 const CB_PERM_BLOCK_MS = 30*60*1000;
 const CB_PERM_WIN_MS = 30*60*1000;
 const NTV_REFRESH_MARGIN = 900, VAVOO_URL_TTL = 120*1000;
+// v10.55: token NTV e' un JWT con ts (emissione ms), non ha piu' ?e=<epoch>.
+// La vita reale e' legata all'egressId (IP del Worker): stima 240s.
+const NTV_TOKEN_TTL = 240;
+const NTV_MIN_MARGIN = 45;
 const DADDY_TTL = 10*60*1000, VAVOO_HEALTH_TTL = 15*60*1000, VAVOO_MAP_TTL = 8*3600*1000;
 const MAX_TOKEN_CACHE = 80, MAX_DADDY_CACHE = 150;
 const MAX_PLFETCH = 200;
 const MAX_PLCACHE = 100;
 const MAX_CHADAPT = 60;
 const ADAPT_TTL_NEW = 10*60*1000;
-const CLEANUP_INTERVAL_MS = 20*1000;  // v10.42: era 30s
-const CLEANUP_THROTTLE_LIVE_MS = 60*1000;  // v10.42: era 90s
+const CLEANUP_INTERVAL_MS = 20*1000;
+const CLEANUP_THROTTLE_LIVE_MS = 60*1000;
 const ZOMBIE_TIMEOUT_MS = 90*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
-const AUTO_WARM_INTERVAL_MS = 3*60*1000;  // v10.42: auto-warm
+const AUTO_WARM_INTERVAL_MS = 3*60*1000;
 let lastAutoWarm = 0;
-const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
-const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
+const PROV_TIMEOUT_MS = 20000;
+const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.54';
-// v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
-//    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
+const VER = 'TVNOW-CF v10.55';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -212,24 +154,23 @@ const DADDY_WATCH_BASES = [
 ];
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
-const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
+const DADDY_WATCH_TTL = 3 * 60 * 1000;
 const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
-// v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
-const DADDY_FETCH_MAX = 30;  // v10.54: il warm e gli altri provider consumano il resto dei 50 subrequest CF
+const DADDY_FETCH_MAX = 30;
 const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
 const DADDY_JWT_REF = 'https://dlstreams.top/';
 const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
 const DADDY_STREAM_REF = 'https://www.newkso.ru/';
 const DADDY_STREAM_DOMAINS = ['newkso.ru', 'enviromentalanimal.horse', 'soyspace.cyou'];
 const DADDY_KNOWN_SERVERS = ['ddy6', 'zeko', 'wind', 'dokko1', 'nfs', 'wiki', 'x4'];
-const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
-const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
-// PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
+const daddyEdgeWorking = new Map();
+const FREEZE_TTL = 20 * 1000;
 const PROV_CFG = {
   ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
 };
+// v10.55: matchora.to aggiunto per Player 4
 const HOST_WHITELIST = [
   'cfbu247.sbs','tvnow247.today',
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
@@ -238,6 +179,7 @@ const HOST_WHITELIST = [
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'iosplayer.ru','ilovetoplay.xyz',
   'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','wideiptv.top','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
+  'matchora.to',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
 ];
@@ -367,7 +309,7 @@ function noteSegDur(slug,prov,durs) {
 function noteSegLatency(slug,prov,ms) {
   if (!slug||!prov||!(ms>=0)) return;
   const a = getAdapt(slug,prov);
-  if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) { return; }
+  if (a.latN>=3 && a.segLat>0 && ms > a.segLat*3) return;
   a.segLat = a.segLat ? (a.segLat*0.6+ms*0.4) : ms;
   a.latN++; a.t = Date.now();
 }
@@ -393,9 +335,7 @@ function decayAdapt() {
   const now = Date.now();
   for (const [k,a] of chAdapt) {
     if (now-a.t>ADAPT_TTL) { chAdapt.delete(k); continue; }
-    if (a.extraSegs>0 && a.lastBad && now-a.lastBad>CLEAN_DECAY_MS) {
-      a.extraSegs--; a.lastBad=now;
-    }
+    if (a.extraSegs>0 && a.lastBad && now-a.lastBad>CLEAN_DECAY_MS) { a.extraSegs--; a.lastBad=now; }
   }
 }
 function adaptLine(slug,prov) {
@@ -471,13 +411,9 @@ const countReq = k => {
 // --- CIRCUIT BREAKER -------------------------------------------------------
 const cbKey = (slug,prov) => (slug||'_')+'|'+(prov||'_');
 
-// --- PROVIDER ROOM (v10.46) -----------------------------------------------
-// Ogni provider esplicito ha la sua "stanza" isolata. Quando l'utente attiva
-// una stanza (es. /daddy), le altre stanze per lo stesso canale vengono
-// disattivate. Niente piu' cascade vavoo che ruba il posto a daddy/ntv.
-const PROVIDER_ROOM_TTL = 10 * 60 * 1000;  // stanza vive 10 min dopo ultimo uso
-const providerRooms = new Map();  // key: slug|prov -> { t, active, fails }
-
+// --- PROVIDER ROOM ---------------------------------------------------------
+const PROVIDER_ROOM_TTL = 10 * 60 * 1000;
+const providerRooms = new Map();
 function roomKey(slug, prov) { return (slug||'_')+'|'+(prov||'_'); }
 function getRoom(slug, prov) {
   if (!slug || !prov) return null;
@@ -487,29 +423,21 @@ function getRoom(slug, prov) {
   return r;
 }
 function activateRoom(slug, prov) {
-  // Attiva stanza per questo provider, disattiva altre per stesso slug.
-  // Reset CB/freeze/segFails per il provider attivo (cosi' parte pulito).
   const now = Date.now();
   const prefix = slug + '|';
-  // Crea la stanza se non esiste (getRoom la crea)
   getRoom(slug, prov);
   for (const [k, r] of providerRooms) {
     if (k.indexOf(prefix) === 0) {
-      if (k === roomKey(slug, prov)) {
-        r.active = true; r.t = now; r.fails = 0;
-      } else {
-        r.active = false;  // disattiva altre stanze per questo slug
-      }
+      if (k === roomKey(slug, prov)) { r.active = true; r.t = now; r.fails = 0; }
+      else { r.active = false; }
     }
   }
-  // Pulisci stato del provider attivo
   const k = cbKey(slug, prov);
   cbCooldown.delete(k); cbFails.delete(k);
   cbHardBlock.delete(k); cbHardTrips.delete(k);
   cbPermBlock.delete(k); cbPermTrips.delete(k);
   skipUntil.delete(k); clearSegFails(slug, prov);
   freezeDetected.delete(slug + '|' + prov);
-  // Invalida lastWin per altri provider stesso slug (cosi' non serve cache cross)
   for (const [wk, wv] of lastWin) {
     if (wk.indexOf(slug + '|') === 0 && wv.prov !== prov) lastWin.delete(wk);
   }
@@ -625,7 +553,7 @@ function cleanupStaleState(force) {
   for (const [k,t] of noBustHosts) if (now-t>NO_BUST_TTL) noBustHosts.delete(k);
   for (const [k,e] of lagMemo) if (now-e.t>2*LAG_TTL_MS) lagMemo.delete(k);
   for (const [k,e] of h265Memo) if (now-e.t>2*H265_TTL) h265Memo.delete(k);
-  for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);  // v10.44: 8s  // v10.42: 10s
+  for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);
   for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
   for (const [k,t] of freezeDetected) if (now-t>FREEZE_TTL) freezeDetected.delete(k);
   for (const [k,e] of byteSamples) if (now-e.t>15*60*1000) byteSamples.delete(k);
@@ -644,9 +572,7 @@ function cleanupStaleState(force) {
   for (const [k,t] of skipUntil) if (now>t) skipUntil.delete(k);
   for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);
   for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
-  // v10.46: cleanup providerRooms
   for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
-  // v10.47: cleanup daddyEdgeWorking
   for (const [k,t] of daddyEdgeWorking) if (now-t>DADDY_WORKING_TTL) daddyEdgeWorking.delete(k);
   if (plCache.size>MAX_PLCACHE) {
     const ks=Array.from(plCache.keys()).sort((a,b)=>plCache.get(a).t-plCache.get(b).t);
@@ -723,10 +649,7 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
   const now=Date.now(); const st=upFresh.get(key);
   if (!st || upSeq!==st.seq) {
     upFresh.set(key,{seq:upSeq,t:now});
-    if (freezeDetected.has(key)) {
-      freezeDetected.delete(key);
-      segStat.freezeRecover++;
-    }
+    if (freezeDetected.has(key)) { freezeDetected.delete(key); segStat.freezeRecover++; }
     return;
   }
   const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
@@ -734,7 +657,6 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
     invalidatePlCacheForLoop(slug,prov);
-    // v10.42: invalida anche lastWin per questo provider, cosi' il SWR non serve cache stale
     for (const [wk,wv] of lastWin) { if (wv.prov===prov && wk.indexOf(slug+'|')===0) lastWin.delete(wk); }
     segStat.loopDetect++;
     throw new Error(prov+' FREEZE '+Math.round((now-st.t)/1000)+'s');
@@ -744,9 +666,10 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
 // --- H265 ------------------------------------------------------------------
 const h265Bad = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<H265_TTL&&e.bad); };
 const noteH265 = (key,bad) => { if (key) h265Memo.set(key,{bad:!!bad,t:Date.now()}); };
+// v10.55: scansiona 350 pacchetti (era 140) per trovare la PMT su stream ad alto bitrate
 function tsParseVideoCodec(b) {
   try {
-    const nPkts=Math.min(Math.floor(b.length/188),140);
+    const nPkts=Math.min(Math.floor(b.length/188),350);
     const pmtPids=new Set();
     let has={h264:false,h265:false,audio:false};
     const sections=[];
@@ -859,6 +782,7 @@ async function fetchPlaylistSmart(url,headers,timeoutMs) {
     else return r; }
   return await fetchT(url,Object.assign({headers},CF_NO_CACHE_PL()),timeoutMs);
 }
+// v10.55: stale solo se <2.5s (prima mascherava il 403 da token scaduto)
 function fetchUpstreamPl(key,url,headers,timeoutMs) {
   const now=Date.now();
   const e=plFetchCache.get(key);
@@ -874,9 +798,8 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
   return p.then(txt => { plFetchCache.set(key,{t:Date.now(),txt,inflight:null}); return txt; })
     .catch(err => {
       plFetchCache.delete(key);
-      if (prevTxt) return prevTxt;
-      throw err;
-    }); }
+      if (prevTxt && Date.now() - now < 2500) return prevTxt;
+      throw err; }); }
 function withSegSingleFlight(key,fn) {
   const e=segInflight.get(key);
   if (e&&e.p&&!e.done&&Date.now()-e.t<25000) {
@@ -921,7 +844,6 @@ function stripHevc(url) {
   }
   return keep.length ? base+'?'+keep.join('&') : base;
 }
-// PATCH D: buffer unico, cache dal buffer, nessun clone/tee.
 async function fetchSegmentWithCache(target,h,range,opts) {
   const skipApi=opts&&opts.skipApiCache;
   const skipCf=opts&&opts.skipCfCache;
@@ -993,11 +915,6 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   if (published.length) {
     const first=published[0];
     const rest=published.slice(1);
-    // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
-    // (worker attendeva 2.5s il primo segmento prima di rispondere).
-    // Ora solo bg warm: la playlist torna subito al player, il primo segmento
-    // viene cachato in background. Player fa la prima richiesta /seg e nel
-    // frattempo la cache si sta riempiendo.
     try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
     for (const s of rest) {
       try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
@@ -1035,7 +952,11 @@ async function warmSeg(abs,ctx,force) {
       () => fetchSegmentWithCache(abs,h,null,{ch,prov,timeoutMs:SEG_TIMEOUT}));
   } catch (e) {}
 }
+```
 
+---
+
+```javascript
 // --- HEARTBEAT / WARM ------------------------------------------------------
 const HEARTBEAT_MS=5*60*1000;
 let lastHeartbeat=0;
@@ -1057,7 +978,6 @@ function warmNext(n,reserve) {
     const c=CHANNELS[(warmCursor+i)%CHANNELS.length];
     jobs.push((async () => {
       try { if (c.ntv) await ntvToken(c.ntv,c.slug); } catch (e) {}
-      try { if (c.daddy) await daddyResolve(c.daddy,c.slug); } catch (e) {}
       try { if (c.vavoo||c.vid6||c.vid7) await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7); } catch (e) {}
     })()); }
   warmCursor=(warmCursor+n2)%CHANNELS.length;
@@ -1075,13 +995,32 @@ async function preWarmProv(p,c) {
 
 // --- PROVIDER NTV ----------------------------------------------------------
 const NTV_API='https://chat.cfbu247.sbs/api/resolve-dlstream/';
+// v10.55: decodifica il JWT del token NTV per estrarre ts reale
+function ntvExpOf(m3u8, now) {
+  const tk = (String(m3u8).match(/[?&]token=([A-Za-z0-9_\-+/=]+)/) || [])[1];
+  if (tk) {
+    try {
+      const b = tk.replace(/-/g, '+').replace(/_/g, '/');
+      const j = JSON.parse(atob(b + '='.repeat((4 - b.length % 4) % 4)));
+      if (j && j.ts) {
+        const issued = j.ts > 1e12 ? j.ts / 1000 : j.ts;
+        return { exp: issued + NTV_TOKEN_TTL, egress: j.egressId || '', chain: j.chain || '' };
+      }
+    } catch (e) {}
+  }
+  const e = +(String(m3u8).match(/[?&]e=(\d+)/) || [])[1];
+  if (e) return { exp: e, egress: '', chain: '' };
+  return { exp: now + 120, egress: '', chain: '' };
+}
+// v10.55: margine dinamico basato sulla vita reale del token
 async function ntvToken(id,slug) {
-  const now=Date.now()/1000;
-  const c=tokenCache.get(id);
-  if (c&&c.exp-now>NTV_REFRESH_MARGIN) return c;
-  if (c && c.exp-now>0 && c.exp-now<60) {
-    bg(() => ntvTokenRefresh(id,slug).catch(()=>{}));
-    return c;
+  const now = Date.now() / 1000;
+  const c = tokenCache.get(id);
+  if (c) {
+    const life = Math.max(60, c.exp - (c.born || (c.exp - NTV_TOKEN_TTL)));
+    const margin = Math.max(NTV_MIN_MARGIN, Math.min(NTV_REFRESH_MARGIN, life * 0.3));
+    if (c.exp - now > margin) return c;
+    if (c.exp - now > 0) { bg(() => ntvTokenRefresh(id,slug).catch(()=>{})); return c; }
   }
   return ntvTokenRefresh(id,slug);
 }
@@ -1092,7 +1031,7 @@ async function ntvTokenRefresh(id,slug) {
     for (let i=0;i<ks.length-MAX_TOKEN_CACHE;i++) tokenCache.delete(ks[i]);
   }
   ntvStats.resolve++;
-  const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);  // v10.45: 10s
+  const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);
   if (r.status===401 || r.status===403 || r.status===429) {
     ntvStats.err++; throw new Error('ntv transient '+r.status);
   }
@@ -1100,48 +1039,52 @@ async function ntvTokenRefresh(id,slug) {
   const j=await r.json().catch(() => null);
   const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
   if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
-  let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
-  if (exp-now < 120) exp = now + 120;
-  const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
+  // v10.55: scadenza reale dal JWT, mai piu' fallback now+3600
+  const info = ntvExpOf(m3u8, now);
+  let exp = info.exp;
+  if (exp - now < 60) exp = now + 60;
+  const entry = { m3u8, exp, born: now, egress: info.egress, chain: info.chain,
+                  ref: (j && j.referer) || 'https://tvnow247.today/' };
   tokenCache.set(id,entry); cbClear(slug,'ntv');
   return entry;
 }
+// v10.55: forza referer live.tvnow247.today quando il referer e' waterera (chain cast morta)
 async function ntvPlaylist(id,slug) {
   let tk=await ntvToken(id,slug);
-  const H=() => getBrowserHeaders(tk.ref,(slug||'')+'|ntv');
+  let ref = tk.ref;
+  if (/waterera/i.test(ref)) ref = 'https://live.tvnow247.today/';
+  const H = () => getBrowserHeaders(ref,(slug||'')+'|ntv');
   let txt;
-  try { txt=await fetchUpstreamPl('ntv|'+id,tk.m3u8,H(),8000); }
-  catch (e) {
+  try {
+    txt=await fetchUpstreamPl('ntv|'+id,tk.m3u8,H(),8000);
+  } catch (e) {
     tokenCache.delete(id); ntvStats.refresh++;
-    tk=await ntvToken(id,slug);
-    txt=await fetchUpstreamPl('ntv|'+id+'|r',tk.m3u8,H(),8000);  // v10.45: 8s
+    plFetchCache.delete('ntv|'+id);
+    tk=await ntvTokenRefresh(id,slug);
+    txt=await fetchUpstreamPl('ntv|'+id+'|r'+Date.now(),tk.m3u8,H(),8000);
   }
-  return { txt, ref:tk.ref, base:tk.m3u8 };
+  return { txt, ref, base:tk.m3u8 };
 }
 
 // --- PROVIDER DADDY --------------------------------------------------------
-// v10.49: catena DLHD completa. Strategie in ordine:
-//  1) Catena pagina: {base}/embed/stream-<id>.php (poi watch.php) -> iframe
-//     thatframe -> estrattori: data-config JSON, const SRC/EDGE/CHANNEL con
-//     playlist-token, window._econfig, script XOR con loadStreamUrl/ticketUrl,
-//     atob /three/secure/, m3u8 in chiaro verificata, flusso
-//     premiumtv -> server_lookup.php -> iosplayer mono.m3u8 (referer
-//     ilovetoplay.xyz), iframe annidati (max 2 hop). Ogni URL candidata viene
-//     VERIFICATA (risponde #EXTM3U) prima di essere usata.
-//  2) Edge relay edge.wedd48c.top/premium<id>/index.m3u8 (fallback storico).
 const DADDY_WORKING_TTL = 5 * 60 * 1000;
-// v10.50: budget subrequest esplicito (Cloudflare: max 50 fetch/invocazione).
-// La catena v10.49 bruciava il budget con pagine shell e iframe pubblicitari.
+// v10.55: good-path tracking per risparmiare budget
+const DADDY_GOODPATH_TTL = 10 * 60 * 1000;
+const daddyGoodPath = new Map();
 function fetchD(url,opt,ms) {
-  // v10.54: blocca anche se il budget TOTALE dell'invocazione e' quasi esaurito
   if (DADDY_FETCHES >= DADDY_FETCH_MAX || SUB_BUDGET < 10) throw new Error('daddy: budget subrequest esaurito');
   DADDY_FETCHES++; SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
   return fetchT(url,opt,ms); }
-// v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
+// v10.55: analizza solo il <body> (i 650KB di ads nel <head> non contengono il player)
 function dlhdCleanHtml(html) {
-  return String(html)
-    .replace(/window\[['"][A-Za-z0-9]{8,24}['"]\]\s*=\s*['"][^'"]{500,}['"]/g, '')
-    .replace(/<script[^>]*>[^<]*aclib\.run[^<]*<\/script>/gi, ''); }
+  const s = String(html || '');
+  const bodyIdx = s.indexOf('<body');
+  const target = bodyIdx >= 0 ? s.slice(bodyIdx) : s;
+  return target
+    .replace(/<script[^>]*>[\s\S]*?aclib\.run[\s\S]*?<\/script>/gi, '')
+    .replace(/<script[^>]*>[\s\S]*?histats\.com[\s\S]*?<\/script>/gi, '')
+    .replace(/<script[^>]*>[\s\S]*?clever-core[\s\S]*?<\/script>/gi, '');
+}
 const dlhdOriginOf = u => { const m=String(u||'').match(/^https?:\/\/[^/]+/); return m?m[0]:''; };
 function dlhdAbsUrl(src,base) {
   if (src.startsWith('//')) return 'https:'+src;
@@ -1155,7 +1098,6 @@ function dlhdIframes(html) {
     const tag=m[0];
     const src=(tag.match(/src=["']([^"']+)["']/i)||[])[1];
     if (!src) continue;
-    // v10.50: filtra gli iframe pubblicitari (bruciano subrequest)
     if (/google|facebook|twitter|histats|doubleclick|adcash|aclib|googlesyndication|amazon-adsystem|criteo|outbrain|taboola|scorecard|adnxs|rubicon|pubmatic|openx|smartadserver|adservice|propellerads|adsterra|popads|zedo|recaptcha|\/ads\/|\bad\b/i.test(src)) continue;
     const fid=(tag.match(/id=["']([^"']+)["']/i)||[])[1]||'';
     const fcls=(tag.match(/class=["']([^"']+)["']/i)||[])[1]||'';
@@ -1165,8 +1107,6 @@ function dlhdIframes(html) {
     .concat(out.filter(f=>f.fid!=='thatframe'&&/video/i.test(f.fcls)),
             out.filter(f=>f.fid!=='thatframe'&&!/video/i.test(f.fcls)));
 }
-// econfig DLHD: base64 -> 4 parti, riordino [2,0,3,1], tolgo il 4o char di
-// ogni parte, di nuovo base64 -> JSON con stream_url / stream_url_nop2p
 function econfigDecode(b64) {
   try {
     let raw; try { raw=atob(b64); } catch(e) { return null; }
@@ -1186,7 +1126,6 @@ function econfigDecode(b64) {
     return null;
   } catch (e) { return null; }
 }
-// script offuscato: var _gr<N>=[num,...],_mzN=X,_mzN=Y -> chr(((n^X)-Y)&255)
 function xorDecodeScript(html) {
   const m=String(html).match(/var\s+\w+=\[([0-9,\s]+)\]\s*,\s*\w+=(\d+)\s*,\s*\w+=(\d+)/);
   if (!m) return null;
@@ -1218,11 +1157,11 @@ async function dlhdTokenMint(edge,channelSlug,ticket,embOrigin) {
   } catch (e) { return null; }
 }
 async function dlhdChain(html,pageUrl,id,depth) {
-  html=dlhdCleanHtml(html);  // v10.50: via il blob ads prima di tutto
+  html=dlhdCleanHtml(html);
   const embOrigin=dlhdOriginOf(pageUrl);
   const hp=() => getBrowserHeaders(pageUrl,(id||'')+'|daddy');
   const wref={ref:pageUrl,origin:embOrigin};
-  // 1) data-config JSON (sorgenti dichiarate)
+  // 1) data-config JSON
   const dc=String(html).match(/data-config=["']([^"']+)["']/);
   if (dc) {
     try {
@@ -1239,7 +1178,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
       }
     } catch (e) {}
   }
-  // 2) famiglia dembed: const SRC/EDGE/CHANNEL + token playlist-token
+  // 2) const SRC/EDGE/CHANNEL + token
   const src=String(html).match(/const\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/);
   const edge=String(html).match(/const\s+EDGE\s*=\s*["']([^"']+)["']/);
   const chan=String(html).match(/const\s+CHANNEL\s*=\s*["']([^"'\s]+)["']/);
@@ -1259,13 +1198,13 @@ async function dlhdChain(html,pageUrl,id,depth) {
       }
     } catch (e) {}
   }
-  // 3) window._econfig (base64 4 parti)
+  // 3) window._econfig
   const ec=String(html).match(/window\._econfig\s*=\s*["']([^"']+)["']/);
   if (ec) {
     const u=econfigDecode(ec[1]);
     if (u&&await dlhdVerify(u,hp())) return Object.assign({url:u},wref);
   }
-  // 4) script XOR -> loadStreamUrl/ticketUrl -> token nel path -> XOR bytes
+  // 4) script XOR
   const dec=xorDecodeScript(html);
   if (dec) {
     const link=dec.match(/loadStreamUrl\(\s*["']([^"']+)/)||dec.match(/"ticketUrl"\s*:\s*"([^"]+)/);
@@ -1286,7 +1225,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
       } catch (e) {}
     }
   }
-  // 5) daddy3: atob('...') -> m3u8 (three/secure)
+  // 5) atob
   const ab=String(html).match(/atob\(["']([A-Za-z0-9+/=]+)["']\)/);
   if (ab) {
     try {
@@ -1295,36 +1234,16 @@ async function dlhdChain(html,pageUrl,id,depth) {
         return Object.assign({url:u},wref);
     } catch (e) {}
   }
-  // 6) m3u8 in chiaro nell'HTML (max 2 candidate, sempre verificate)
+  // 6) m3u8 in chiaro
   let tried=0;
   for (const m of String(html).matchAll(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g)) {
     if (tried>=2) break;
     tried++;
     if (await dlhdVerify(m[0],hp())) return Object.assign({url:m[0]},wref);
   }
-  // 7) flusso premiumtv -> server_lookup.php -> iosplayer mono.m3u8
-  const frs=dlhdIframes(html);
-  for (const f of frs) {
-    const abs=dlhdAbsUrl(f.src,pageUrl);
-    if (/premiumtv/i.test(abs)) {
-      try {
-        const parent=abs.split('/premiumtv')[0];
-        const lr=await fetchD(parent+'/server_lookup.php?channel_id='+id,{headers:hp()},6000);
-        if (lr.ok) {
-          const j=await lr.json().catch(() => null);
-          const sk=j&&(j.server_key||j.key);
-          if (sk) {
-            const su='https://'+sk+'new.iosplayer.ru/'+sk+'/'+id+'/mono.m3u8';
-            const hi={ 'User-Agent':uaFor((id||'')+'|daddy'),'Accept':'*/*',
-              'Referer':IOSPLAYER_REF,'Origin':'https://ilovetoplay.xyz' };
-            if (await dlhdVerify(su,hi)) return {url:su,ref:IOSPLAYER_REF,origin:'https://ilovetoplay.xyz'};
-          }
-        }
-      } catch (e) {}
-    }
-  }
-  // 8) iframe annidati (max 2 hop)
+  // 7) iframe annidati (max 2 hop)
   if (depth>0) {
+    const frs=dlhdIframes(html);
     for (const f of frs.slice(0,3)) {
       const abs=dlhdAbsUrl(f.src,pageUrl);
       if (!/^https?:/i.test(abs)) continue;
@@ -1352,10 +1271,7 @@ async function daddyResolveWatch(id, slug) {
     }
   }
   return null; }
-
-// v10.51: blob base64 lungo che decodifica in m3u8 firmato (?md5=...&expires=...)
 function extractMasterFromPlayer(html) {
-  // v10.53: prima il chiaro (dembed.st: const SRC = "https://...m3u8"), poi base64
   const s0 = String(html);
   const srcM = s0.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i)
            || s0.match(/["'](https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)["']/i);
@@ -1368,83 +1284,116 @@ function extractMasterFromPlayer(html) {
   if (ab) { try { const u = atob(ab[1]); if (/^https?:\/\/\S+\.m3u8/i.test(u)) return u.trim(); } catch (e) {} }
   return null;
 }
-// v10.52: i 7 "PLAYER" di watch.php sono provider DIVERSI che ruotano entro
-// ore (verificato live 1 dic 2026: P1/P3/P7=dembed.st, P2=waterera.net,
-// P4=livelive24, P6=wideiptv, P5=morto). Enumerazione dai data-url reali,
-// poi per ognuno l'estrattore giusto: premiumtv (romponalis/dembed) -> 3-hop
-// atob; gli altri -> dlhdChain. Header da navigazione per le pagine.
-async function daddyPlayersResolve(id, slug) {
+// v10.55: Daddy Player Hunter - enumerazione corretta da data-url, dedupe per URL reale
+function daddyPlayerList(html, base, id) {
+  const out = [], seen = new Set();
+  for (const m of String(html).matchAll(/data-url=["']([^"']*?stream-\d+\.php)["']([^>]*)>/gi)) {
+    let url = m[1].trim();
+    const n = parseInt((m[2].match(/title=["']\s*PLAYER\s*(\d+)/i) || [])[1] || '0', 10);
+    if (url.startsWith('//')) url = 'https:' + url;
+    else if (url.startsWith('/')) url = base + url;
+    if (!/^https?:\/\//i.test(url)) continue;
+    const k = url.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ url, n: n || (out.length + 1), path: (url.match(/\/([a-z]+)\/stream-\d+\.php/i) || [])[1] || '' });
+  }
+  return out;
+}
+function daddyOrderPlayers(list, id, prefN) {
+  const g = daddyGoodPath.get(String(id));
+  const good = (g && Date.now() - g.t < DADDY_GOODPATH_TTL) ? g.path : '';
+  return list.slice().sort((a, b) => {
+    const w = x => (prefN && x.n === prefN ? -1000 : 0) + (good && x.path === good ? -500 : 0) + x.n;
+    return w(a) - w(b);
+  });
+}
+function daddyExpOf(url) {
+  const e = (String(url).match(/[?&](?:expires|e)=(\d+)/) || [])[1];
+  const now = Date.now();
+  return e ? Math.max(now + 30000, Math.min(+e * 1000 - 45000, now + DADDY_WATCH_TTL)) : now + DADDY_WATCH_TTL;
+}
+async function daddyPlayersResolve(id, slug, prefN) {
   const sk2 = (slug || '') + '|daddy';
-  const navRef = b => getNavHeaders(b + '/', sk2);
-  const deadProv = new Set();  // v10.54: provider gia' falliti in questo resolve, non bruciare budget
+  const seenTargets = new Set();
   for (const base of DADDY_WATCH_BASES.slice(0, 2)) {
-    let players = [];
+    let list = [];
     try {
-      const wr = await fetchD(base + '/watch.php?id=' + id, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
-      if (wr.ok) {
-        const seen = new Set();
-        for (const m of String(await wr.text()).matchAll(/data-url=["'][^"']*?(\/[a-z]+\/stream-\d+\.php)["']/gi)) {
-          const p = m[1].toLowerCase();
-          if (!seen.has(p)) { seen.add(p); players.push(base + p); }
-        }
-      } else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
+      const wr = await fetchD(base + '/watch.php?id=' + id,
+        { headers: getNavHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
+      if (wr.ok) list = daddyPlayerList(await wr.text(), base, id);
+      else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
     } catch (e) { log('daddy-players watch err: ' + (e && e.message)); }
-    if (!players.length) players = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
-    for (const pageUrl of players.slice(0, 4)) {
+    if (!list.length) {
+      list = [
+        { url: base + '/plus/stream-' + id + '.php', n: 4, path: 'plus' },
+        { url: base + '/watch/stream-' + id + '.php', n: 3, path: 'watch' },
+        { url: base + '/casting/stream-' + id + '.php', n: 5, path: 'casting' },
+        { url: base + '/player/stream-' + id + '.php', n: 6, path: 'player' },
+        { url: base + '/hub/stream-' + id + '.php', n: 7, path: 'hub' },
+      ];
+    }
+    const ordered = daddyOrderPlayers(list, id, prefN);
+    log('daddy-players ' + id + ': ' + ordered.map(p => 'P' + p.n + '=' + p.path).join(' '));
+    for (const pl of ordered) {
+      if (DADDY_FETCHES >= DADDY_FETCH_MAX - 4 || SUB_BUDGET < 12) break;
       try {
-        const r1 = await fetchD(pageUrl, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-        if (!r1.ok) { log('daddy-players pagina HTTP ' + r1.status); continue; }
+        const r1 = await fetchD(pl.url,
+          { headers: getNavHeaders(base + '/', sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        if (!r1.ok) { log('daddy P' + pl.n + '(' + pl.path + ') HTTP ' + r1.status); continue; }
         const h1 = dlhdCleanHtml(await r1.text());
-        let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
-        if (!pm) { for (const f of dlhdIframes(h1)) { const a = dlhdAbsUrl(f.src, pageUrl); if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; } } }
-        if (pm) {
-          const po = dlhdOriginOf(pm) + '/';
-          if (deadProv.has(po)) continue;  // v10.54: stesso provider gia' morto poco fa
-          deadProv.add(po);
-          let r2 = await fetchD(pm, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-          if (!r2.ok && r2.status === 403) {
-            // v10.53: dembed.st accetta il profilo fetch ma 403 col profilo navigate
-            r2 = await fetchD(pm, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+        // Master diretto dalla pagina del player
+        const direct = extractMasterFromPlayer(h1);
+        if (direct) {
+          const po = dlhdOriginOf(pl.url) + '/';
+          if (await dlhdVerify(direct, getBrowserHeaders(po, sk2))) {
+            daddyGoodPath.set(String(id), { path: pl.path, t: Date.now() });
+            log('daddy P' + pl.n + '(' + pl.path + ') OK diretto ' + dlhdOriginOf(direct));
+            return { url: direct, ref: po, origin: dlhdOriginOf(pl.url), exp: daddyExpOf(direct) };
           }
-          if (!r2.ok) { log('daddy-players player HTTP ' + r2.status + ' ' + dlhdOriginOf(pm)); continue; }
+        }
+        // Cerca iframe premiumtv
+        let pm = (h1.match(/https?:\/\/[^"'\s)]+\/premiumtv\/[a-z0-9]*\.php\?id=\d+/i) || [])[0] || null;
+        if (!pm) for (const f of dlhdIframes(h1)) {
+          const a = dlhdAbsUrl(f.src, pl.url);
+          if (/premiumtv/i.test(a) && /[?&]id=\d+/.test(a)) { pm = a; break; }
+        }
+        if (pm) {
+          const tk = pm.toLowerCase();
+          if (seenTargets.has(tk)) { log('daddy P' + pl.n + ': target gia\' provato, skip'); continue; }
+          seenTargets.add(tk);
+          const po = dlhdOriginOf(pm) + '/';
+          let r2 = await fetchD(pm, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r2.ok) r2 = await fetchD(pm, { headers: getNavHeaders(pl.url, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
+          if (!r2.ok) { log('daddy P' + pl.n + ' player HTTP ' + r2.status + ' ' + dlhdOriginOf(pm)); continue; }
           const h2 = dlhdCleanHtml(await r2.text());
           const mu = extractMasterFromPlayer(h2);
-          if (mu) {
-            const r3 = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-            const mt = r3.ok ? await r3.text() : '';
-            if (mt.includes('#EXTM3U')) {
-              const eS = (mu.match(/[?&]expires=(\d+)/) || [])[1];
-              const exp = eS ? Math.max(Date.now() + 30000, Math.min(+eS * 1000 - 45000, Date.now() + DADDY_WATCH_TTL)) : Date.now() + DADDY_WATCH_TTL;
-              log('daddy-players ' + id + ' OK ' + dlhdOriginOf(mu));
-              return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp };
-            }
-            log('daddy-players master HTTP ' + r3.status + ' su ' + dlhdOriginOf(mu));
+          if (mu && await dlhdVerify(mu, getBrowserHeaders(po, sk2))) {
+            daddyGoodPath.set(String(id), { path: pl.path, t: Date.now() });
+            log('daddy P' + pl.n + '(' + pl.path + ') OK ' + dlhdOriginOf(mu));
+            return { url: mu, ref: po, origin: dlhdOriginOf(pm), exp: daddyExpOf(mu) };
           }
-          // v10.54: catena completa solo con marker reali di catena (su dembed
-          // l'unica via e' l'edge, morto: non bruciare 8+ fetch a vuoto)
           if (/data-config|_econfig|loadStreamUrl|window\._/.test(h2)) {
             const w2 = await dlhdChain(h2, pm, id, 1);
-            if (w2) { log('daddy-players ' + id + ' OK chain ' + dlhdOriginOf(w2.url)); return w2; }
+            if (w2) { daddyGoodPath.set(String(id), { path: pl.path, t: Date.now() }); return w2; }
           }
-          if (!mu) log('daddy-players: nessun master in ' + dlhdOriginOf(pm));
+          log('daddy P' + pl.n + ': master non valido su ' + dlhdOriginOf(pm));
           continue;
         }
-        // player non-premiumtv (waterera/wideiptv/livelive24/ecc.): catena completa
-        const w = await dlhdChain(h1, pageUrl, id, 1);
-        if (w) return w;
-      } catch (e) { log('daddy-players err: ' + (e && e.message)); }
+        // Player non-premiumtv: catena completa
+        const w = await dlhdChain(h1, pl.url, id, 1);
+        if (w) { daddyGoodPath.set(String(id), { path: pl.path, t: Date.now() }); return w; }
+      } catch (e) { log('daddy P' + pl.n + ' err: ' + (e && e.message)); }
     }
   }
   return null;
 }
-// v10.50: flusso JWT newkso (ora 3o tentativo: newkso e' dietro Cloudflare e
-// blocca i Worker con 403 "Attention Required"; costo 1 fetch quando morto).
-async function daddyResolveDirect(id, slug) {
+async function daddyResolveDirect(id, slug, prefN) {
   if (!id || !/^\d+$/.test(String(id))) return null;
   const sk2 = (slug || '') + '|daddy';
-  // v10.52: multi-player PRIMA (resiliente alla rotazione dei provider)
-  const mp = await daddyPlayersResolve(id, slug);
+  const mp = await daddyPlayersResolve(id, slug, prefN);
   if (mp) return mp;
+  // Fallback JWT newkso (3o tentativo)
   const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
   if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
   const jh = await jr.text();
@@ -1457,12 +1406,7 @@ async function daddyResolveDirect(id, slug) {
     const pj = JSON.parse(atob(pb + '='.repeat((4 - pb.length % 4) % 4)));
     if (pj && pj.exp) exp = Math.max(Date.now() + 60000, Math.min(pj.exp * 1000 - 45000, Date.now() + 6 * 3600 * 1000));
   } catch (e) {}
-  let sk = null;
-  try {
-    const lr = await fetchD(DADDY_LOOKUP_URL + '?channel_id=premium' + id, { headers: getBrowserHeaders(DADDY_STREAM_REF, sk2) }, 7000);
-    if (lr.ok) { const lj = await lr.json().catch(() => null); sk = lj && (lj.server_key || lj.key); }
-  } catch (e) {}
-  const servers = (sk ? [sk] : []).concat(DADDY_KNOWN_SERVERS.filter(s => !sk || s !== sk)).slice(0, 3);
+  const servers = DADDY_KNOWN_SERVERS.slice(0, 3);
   const dom0 = DADDY_STREAM_DOMAINS[0];
   const hh = getBrowserHeaders(DADDY_STREAM_REF, sk2);
   for (const sv of servers) {
@@ -1470,45 +1414,39 @@ async function daddyResolveDirect(id, slug) {
                       'https://' + sv + '.' + dom0 + '/hls/premium' + id + '/mono.m3u8']) {
       const t1 = await dlhdVerify(bu, hh);
       if (t1) {
-        log('daddy-direct ' + id + ' OK ' + sv + ' (' + (t1.includes('#EXT-X-KEY') ? 'con KEY' : 'plain') + ')');
+        log('daddy-direct ' + id + ' OK ' + sv);
         return { url: bu, ref: DADDY_STREAM_REF, origin: DADDY_STREAM_REF.replace(/\/$/, ''), exp };
       }
     }
   }
-  log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
+  log('daddy-direct ' + id + ': nessun server valido');
   return null; }
-
-async function daddyResolve(id,slug,noWatch) {
+async function daddyResolve(id,slug,noWatch,prefN) {
   if (!id) return null; const now=Date.now();
-  const cached=daddyCache.get(id);
+  const ck = String(id) + '|' + (prefN || 0);
+  const cached=daddyCache.get(ck);
   if (cached&&cached.exp>now) return cached.url;
   if (daddyCache.size>MAX_DADDY_CACHE) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
-  // v10.50: flusso diretto PRIMA di tutto (economico, senza parsing)
-  const dd = await daddyResolveDirect(id, slug).catch(() => null);
+  const dd = await daddyResolveDirect(id,slug,prefN).catch(() => null);
   if (dd) {
-    daddyCache.set(id,{url:dd.url,ref:dd.ref,origin:dd.origin,exp:dd.exp});
+    daddyCache.set(ck,{url:dd.url,ref:dd.ref,origin:dd.origin,exp:dd.exp});
     return dd.url; }
-  // v10.49: catena DLHD completa, ma solo se il budget lo consente
   if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 12) {
     const w=await daddyResolveWatch(id,slug);
     if (w) {
-      const eS=(w.url.match(/[?&]e=(\d+)/)||[])[1];
-      const exp=eS?Math.max(now+30000,Math.min(+eS*1000-45000,now+DADDY_WATCH_TTL)):now+DADDY_WATCH_TTL;
-      daddyCache.set(id,{url:w.url,ref:w.ref,origin:w.origin,exp});
+      const exp=daddyExpOf(w.url);
+      daddyCache.set(ck,{url:w.url,ref:w.ref,origin:w.origin,exp});
       log('daddy dlhd '+id+' OK: '+w.url.slice(0,90));
       return w.url; }
   }
   if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
     const failedAt=daddyEdgeFail.get(String(id))||0;
     if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
-    // Strategia 2: edge relay (backward compat, piu' veloce se torna vivo)
     const bases = DADDY_EDGE_BASES.slice().sort((a,b) => {
-      const wa = daddyEdgeWorking.get(a)||0;
-      const wb = daddyEdgeWorking.get(b)||0;
-      return wb - wa;
+      return (daddyEdgeWorking.get(b)||0) - (daddyEdgeWorking.get(a)||0);
     });
     const h = getBrowserHeaders('https://dembed.st/', (slug||'')+'|daddy');
     for (const base of bases) {
@@ -1516,41 +1454,35 @@ async function daddyResolve(id,slug,noWatch) {
       try {
         const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
         if (r.status === 200) {
-          // Verifica che sia davvero un m3u8, non HTML 404
           const ct = r.headers.get('content-type')||'';
           if (/mpegurl|mp2t|octet-stream|video\//.test(ct) || /x-mpegurl/.test(ct)) {
             daddyEdgeWorking.set(base, now);
-            daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
+            daddyCache.set(ck,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
             return eu;
           }
-          // Se e' HTML, non e' un m3u8 valido
-          continue;
         }
-        if (r.status === 403 || r.status === 401 || r.status === 429 || r.status === 404) continue;
-        continue;
       } catch (e) { continue; }
     }
-    // Tutti i base hanno fallito
     daddyEdgeFail.set(String(id), now);
   }
   return null; }
-// v10.49: referer/origin per famiglia dalla cache (iosplayer -> ilovetoplay.xyz)
-function daddyRefOf(id) {
-  const e=daddyCache.get(id);
-  return (e&&e.ref)?{ref:e.ref,origin:e.origin||''}:{ref:'https://dembed.st/',origin:'https://dembed.st'}; }
+function daddyRefOf(id, prefN) {
+  const e = daddyCache.get(String(id) + '|' + (prefN || 0));
+  return (e&&e.ref)?{ref:e.ref,origin:e.origin||''}:{ref:'https://thedaddy.li/',origin:'https://thedaddy.li'}; }
+// v10.55: Origin pulito via URL.origin (senza path)
 function getBrowserHeaders(referer,uaKey) {
+  let orig = '';
+  try { orig = referer ? new URL(referer).origin : ''; } catch (e) { orig = referer ? referer.replace(/\/$/, '') : ''; }
   return {
     'User-Agent':uaFor(uaKey||referer),'Accept':'*/*',
     'Accept-Language':'it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
-    'Referer':referer,'Origin':referer.replace(/\/$/,''),
+    'Referer':referer,'Origin':orig,
     'Sec-Fetch-Dest':'empty','Sec-Fetch-Mode':'cors','Sec-Fetch-Site':'cross-site',
     'Upgrade-Insecure-Requests':'1'
   }; }
-// v10.52: profilo NAVIGAZIONE per le pagine HTML (iframe in pagina DLHD): un
-// browser reale manda Accept html, Sec-Fetch-Dest iframe, Sec-Fetch-Mode
-// navigate e NESSUN Origin; il profilo fetch() (cors/empty + Origin) viene
-// riconosciuto e bloccato dai WAF e dai gate "not available on your domain".
 function getNavHeaders(referer,uaKey) {
+  let orig = '';
+  try { orig = referer ? new URL(referer).origin : ''; } catch (e) { orig = referer ? referer.replace(/\/$/, '') : ''; }
   return {
     'User-Agent':uaFor(uaKey||referer),
     'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -1699,9 +1631,11 @@ async function vavooResolve(query,vid) {
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live');
-  // v10.42: auto-warm ogni 3 min
+  // v10.55: auto-warm ridotto (non chiama piu' warm() completo da /live)
   const _nowAw=Date.now();
-  if (_nowAw-lastAutoWarm>AUTO_WARM_INTERVAL_MS) { lastAutoWarm=_nowAw; bg(()=>warm().catch(()=>{})); }
+  if (_nowAw-lastAutoWarm>AUTO_WARM_INTERVAL_MS && SUB_BUDGET>40 && !u.searchParams.get('p') && !legacy) {
+    lastAutoWarm=_nowAw; bg(()=>warmNext(2,30).catch(()=>{}));
+  }
   const t0Live=Date.now();
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
@@ -1718,6 +1652,8 @@ async function live(u,P,env,legacy) {
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
   const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
+  // v10.55: prefN per Daddy
+  const prefN=parseInt(u.searchParams.get('pl')||'0',10)||0;
   const allProvs=['ntv','vavoo','daddy'];
   const available=allProvs.filter(p => {
     if (p==='ntv') return !!c.ntv;
@@ -1725,29 +1661,17 @@ async function live(u,P,env,legacy) {
     if (p==='daddy') return !!c.daddy;
     return false; });
   if (!available.length) return R('NESSUN provider mappato per '+c.name,200,TXT());
-
-  // v10.46: PROVIDER ROOM - stanza esclusiva per provider.
-  // Se l'utente ha esplicitato 1 provider (/daddy, /ntv, /vavoo, ?p=daddy),
-  // quello e' l'UNICO provider provato. Niente cascade. Gli altri provider
-  // per lo stesso canale vengono disattivati. Se fallisce, errore (cosi'
-  // l'utente vede che daddy davvero non parte, non viene "salvato" da vavoo).
   const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
   const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
-
   if (exclusiveMode) {
-    const prov = prefList[0];
-    // Attiva stanza: disattiva altre stanze per questo slug, reset CB/freeze
-    activateRoom(c.slug, prov);
+    activateRoom(c.slug, prefList[0]);
   }
-
   let tryOrder;
   if (exclusiveMode) {
-    // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
     tryOrder = [prefList[0]];
   } else {
-    // Modalita' auto (/live senza ?p=): cascade come prima, ma con preferiti primi
     const ordered=[];
     for (const p of prefList) if (available.includes(p)&&!ordered.includes(p)) ordered.push(p);
     const fallback=[];
@@ -1764,9 +1688,7 @@ async function live(u,P,env,legacy) {
       .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
     if (!tryOrder.length) tryOrder=finalOrder;
   }
-
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
-
   const provs={
     vavoo: async (ctxIn) => {
       if (!c.vavoo&&!c.vid6&&!c.vid7) return null;
@@ -1781,7 +1703,7 @@ async function live(u,P,env,legacy) {
       if (/\.m3u8(\?|$)/i.test(vu)) {
         let txt;
         try {
-          txt=await fetchUpstreamPl('vavoo|'+c.slug,vu,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
+          txt=await fetchUpstreamPl('vavoo|'+c.slug,vu,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);
           noteVavooHostResult(true);
         } catch (e) {
           noteVavooHostResult(false);
@@ -1795,21 +1717,23 @@ async function live(u,P,env,legacy) {
     ntv: async (ctxIn) => {
       if (!c.ntv) return null;
       const pl=await ntvPlaylist(c.ntv,c.slug);
+      // v10.55: Origin pulito dal referer
+      let ntvOrigin='';
+      try { ntvOrigin=new URL(pl.ref).origin; } catch(e) { ntvOrigin='https://tvnow247.today'; }
       return await emitPlaylist(ckOf('ntv'),c.slug,'ntv',pl.txt,pl.base,
-        Object.assign({},baseCtx,ctxIn||{},{prov:'ntv',ref:pl.ref,origin:''}));
+        Object.assign({},baseCtx,ctxIn||{},{prov:'ntv',ref:pl.ref,origin:ntvOrigin}));
     },
     daddy: async (ctxIn) => {
       if (!c.daddy) return null;
-      // v10.49: referer/origin per famiglia dalla cache del resolve
-      const du=await daddyResolve(c.daddy,c.slug);
-      const dr=daddyRefOf(c.daddy);
+      const du=await daddyResolve(c.daddy,c.slug,false,prefN);
+      const dr=daddyRefOf(c.daddy,prefN);
       const dh=getBrowserHeaders(dr.ref,c.slug+'|daddy');
       let txt=null;
       if (du&&/\.m3u8/i.test(du)) {
         try { txt=await fetchUpstreamPl('daddy|'+c.daddy,du,dh,8000); }
         catch (e) {
           if (/wedd48c|edge\./i.test(du)) {
-            daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
+            daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(String(c.daddy)+'|'+(prefN||0));
           }
           cbRecordFail(c.slug,'daddy'); return null;
         }
@@ -1830,7 +1754,6 @@ async function live(u,P,env,legacy) {
       if (!pchk.isMaster&&pchk.segs.length) {
         const plan=pickWindow(pchk.segs.map(s=>s.dur||pchk.upTarget),'daddy',c.slug,forceSegs,wide);
         published=pchk.segs.slice(-plan.count);
-        // v10.46: awaitFirst sync RIMOSSO (causa scatti). Solo bg warm.
         if (published.length) {
           try { bg(() => warmSeg(absSegUrl(published[0].url,du),cc)); } catch (e) {}
         }
@@ -1855,8 +1778,6 @@ async function live(u,P,env,legacy) {
       return R(out,200,HLS_NO_CACHE());
     }
   };
-
-  // v10.46: SWR - se l'ultima risposta e' fresca (<2s), riservi SUBITO dal cache
   if (lw && Date.now()-lw.t<PL_STALE_MS) {
     for (const prov of allProvs) {
       const ck=ckOf(prov);
@@ -1864,8 +1785,6 @@ async function live(u,P,env,legacy) {
       if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
     }
   }
-
-  // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
   if (!lw) {
     for (const prov of tryOrder) {
       const k=cbKey(c.slug,prov);
@@ -1876,10 +1795,6 @@ async function live(u,P,env,legacy) {
       }
     }
   }
-
-  // v10.46: stanza esclusiva non ha bisogno di awaitFirst (nessun fallback che aspetta)
-  const awaitFirst=false;
-
   let lastErr='nessun provider provato';
   let firstErrObj=null;
   for (const prov of tryOrder) {
@@ -1898,9 +1813,6 @@ async function live(u,P,env,legacy) {
       if (msg.indexOf('timeout')>=0) cbRecordFail(c.slug,prov);
     }
   }
-
-  // v10.42: graceful retry - se tutti KO ma c'era un vincitore recente, servi
-  // l'ultima playlist buona invece di un errore (playback continua)
   for (const prov of allProvs) {
     const ck=ckOf(prov);
     const ent=plCache.get(ck);
@@ -1914,7 +1826,6 @@ async function live(u,P,env,legacy) {
       }
     }
   }
-
   if (exclusiveMode) {
     return R('ERRORE: provider '+prefList[0].toUpperCase()+' KO per '+c.name+
       ' (stanza esclusiva: nessun fallback). Ultimo: '+lastErr+
@@ -2036,8 +1947,6 @@ function rewriteMaster(txt,baseUrl,ctx) {
   out.push(...iframes);
   return out.join('\n');
 }
-
-// --- LAG FONTE -------------------------------------------------------------
 function srcLagOf(p) {
   const last=p.segs[p.segs.length-1];
   if (!last||!last.pdt) return null;
@@ -2065,8 +1974,6 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   if (st) {
     if (st.base&&st.base!==baseUrl) { st.base=baseUrl; st.discont=true; }
     else if (!st.base) st.base=baseUrl;
-    // v10.43: RIMOSSO clamp. Se la fonte restart con seq piu' bassa,
-    // serviamo la nuova seq. Il clamp bloccava la playlist indietro -> delay crescente.
     st.clampAt=0;
     st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.t=Date.now();
     if (st.discont&&kept.length) { discontTop=true; st.discont=false; segStat.discont++; }
@@ -2075,8 +1982,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
-  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');  // v10.44: forza player al live edge
-  if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
+  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');
   if (p.map) {
     const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
     if (mu) out.push('#EXT-X-MAP:URI="'+proxUrl(absSegUrl(mu,baseUrl),ctx)+'"');
@@ -2149,7 +2055,6 @@ async function seg(u,req,env) { countReq('seg');
       segStat.cdnBlip++;
       return R('upstream '+r.status,r.status,TXT());
     }
-    // validazione solo sul retry, riusa il buffer gia' letto
     if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
       try {
         const ab = signed.buf || await r.arrayBuffer();
@@ -2208,7 +2113,6 @@ async function resolveForDiag(prov,c) {
     if (!c.daddy) return null;
     const du=await daddyResolve(c.daddy,c.slug);
     if (!du) return null;
-    // v10.49: referer dalla famiglia del resolve (iosplayer -> ilovetoplay.xyz)
     const dr=daddyRefOf(c.daddy);
     return {url:du,headers:getBrowserHeaders(dr.ref,c.slug+'|daddy'),label:'DADDY'};
   }
@@ -2367,8 +2271,8 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
   const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(1,Math.round(sd-5));  // v10.44: sync 1s
-  const maxLat=sync+6;  // v10.44: era sync+9
+  const sync=Math.max(1,Math.round(sd-5));
+  const maxLat=sync+6;
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -2389,9 +2293,8 @@ var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.2,
-    maxBufferLength:3,
-    maxMaxBufferLength:${MAX_BUFFER_SECS},
-    maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
+    maxBufferLength:3,maxMaxBufferLength:${MAX_BUFFER_SECS},maxBufferSize:60000000,maxBufferHole:0.5,
+    capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:12000,manifestLoadingMaxRetry:4,manifestLoadingRetryDelay:500,
     levelLoadingTimeOut:12000,levelLoadingMaxRetry:4,levelLoadingRetryDelay:500,
     fragLoadingTimeOut:15000,fragLoadingMaxRetry:6,fragLoadingRetryDelay:500,
@@ -2486,10 +2389,9 @@ async function checkseg(u) {
   L.push(...(await checksegOne(source,ch)),'');
   return R(L.join('\n'),200,TXT());
 }
+// v10.55: warm() non risolve piu' daddy (costa 5-15 fetch per id)
 async function warm() { const t0=Date.now();
   let ok=0,err=0;
-  for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
-    await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
   const ntvList=CHANNELS.filter(c=>c.ntv);
   for (let i=0;i<ntvList.length;i+=8)
     await Promise.all(ntvList.slice(i,i+8).map(async c => { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }));
@@ -2594,18 +2496,18 @@ function debug() {
 function uso(P) { return [VER,'',
     '  /live?ch=<slug>            segsMin 6 | cache '+SEG_CACHE_TTL+'s',
     '  /live?ch=<slug>&strict264=1  forza H264',
+    '  /live?ch=<slug>&pl=N       forza player Daddy (es. pl=4)',
     '  /player?ch=<slug>          player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>             tempi playlist e segmento + validazione',
     '  /diag?ch=<slug>            mostra se emette DISCONTINUITY',
     '  /probe?ch=<slug>           stato plState (lastSeq, clamp)',
     '  /debug                     contatori completi',
     '',
-    'v10.54: Daddy = budget subrequest reale (45 tot / 30 daddy, fetchD',
-    '  blocca anche sul budget totale), player dello stesso provider morto',
-    '  saltati, catena di fallback solo con marker reali; v10.53: fallback',
-    '  profilo fetch() sul 403 del player, master in chiaro (const SRC);',
-    '  v10.52: watch.php -> 7 player (provider che ruotano), header',
-    '  da navigazione per le pagine, budget subrequest, blob ads rimosso;',
+    'v10.55: NTV Origin pulito + token JWT expiry reale + waterera referer',
+    '  forzato; Daddy Player Hunter (P4->P3->P5->P6->P7, skip Turnstile),',
+    '  body-only parsing, warm senza daddy, ts 350pkt; ',
+    '  v10.54: budget reale (45/30), dedupe provider morti; ',
+    '  v10.53: fallback fetch() sul 403 player, const SRC in chiaro.',
     '  /grep e /rawu?off= per diag.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
@@ -2643,8 +2545,6 @@ async function rawu(u,env) {
   const lim=Math.min(20000,Math.max(100,parseInt(u.searchParams.get('l')||'3000',10)||3000));
   return R('status '+r.status+' | len '+body.length+' | offset '+off+'\n'+head+body.slice(off,off+lim),200,TXT());
 }
-// v10.50: /grep?u=<url>&pat=<regex>&ref=&o=&n= : cerca pattern nel corpo della
-// pagina e restituisce i match con contesto (indispensabile per le pagine DLHD)
 async function grepEp(u,env) {
   if (!diagOk(u,env)) return R('token richiesto',200,TXT());
   const t=u.searchParams.get('u');
