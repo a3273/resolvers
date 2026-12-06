@@ -952,11 +952,7 @@ async function warmSeg(abs,ctx,force) {
       () => fetchSegmentWithCache(abs,h,null,{ch,prov,timeoutMs:SEG_TIMEOUT}));
   } catch (e) {}
 }
-```
 
----
-
-```javascript
 // --- HEARTBEAT / WARM ------------------------------------------------------
 const HEARTBEAT_MS=5*60*1000;
 let lastHeartbeat=0;
