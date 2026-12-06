@@ -137,11 +137,14 @@ const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
   'https://dembed.st',
   'https://thedaddy.li',
-  'https://thedaddy.pk'
+  'https://thedaddy.pk',
+  'https://daddylive.app'
 ];
 const DADDY_WATCH_BASES = [
   'https://thedaddy.pk',
-  'https://thedaddy.li'
+  'https://thedaddy.li',
+  'https://daddylive.app',
+  'https://dembed.st'
 ];
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
@@ -1321,12 +1324,25 @@ async function daddyPlayersResolve(id, slug) {
     let players = [];
     try {
       const wr = await fetchD(base + '/watch.php?id=' + id, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 7000);
-      if (wr.ok) {
+            if (wr.ok) {
+        const html = await wr.text();
         const seen = new Set();
-        for (const m of String(await wr.text()).matchAll(/data-url=["'][^"']*?(\/[a-z]+\/stream-\d+\.php)["']/gi)) {
-          const p = m[1].toLowerCase();
-          if (!seen.has(p)) { seen.add(p); players.push(base + p); }
+        // v10.61: pattern piu' larghi (data-url, href, src) + fallback numerico
+        for (const m of html.matchAll(/(?:data-url|href|src)=["']([^"']*\/(?:embed|stream|watch|player)\/[^"']*stream-?\d+\.php[^"']*)["']/gi)) {
+          let p = m[1];
+          if (p.startsWith('http')) {
+            try { const u = new URL(p); if (u.host === new URL(base).host) p = u.pathname; else continue; } catch(e) { continue; }
+          }
+          p = p.toLowerCase();
+          if (!seen.has(p)) { seen.add(p); players.push(base.replace(/\/$/,'') + p); }
         }
+        if (!players.length) {
+          for (const m of html.matchAll(/stream-(\d+)\.php/gi)) {
+            const p = '/embed/stream-' + m[1] + '.php';
+            if (!seen.has(p)) { seen.add(p); players.push(base + p); }
+          }
+        }
+        log('daddy-players '+base+': trovati '+players.length+' player');
       } else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
     } catch (e) { log('daddy-players watch err: ' + (e && e.message)); }
     if (!players.length) players = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
@@ -1382,9 +1398,11 @@ async function daddyPlayersResolve(id, slug) {
 async function daddyResolveDirect(id, slug) {
   if (!id || !/^\d+$/.test(String(id))) return null;
   const sk2 = (slug || '') + '|daddy';
+  log('daddy-direct '+id+': inizio (fetches='+DADDY_FETCHES+')');
   // v10.52: multi-player PRIMA (resiliente alla rotazione dei provider)
   const mp = await daddyPlayersResolve(id, slug);
-  if (mp) return mp;
+  if (mp) { log('daddy-direct '+id+': OK da players'); return mp; }
+  log('daddy-direct '+id+': players KO, provo JWT (fetches='+DADDY_FETCHES+')');
   const jr = await fetchD(DADDY_JWT_URL + '?id=' + id, { headers: getBrowserHeaders(DADDY_JWT_REF, sk2) }, 7000);
   if (!jr.ok) { log('daddy-direct jwt HTTP ' + jr.status); return null; }
   const jh = await jr.text();
@@ -1415,7 +1433,7 @@ async function daddyResolveDirect(id, slug) {
       }
     }
   }
-  log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
+    log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ', fetches=' + DADDY_FETCHES + ')');
   return null; }
 
 // v10.60: Daddy con catena REINTEGRATA. La v10.59 aveva rimosso la catena ma
@@ -1453,10 +1471,9 @@ async function daddyResolve(id,slug,noWatch) {
     } catch (e) {}
   }
 
-  // --- Strategia 2: catena completa (players -> JWT), UNA sola chiamata ---
-  // daddyResolveDirect chiama gia' daddyPlayersResolve al suo interno:
-  // NON chiamarli entrambi o la catena players gira due volte (doppio budget).
-  if (!noWatch && DADDY_FETCHES<DADDY_FETCH_MAX-3) {
+    // --- Strategia 2: catena completa (players -> JWT) ---
+  log('daddy '+id+': edge KO, provo catena (fetches='+DADDY_FETCHES+'/'+DADDY_FETCH_MAX+')');
+  if (!noWatch) { // v10.61: il controllo budget e' dentro fetchD, non qui
     try {
       const dr=await daddyResolveDirect(id,slug);
       if (dr&&dr.url) {
@@ -1465,7 +1482,7 @@ async function daddyResolve(id,slug,noWatch) {
         log('daddy chain '+id+' OK: '+String(dr.url).slice(0,80));
         return dr.url;
       }
-      log('daddy chain '+id+': nessun risultato');
+      log('daddy chain '+id+': nessun risultato (fetches='+DADDY_FETCHES+')');
     } catch (e) { log('daddy chain '+id+' err: '+(e&&e.message)); }
   }
 
@@ -1588,13 +1605,17 @@ function vavooFixIpUrl(u) { const s=String(u||'');
 function noteVavooGoodHost(u) {}
 function noteVavooHostResult(ok) {}
 async function tryVavooId(id) {
-  // v10.60: 5 mirror invece di 2, con guardia sul budget subrequest
+  // v10.61: restituisce {url, base} per usare il Referer giusto dopo
   for (const base of VAVOO_MIRRORS.slice(0,5)) {
     if (!subFree(3)) break;
     subSpend(2);
-    try { const u=await vavooResolveId(base,id); if (u) return u; } catch (e) {}
+    try {
+      const u = await vavooResolveId(base, id);
+      if (u) return { url: u, base };
+    } catch (e) {}
   }
-  return null; }
+  return null;
+}
 async function vavooResolveDual(slug,query,vid6,vid7) {
   const t0=Date.now();
   const cacheKey=slug||('q:'+norm(query));
@@ -1617,16 +1638,17 @@ async function vavooResolveDual(slug,query,vid6,vid7) {
       try { const id2=await vavooLiveFind(base,query); if (id2) { cands.push({id:id2,num:0}); break; } } catch (e) {}
     }
   }
-  for (const cand of cands.slice(0,3)) {
+    for (const cand of cands.slice(0,3)) {
     if (Date.now()-t0>RESOLVE_BUDGET) break;
-    const url=vavooFixIpUrl(await tryVavooId(cand.id));
+    const res = await tryVavooId(cand.id);
+    if (!res) { if (cand.num) recordVavooFail(healthKey, cand.num); continue; }
+    const url = vavooFixIpUrl(res.url);
     noteVavooGoodHost(url);
-    if (url) {
-      updateVavooHealth(healthKey,cand.num);
-      vavooURLCache.set(cacheKey,{url,exp:Date.now()+VAVOO_URL_TTL});
-      cbClear(slug,'vavoo'); return url;
-    }
-    if (cand.num) recordVavooFail(healthKey,cand.num);
+    // v10.61: salva il mirror (base) come ref per gli header successivi
+    updateVavooHealth(healthKey, cand.num);
+    vavooURLCache.set(cacheKey, { url, ref: res.base + '/', exp: Date.now() + VAVOO_URL_TTL });
+    cbClear(slug, 'vavoo');
+    return url;
   }
   cbRecordFail(slug,'vavoo'); return null;
 }
@@ -1718,17 +1740,19 @@ async function live(u,P,env,legacy) {
       }
       const vu=await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
       if (!vu) return null;
-      if (/\.m3u8(\?|$)/i.test(vu)) {
+            if (/\.m3u8(\?|$)/i.test(vu)) {
+        // v10.61: prendi il ref del mirror salvato in cache, non vavoo.to fisso
+        const cacheEnt = vavooURLCache.get(c.slug);
+        const vref = (cacheEnt && cacheEnt.ref) ? cacheEnt.ref : 'https://vavoo.to/';
+        const vh = getBrowserHeaders(vref, c.slug + '|vavoo'); // UA browser, non VAVOO/1.0
         let txt;
         try {
-          txt=await fetchUpstreamPl('vavoo|'+c.slug,vu,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
-          noteVavooHostResult(true);
+          txt = await fetchUpstreamPl('vavoo|' + c.slug, vu, vh, 8000);
         } catch (e) {
-          noteVavooHostResult(false);
-          vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo'); return null;
+          vavooURLCache.delete(c.slug); cbRecordFail(c.slug, 'vavoo'); return null;
         }
-        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',txt,vu,
-          Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
+        return await emitPlaylist(ckOf('vavoo'), c.slug, 'vavoo', txt, vu,
+          Object.assign({}, baseCtx, ctxIn || {}, { prov: 'vavoo', ref: vref, origin: vref.replace(/\/$/, '') }));
       }
       return R('redirect vavoo',302,{Location:vu,...CORS()});
     },
@@ -2137,10 +2161,12 @@ async function resolveForDiag(prov,c) {
     const tk=await ntvToken(c.ntv,c.slug);
     return {url:tk.m3u8,headers:getBrowserHeaders(tk.ref,c.slug+'|ntv'),label:'NTV'};
   }
-  if (prov==='vavoo') {
+    if (prov==='vavoo') {
     const vu=await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
     if (!vu) return null;
-    return {url:vu,headers:vavooHeaders({'User-Agent':'VAVOO/1.0'}),label:'VAVOO'};
+    const cacheEnt = vavooURLCache.get(c.slug);
+    const vref = (cacheEnt && cacheEnt.ref) ? cacheEnt.ref : 'https://vavoo.to/';
+    return {url:vu, headers: getBrowserHeaders(vref, c.slug+'|vavoo'), label:'VAVOO'};
   }
   if (prov==='daddy') {
     if (!c.daddy) return null;
