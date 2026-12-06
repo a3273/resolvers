@@ -148,7 +148,7 @@ const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
 const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
 // v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
-const DADDY_FETCH_MAX = 8;  // v10.59: era 30. Daddy semplificato: max 8 fetch totali
+const DADDY_FETCH_MAX = 12;  // v10.60: era 8, troppo poco per la catena players (watch+player+premiumtv+master)
 const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
 const DADDY_JWT_REF = 'https://dlstreams.top/';
 const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
