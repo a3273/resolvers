@@ -1418,9 +1418,10 @@ async function daddyResolveDirect(id, slug) {
   log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
   return null; }
 
-// v10.59: Daddy SEMPLIFICATO. La catena v10.49-v10.56 era troppo complessa
-// (30+ fetch, 8 strategie, 7 player) e bruciava tutto il budget subrequest.
-// Ora: 3 strategie semplici, max 5 fetch totali.
+// v10.60: Daddy con catena REINTEGRATA. La v10.59 aveva rimosso la catena ma
+// edge relay + regex semplice non trovano nulla (stream offuscati).
+// Strategia 1: edge relay (2 fetch, veloce). Strategia 2: daddyResolveDirect
+// (che include gia' daddyPlayersResolve + fallback JWT newkso).
 async function daddyResolve(id,slug,noWatch) {
   if (!id) return null; const now=Date.now();
   const cached=daddyCache.get(id);
@@ -1429,80 +1430,46 @@ async function daddyResolve(id,slug,noWatch) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
-  if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
-    const failedAt=daddyEdgeFail.get(String(id))||0;
-    if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
-    // Strategia 1: edge relay (max 2 fetch, le 2 basi più promettenti)
-    const bases = DADDY_EDGE_BASES.slice(0,2);
-    const h = getBrowserHeaders('https://dembed.st/', (slug||'')+'|daddy');
-    for (const base of bases) {
-      const eu = base + '/premium' + id + '/index.m3u8';
-      try {
-        const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
-        if (r.status === 200) {
-          const ct = r.headers.get('content-type')||'';
-          if (/mpegurl|mp2t|octet-stream|video\//.test(ct)) {
-            daddyEdgeWorking.set(base, now);
-            daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
-            log('daddy edge '+id+' OK: '+base);
-            return eu;
-          }
-          continue;
+  if (DADDY_EDGE_IDS.indexOf(String(id))<0) return null;
+  const failedAt=daddyEdgeFail.get(String(id))||0;
+  if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
+
+  // --- Strategia 1: edge relay (max 2 fetch) ---
+  const h=getBrowserHeaders('https://dembed.st/',(slug||'')+'|daddy');
+  for (const base of DADDY_EDGE_BASES.slice(0,2)) {
+    if (DADDY_FETCHES>=DADDY_FETCH_MAX-4) break;  // riserva budget alla catena
+    const eu=base+'/premium'+id+'/index.m3u8';
+    try {
+      const r=await fetchD(eu,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},4000);
+      if (r.status===200) {
+        const ct=r.headers.get('content-type')||'';
+        if (/mpegurl|mp2t|octet-stream|video\//.test(ct)) {
+          daddyEdgeWorking.set(base,now);
+          daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
+          log('daddy edge '+id+' OK: '+base);
+          return eu;
         }
-      } catch (e) {}
-    }
-    // Strategia 2: watch.php semplice → iframe → m3u8 (max 3 fetch)
-    if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 3) {
-      for (const base of DADDY_WATCH_BASES) {
-        if (DADDY_FETCHES >= DADDY_FETCH_MAX - 2) break;
-        try {
-          const wr = await fetchD(base+'/watch.php?id='+id,
-            {headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}}, 7000);
-          if (!wr.ok) continue;
-          const html = await wr.text();
-          // Cerca m3u8 diretto nell'HTML
-          const m3u8m = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/);
-          if (m3u8m) {
-            const url = m3u8m[0];
-            daddyCache.set(id,{url,ref:base+'/',origin:base,exp:now+DADDY_WATCH_TTL});
-            log('daddy watch '+id+' OK (m3u8 diretto): '+url.slice(0,80));
-            return url;
-          }
-          // Cerca iframe → fetch iframe → cerca m3u8
-          const ifm = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-          if (ifm) {
-            let iframeUrl = ifm[1];
-            if (iframeUrl.startsWith('//')) iframeUrl = 'https:'+iframeUrl;
-            else if (iframeUrl.startsWith('/')) iframeUrl = base+iframeUrl;
-            if (/^https?:/i.test(iframeUrl) && DADDY_FETCHES < DADDY_FETCH_MAX - 1) {
-              const ir = await fetchD(iframeUrl,
-                {headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}}, 6000);
-              if (ir.ok) {
-                const ihtml = await ir.text();
-                const im3 = ihtml.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/);
-                if (im3) {
-                  const url = im3[0];
-                  const iframeOrigin = iframeUrl.split('/').slice(0,3).join('/');
-                  daddyCache.set(id,{url,ref:iframeOrigin+'/',origin:iframeOrigin,exp:now+DADDY_WATCH_TTL});
-                  log('daddy watch '+id+' OK (iframe): '+url.slice(0,80));
-                  return url;
-                }
-                // Cerca const SRC = "https://...m3u8"
-                const srcm = ihtml.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i);
-                if (srcm) {
-                  const url = srcm[1];
-                  daddyCache.set(id,{url,ref:iframeOrigin+'/',origin:iframeOrigin,exp:now+DADDY_WATCH_TTL});
-                  log('daddy watch '+id+' OK (const SRC): '+url.slice(0,80));
-                  return url;
-                }
-              }
-            }
-          }
-        } catch (e) { log('daddy watch '+base+' err: '+(e&&e.message)); }
       }
-    }
-    daddyEdgeFail.set(String(id), now);
+    } catch (e) {}
   }
+
+  // --- Strategia 2: catena completa (players -> JWT), UNA sola chiamata ---
+  // daddyResolveDirect chiama gia' daddyPlayersResolve al suo interno:
+  // NON chiamarli entrambi o la catena players gira due volte (doppio budget).
+  if (!noWatch && DADDY_FETCHES<DADDY_FETCH_MAX-3) {
+    try {
+      const dr=await daddyResolveDirect(id,slug);
+      if (dr&&dr.url) {
+        daddyCache.set(id,{url:dr.url,ref:dr.ref||'https://dembed.st/',origin:dr.origin||'',
+          exp:dr.exp||now+DADDY_WATCH_TTL});
+        log('daddy chain '+id+' OK: '+String(dr.url).slice(0,80));
+        return dr.url;
+      }
+      log('daddy chain '+id+': nessun risultato');
+    } catch (e) { log('daddy chain '+id+' err: '+(e&&e.message)); }
+  }
+
+  daddyEdgeFail.set(String(id),now);
   return null; }
 // v10.49: referer/origin per famiglia dalla cache (iosplayer -> ilovetoplay.xyz)
 function daddyRefOf(id) {
