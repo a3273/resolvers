@@ -279,9 +279,8 @@ function hostAllowed(urlStr) {
     const h = String(urlStr||'').split('/')[2] || '';
     if (!h) return false;
     for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
-    // v10.60: IP numerici (Vavoo li risolve dinamicamente; la Map vavooKnownIps
-    // si perde tra isolate CF diversi -> i /seg fallivano con 403).
-    // Solo HTTP plain-IP: il rischio SSRF verso IP privati da un Worker e' nullo.
+    // v10.62: IP numerici (Vavoo li risolve dinamicamente; la Map si perde
+    // tra isolate CF -> i /seg fallivano con 403). Solo HTTP plain-IP.
     if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(h)) return true;
     return false;
   } catch (e) { return false; }
@@ -1076,9 +1075,17 @@ const DADDY_WORKING_TTL = 5 * 60 * 1000;
 // v10.50: budget subrequest esplicito (Cloudflare: max 50 fetch/invocazione).
 // La catena v10.49 bruciava il budget con pagine shell e iframe pubblicitari.
 function fetchD(url,opt,ms) {
-  // v10.54: blocca anche se il budget TOTALE dell'invocazione e' quasi esaurito
-  if (DADDY_FETCHES >= DADDY_FETCH_MAX || SUB_BUDGET < 10) throw new Error('daddy: budget subrequest esaurito');
+  // v10.62: log esplicito per capire perché si ferma
+  if (DADDY_FETCHES >= DADDY_FETCH_MAX) {
+    log('daddy fetchD: STOP DADDY_FETCH_MAX ('+DADDY_FETCHES+'/'+DADDY_FETCH_MAX+')');
+    throw new Error('daddy: budget DADDY_FETCH_MAX esaurito');
+  }
+  if (SUB_BUDGET < 10) {
+    log('daddy fetchD: STOP SUB_BUDGET ('+SUB_BUDGET+')');
+    throw new Error('daddy: budget SUB_BUDGET esaurito');
+  }
   DADDY_FETCHES++; SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
+  log('daddy fetchD: OK ('+DADDY_FETCHES+'/'+DADDY_FETCH_MAX+', sub='+SUB_BUDGET+') -> '+url.slice(0,80));
   return fetchT(url,opt,ms); }
 // v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
 function dlhdCleanHtml(html) {
@@ -1448,11 +1455,11 @@ async function daddyResolve(id,slug,noWatch) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
-  if (DADDY_EDGE_IDS.indexOf(String(id))<0) return null;
-  const failedAt=daddyEdgeFail.get(String(id))||0;
-  if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
+    if (DADDY_EDGE_IDS.indexOf(String(id))<0) return null;
+  // v10.62: NON bloccare per fail recente. La catena players/JWT e' indipendente
+  // dall'edge. Se l'edge e' morto, proviamo comunque le altre strategie.
 
-  // --- Strategia 1: edge relay (max 2 fetch) ---
+    // --- Strategia 1: edge relay (max 2 fetch, ma solo se budget OK) ---
   const h=getBrowserHeaders('https://dembed.st/',(slug||'')+'|daddy');
   for (const base of DADDY_EDGE_BASES.slice(0,2)) {
     if (DADDY_FETCHES>=DADDY_FETCH_MAX-4) break;  // riserva budget alla catena
@@ -1471,8 +1478,10 @@ async function daddyResolve(id,slug,noWatch) {
     } catch (e) {}
   }
 
-    // --- Strategia 2: catena completa (players -> JWT) ---
+      // --- Strategia 2: catena completa (players -> JWT) ---
   log('daddy '+id+': edge KO, provo catena (fetches='+DADDY_FETCHES+'/'+DADDY_FETCH_MAX+')');
+  // v10.62: la catena DEVE partire anche se l'edge e' morto. Il budget check
+  // e' dentro fetchD, che logga e lancia se esaurito.
   if (!noWatch) { // v10.61: il controllo budget e' dentro fetchD, non qui
     try {
       const dr=await daddyResolveDirect(id,slug);
