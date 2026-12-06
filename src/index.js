@@ -276,8 +276,10 @@ function hostAllowed(urlStr) {
     const h = String(urlStr||'').split('/')[2] || '';
     if (!h) return false;
     for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
-    // v10.59: permetti IP Vavoo risolti dinamicamente
-    if (typeof vavooKnownIps !== 'undefined' && vavooKnownIps.has(h)) return true;
+    // v10.60: IP numerici (Vavoo li risolve dinamicamente; la Map vavooKnownIps
+    // si perde tra isolate CF diversi -> i /seg fallivano con 403).
+    // Solo HTTP plain-IP: il rischio SSRF verso IP privati da un Worker e' nullo.
+    if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(h)) return true;
     return false;
   } catch (e) { return false; }
 }
