@@ -3006,7 +3006,7 @@ async function testRive(ch, L, mode) {
     } catch (e) { L.push('S3: ERR ' + (e && e.message ? e.message : String(e))); }
   }
   const found = [];
-  for (const c of chunks.slice(0, 6)) {
+  for (const c of (mode === '3' ? [] : chunks.slice(0, 6))) {
     try {
       const r = await riveNav(pog + c);
       const b = await r.text();
@@ -3067,6 +3067,43 @@ async function testRive(ch, L, mode) {
       }
     }
     L.push('DEEP FATTO: 10/10 chunk analizzati, contesti sopra.');
+    return;
+  }
+  if (mode === '3') {
+    // H1: nell'HTML SSR di /iptv, contesti attorno a streamUrl e all'oggetto
+    // JSON del canale richiesto (la lista canali e' server-renderizzata:
+    // se porta gia' gli id, la catena parte da li')
+    let m;
+    const su = []; const reSu = /.{100}streamUrl.{140}/g; let c1 = 0;
+    while ((m = reSu.exec(page)) !== null && c1 < 6) { su.push(m[0].replace(/\s+/g, ' ')); c1++; }
+    L.push('H1 streamUrl nell\'SSR (' + c1 + '): ' + (su.length ? su.join('  ||  ').slice(0, 1800) : 'ASSENTE'));
+    const q = ch.split(/\s+/)[0] || 'Eurosport';
+    const near = []; const reNear = new RegExp('.{60}' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '.{420}', 'gi'); let c2 = 0;
+    while ((m = reNear.exec(page)) !== null && c2 < 2) { near.push(m[0].replace(/\s+/g, ' ')); c2++; }
+    L.push('H1 oggetto canale (' + q + '): ' + (near.length ? near.join('  ||  ').slice(0, 1600) : 'NON TROVATO NELL\'SSR'));
+    // H2: quale chunk definisce /api/v1/streams|categories (contesto, in parallelo)
+    const h2bodies = await Promise.all(chunks.map(async function (c) {
+      try { const r = await riveNav(pog + c, null, 10000); const b = await r.text(); return { c: c, b: (r.status < 400 ? b : '') }; }
+      catch (e) { return { c: c, b: '' }; }
+    }));
+    for (const one of h2bodies) {
+      if (!one.b) continue;
+      const reV = /.{130}api\/v1\/(?:streams|categories).{130}/g;
+      const seen = []; let cnt = 0;
+      while ((m = reV.exec(one.b)) !== null && cnt < 4) { seen.push(m[0].replace(/\s+/g, ' ')); cnt++; }
+      if (seen.length) L.push('H2 ' + one.c.split('/').pop() + ': ' + seen.join('  ||  ').slice(0, 1600));
+    }
+    // H3: probe diretto delle API v1 su due origini
+    for (const og of [RIVE_ORIGINS[0], RIVE_ORIGINS[1]]) {
+      for (const path of ['/api/v1/categories', '/api/v1/streams', '/api/v1/streams?category=iptv']) {
+        try {
+          const r = await riveNav(og + path, null, 10000);
+          const b = await r.text();
+          L.push('H3 ' + og.replace('https://', '') + path + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 150).replace(/\s+/g, ' '));
+        } catch (e) { L.push('H3 ' + og + path + ': ERR ' + (e && e.message ? e.message : String(e))); }
+      }
+    }
+    L.push('MODE3 FATTO.');
     return;
   }
   L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
