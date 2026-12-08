@@ -3106,5 +3106,51 @@ async function testRive(ch, L, mode) {
     L.push('MODE3 FATTO.');
     return;
   }
+  if (mode === '4') {
+    let m;
+    // H4a: chunk _app -> host API assoluti + contesti liveSports/iptv
+    // (la mappa endpoint usa una base E variabile da ricostruire)
+    const appC = chunks.find(function (c) { return c.indexOf('_app') >= 0; });
+    if (appC) {
+      try {
+        const r = await riveNav(pog + appC, null, 12000);
+        const b = await r.text();
+        L.push('H4a ' + appC.split('/').pop() + ': HTTP ' + r.status + ' | len ' + b.length);
+        if (r.status < 400 && b.length > 100) {
+          const hosts = []; const reH = /https:\/\/[a-zA-Z0-9.\-]+\.[a-z]{2,}(?:\/api[^"'`\\ \)]{0,60})?/g; let n = 0;
+          while ((m = reH.exec(b)) !== null && n < 30) { if (hosts.indexOf(m[0]) < 0) hosts.push(m[0]); n++; }
+          L.push('H4a host API (' + hosts.length + '): ' + hosts.join(' | ').slice(0, 1500));
+          const reC = /.{350}liveSportsStreamFreeStreams.{250}/g; const cs = []; let k = 0;
+          while ((m = reC.exec(b)) !== null && k < 2) { cs.push(m[0].replace(/\s+/g, ' ')); k++; }
+          L.push('H4a ctx streamFree: ' + (cs.join('  ||  ') || 'NO').slice(0, 1900));
+          const reI = /.{100}[Ii]ptv.{120}/g; const is = []; k = 0;
+          while ((m = reI.exec(b)) !== null && k < 6) { is.push(m[0].replace(/\s+/g, ' ')); k++; }
+          L.push('H4a ctx iptv: ' + (is.join('  ||  ') || 'NO').slice(0, 1700));
+        }
+      } catch (e) { L.push('H4a: ERR ' + (e && e.message ? e.message : String(e))); }
+    } else L.push('H4a: chunk _app non trovato in S2');
+    // H4b: /iptv dal mirror .pro/.st (SSR con la lista canali: l'origin .app
+    // non contiene i nomi canale, come visto in mode=3)
+    for (const og of [RIVE_ORIGINS[1], RIVE_ORIGINS[2]]) {
+      try {
+        const r = await riveNav(og + '/iptv', null, 12000);
+        const b = await r.text();
+        L.push('H4b ' + og.replace('https://', '') + '/iptv: HTTP ' + r.status + ' | len ' + b.length + ' | Private? ' + (b.indexOf('Private Channels') >= 0) + ' | Eurosport? ' + (b.toLowerCase().indexOf('eurosport') >= 0));
+        if (r.status < 300 && b.indexOf('Private Channels') >= 0) {
+          const su = []; const reSu = /.{100}streamUrl.{140}/g; let c1 = 0;
+          while ((m = reSu.exec(b)) !== null && c1 < 6) { su.push(m[0].replace(/\s+/g, ' ')); c1++; }
+          L.push('H4b streamUrl (' + c1 + '): ' + (su.join('  ||  ') || 'ASSENTE').slice(0, 1800));
+          const q = ch.split(/\s+/)[0] || 'Eurosport';
+          const reNear = new RegExp('.{60}' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '.{420}', 'gi');
+          const near = []; let c2 = 0;
+          while ((m = reNear.exec(b)) !== null && c2 < 2) { near.push(m[0].replace(/\s+/g, ' ')); c2++; }
+          L.push('H4b oggetto ' + q + ': ' + (near.join('  ||  ') || 'NO').slice(0, 1700));
+          break;
+        }
+      } catch (e) { L.push('H4b ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    L.push('MODE4 FATTO.');
+    return;
+  }
   L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
 }
