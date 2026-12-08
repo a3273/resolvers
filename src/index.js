@@ -1,6 +1,30 @@
 // ============================================================================
-// TVNOW-CF v10.63 - NTV DISCONT FIX + FAMELACK PROVIDER + DADDY BUDGET
+// TVNOW-CF v10.65 - RIVE IPTV DISCOVERY + WHITELIST RIVE
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.65 - Obiettivo: scoprire la catena IPTV di Rive (rivestream.app/iptv,
+//    lista "Private" con Eurosport 1/2 Italy, Sky, DAZN). Nessun repo pubblico
+//    documenta l'endpoint live (i moduli community coprono solo il VOD:
+//    scrapper.rivestream.app/api/provider + backendfetch + secretKey
+//    MurmurHash, stream incapsulati in proxy.valhallastream.com/m3u8-proxy
+//    che richiede Referer/Origin di rivestream). Aggiunto /test?name=rive
+//    (discovery: pagina /iptv -> buildId/props/data route /_next/data/<id>/
+//    iptv.json -> chunk /_next/static -> endpoint /api/ inline e nei chunk ->
+//    probe). Whitelist + origini rivestream (app/pro/st/cz/win, scrapper,
+//    watch) + proxy.valhallastream.com + cors.corsflix.net + img1.hscow.com.
+//    NTV/Vavoo/Daddy/Famelack invariati (v10.63/64).
+//
+// v10.64 - Test live v10.63: NTV OK e NIENTE piu' DISCONTINUITY (dump pulito),
+//    famelack OK (master 4 varianti tutte avc). /test matchora: search e
+//    schedule OK ma play API 403 {"ready":false,"reason":"pass"} su tutte le
+//    origini e matchora.to morta (DNS 1016). Causa trovata nell'estrattore
+//    EasyProxy: la play API vuole il parametro pp (il "pass") che si estrae
+//    dalla pagina embed /embed/channel/<id> (referer https://htsport.me/),
+//    e il primo tentativo va su /api/cast (token 6 ore). L'host dello stream
+//    va poi sostituito con il RELAY letto dall'embed (default
+//    edge.matchora.pro) per bypassare i 451. Fix: catena completa nel /test
+//    (embed -> CH/FX/PP/RELAY -> cast -> play -> relay) e whitelist
+//    + edge.matchora.pro.
 //
 // v10.63 - Diagnosi live 7 dic (why/dump/debug su dazn-1, sky-sport-24,
 //    tennis):
@@ -154,7 +178,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.63';
+const VER = 'TVNOW-CF v10.65';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -198,7 +222,10 @@ const HOST_WHITELIST = [
   'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
   '102.129.186.182','team-tv.co',
   'r.eu.cdn-redge.media','n-2-2.eu.cdn-redge.media',
-  'matchora.st','matchora.pro','matchora.to',
+  'matchora.st','matchora.pro','matchora.to','edge.matchora.pro',  // v10.64: relay matchora
+  // v10.65: rive (rivestream) + relay HLS
+  'rivestream.app','rivestream.pro','rivestream.st','rivestream.cz','rivestream.win','rivestream.org',
+  'scrapper.rivestream.app','watch.rivestream.app','proxy.valhallastream.com','cors.corsflix.net','img1.hscow.com',
   'screenistream.xyz','popcdn.day','thisnot.business','tim-streams.com','tims-001.servehttp.com',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
@@ -2625,9 +2652,10 @@ function uso(P) { return [VER,'',
     '  /debug                     contatori completi',
     '  /test?name=<p>&ch=<c>      catena completa di risoluzione dei candidati',
     '                             nuovi (matchora, mediahosting, freeshot,',
-    '                             timstreams, famelack, damitv); k= se token',
+    '                             timstreams, famelack, damitv, rive);',
+    '                             rive = discovery catena IPTV; k= se token',
     '',
-    'v10.63: provider ntv/vavoo/daddy/famelack; /test per i candidati.',''].join('\n'); }
+    'v10.65: provider ntv/vavoo/daddy/famelack; /test candidati; rive discovery.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
@@ -2723,8 +2751,8 @@ async function testEp(u, env) {
   const chRaw = u.searchParams.get('ch') || '';
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
-  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.63 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|rive>&ch=<canale>', 200, TXT());
+  const L = ['TVNOW-CF v10.65 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -2732,6 +2760,7 @@ async function testEp(u, env) {
     else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
     else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
     else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
+    else if (name === 'rive') await testRive(ch || 'eurosport 1', L);
     else return R('provider sconosciuto: ' + name, 200, TXT());
   } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
   L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
@@ -2751,10 +2780,14 @@ async function probePl(url, ref, L, label) {
   else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
   return ok ? url : null;
 }
-// v10.63: matchora multi-origin (st/to/pro). Il play API a volte risponde
-// "warming": polling 2s fino a 20s. Pairing canale+evento dalla schedule live;
-// se l'utente passa &fx=<eventId> si usa quello direttamente.
-const MATCHORA_ORIGINS = ['https://matchora.st', 'https://matchora.to', 'https://matchora.pro'];
+// v10.64: catena reale matchora (da EasyProxy extractors/matchora.py):
+// 1) embed /embed/channel/<id> con referer https://htsport.me/ -> estrai
+//    CH/FX/PP/RELAY (pp = il "pass": senza, la play API risponde 403);
+// 2) /api/cast/<ch>?fx&pp (token 6 ore) poi fallback /api/play;
+// 3) l'host dello stream va sostituito col RELAY (default edge.matchora.pro)
+//    per bypassare i 451. Origin st e pro vive, to morta (DNS 1016).
+const MATCHORA_ORIGINS = ['https://matchora.st', 'https://matchora.pro', 'https://matchora.to'];
+const MATCHORA_RELAY_DEFAULT = 'https://edge.matchora.pro';
 async function testMatchora(ch, L, fxIn) {
   let pick = null;
   for (const og of MATCHORA_ORIGINS) {
@@ -2770,44 +2803,56 @@ async function testMatchora(ch, L, fxIn) {
     } catch (e) { L.push('search ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); }
   }
   if (!pick) { L.push('nessun canale trovato per ' + ch); return; }
-  let url = null;
-  for (const og of MATCHORA_ORIGINS) { url = await matchoraPlay(og, pick.id, fxIn || null, L); if (url) break; }
-  if (!url && !fxIn) {
-    let evs = [];
-    for (const og of MATCHORA_ORIGINS) {
-      try {
-        const ev = await testGet(og + '/api/v1/schedule?live=1', { 'user-agent': UA_TEST });
-        const eb = await ev.text();
-        const ere = /"id":\s*"(\d{5,})"[\s\S]{0,4000}?"channels":\s*(\[[^\]]*\])/g; let em;
-        while ((em = ere.exec(eb)) !== null) evs.push({ id: em[1], chs: em[2] });
-        if (evs.length) { L.push('schedule ' + og.replace('https://', '') + ': HTTP ' + ev.status + ' | eventi live ' + evs.length); break; }
-      } catch (e) {}
-    }
-    let fx = null, paired = false;
-    for (const ev of evs) { if (ev.chs.indexOf(pick.id) >= 0) { fx = ev.id; paired = true; break; } }
-    if (!fx && evs.length) fx = evs[0].id;
-    L.push('evento: ' + (fx || 'nessuno') + (fx ? (paired ? ' (pairing canale+evento)' : ' (fallback primo evento)') : ''));
-    if (fx) { for (const og of MATCHORA_ORIGINS) { url = await matchoraPlay(og, pick.id, fx, L); if (url) break; } }
+  for (const og of MATCHORA_ORIGINS) {
+    const url = await matchoraPlay(og, pick.id, fxIn || null, L);
+    if (url) { await probePl(url, og + '/', L, 'playlist'); return; }
   }
-  if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
-  else L.push('play KO su tutte le origini');
+  L.push('play KO su tutte le origini');
 }
-async function matchoraPlay(og, chId, fx, L) {
-  const t0 = Date.now(); let attempt = 0;
-  while (Date.now() - t0 < 20000) {
-    attempt++;
-    let r;
-    try { r = await testGet(og + '/api/play/' + chId + (fx ? '?fx=' + fx : ''), { 'user-agent': UA_TEST }); }
-    catch (e) { L.push('play ' + og.replace('https://', '') + ': ERR ' + (e && e.message ? e.message : String(e))); return null; }
-    const b = await r.text();
-    if (attempt === 1 || r.status >= 400) L.push('play ' + og.replace('https://', '') + '(' + chId + (fx ? ', fx=' + fx : '') + ') #' + attempt + ': HTTP ' + r.status + ' | ' + b.slice(0, 180).replace(/\s+/g, ' '));
-    if (r.status >= 400) return null;
-    let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
-    if (j && j.ready && j.url) return j.url;
-    await new Promise(res => setTimeout(res, 2000));  // v10.63: polling warming 2s
-  }
-  L.push('play ' + og.replace('https://', '') + ': warming timeout (20s)');
-  return null;
+async function matchoraPlay(og, chId, fxIn, L) {
+  try {
+    // 1) pagina embed: da qui vengono CH, FX, PP (il pass) e RELAY
+    const embed = og + '/embed/channel/' + chId + (fxIn ? '?fx=' + encodeURIComponent(fxIn) : '');
+    const rE = await testGet(embed, { 'user-agent': UA_TEST, 'referer': 'https://htsport.me/' });
+    const bE = await rE.text();
+    L.push('embed ' + og.replace('https://', '') + ': HTTP ' + rE.status + ' | len ' + bE.length);
+    if (rE.status >= 400 || bE.length < 50) return null;
+    const CH = (bE.match(/var\s+CH\s*=\s*["']([^"']+)["']/) || bE.match(/CH\s*=\s*["']([^"']+)["']/) || [])[1] || String(chId);
+    const FX = (bE.match(/FX\s*=\s*["']([^"']*)["']/) || [])[1] || fxIn || '';
+    const PPM = bE.match(/(?:var\s+)?PP\s*=\s*["']([^"']+)["']/);
+    const PP = PPM ? PPM[1] : '';
+    let RELAY = (bE.match(/var\s+RELAY\s*=\s*["']([^"']+)["']/) || [])[1] || MATCHORA_RELAY_DEFAULT;
+    if (!RELAY || RELAY.charAt(0) === '_') RELAY = MATCHORA_RELAY_DEFAULT;
+    RELAY = RELAY.replace(/\/+$/, '');
+    L.push('CH=' + CH + (FX ? ' | FX=' + FX : '') + (PP ? ' | PP=' + PP.slice(0, 24) + (PP.length > 24 ? '...' : '') : ' | PP: nessuno') + ' | RELAY=' + RELAY);
+    const qs = [];
+    if (FX) qs.push('fx=' + encodeURIComponent(FX));
+    if (PP && PP.charAt(0) !== '_') qs.push('pp=' + encodeURIComponent(PP));
+    const q = qs.length ? '?' + qs.join('&') : '';
+    // 2) cast prima (token 6h), poi play. Polling 2s fino a 20s sul warming.
+    for (const kind of ['cast', 'play']) {
+      const t0 = Date.now(); let attempt = 0;
+      while (Date.now() - t0 < 20000) {
+        attempt++;
+        let r;
+        try { r = await testGet(og + '/api/' + kind + '/' + encodeURIComponent(CH) + q, { 'user-agent': UA_TEST, 'referer': embed, 'accept': 'application/json, text/plain, */*' }); }
+        catch (e) { L.push(kind + ' ' + og.replace('https://', '') + ': ERR ' + (e && e.message ? e.message : String(e))); break; }
+        const b = await r.text();
+        if (attempt === 1 || r.status >= 400) L.push(kind + ' ' + og.replace('https://', '') + ' #' + attempt + ': HTTP ' + r.status + ' | ' + b.slice(0, 160).replace(/\s+/g, ' '));
+        if (r.status >= 400) break;
+        let j = null; try { j = JSON.parse(b); } catch (e) { break; }
+        if (j && j.url) {
+          const fin = String(j.url).replace(/^https?:\/\/[^/]+/, RELAY);  // 3) relay anti-451
+          L.push(kind + ' OK: ' + fin.slice(0, 140));
+          return fin;
+        }
+        const reason = j && j.reason ? String(j.reason) : '';
+        if (reason && !/warm|pend|start|queue/i.test(reason)) break;  // 'pass' o altro gate: inutile insistere
+        await new Promise(res => setTimeout(res, 2000));  // warming: retry 2s
+      }
+    }
+    return null;
+  } catch (e) { L.push('matchoraPlay ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); return null; }
 }
 async function testMediahosting(ch, L) {
   let id = MH_ID_BY_NAME[ch];
@@ -2897,4 +2942,90 @@ async function testDamitv(ch, L) {
   while ((m = re.exec(b0)) !== null) { if (m[2].toLowerCase().indexOf(ch) >= 0) hits.push(m[1] + ' :: ' + m[2].trim()); }
   L.push('canali trovati (' + hits.length + '): ' + (hits.length ? hits.slice(0, 6).join(' | ') : 'nessuno'));
   L.push('NOTA: i canali /c/ di DamitV sono rest TikTok (segmenti PNG zlib decodificati dal browser): non servibili direttamente dal worker.');
+}
+// v10.65: discovery catena IPTV di Rive. Output diagnostico, nessun side
+// effect: (S0) baseline VOD nota su scrapper.rivestream.app; (S1) pagina
+// /iptv dalle origini rivestream; (S2) hint HTML: buildId, href canali,
+// endpoint /api/ inline, chunk /_next; (S3) data route /_next/data/<buildId>/
+// iptv.json (props SSR complete, spesso contengono la lista canali con id);
+// (S4) fetch dei chunk JS e grep degli endpoint /api/; (S5) probe dei
+// candidati trovati. Budget: max ~20 subrequest per invocazione.
+const RIVE_ORIGINS = ['https://www.rivestream.app', 'https://rivestream.pro', 'https://rivestream.st', 'https://rivestream.cz'];
+const RIVE_REF = 'https://www.rivestream.app/';
+function riveNav(url, extra) {
+  return testGet(url, Object.assign({
+    'user-agent': UA_TEST,
+    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'accept-language': 'en-US,en;q=0.9',
+    'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'none',
+    'referer': RIVE_REF
+  }, extra || {}), 15000);
+}
+async function testRive(ch, L) {
+  try {
+    const r = await testGet('https://scrapper.rivestream.app/api/provider?provider=citadel&id=550', { 'user-agent': UA_TEST, 'referer': RIVE_REF });
+    const b = await r.text();
+    L.push('S0 scrapper VOD (baseline nota): HTTP ' + r.status + ' | len ' + b.length + (b.indexOf('.m3u8') >= 0 ? ' | m3u8 presenti OK' : ''));
+  } catch (e) { L.push('S0 scrapper VOD: ERR ' + (e && e.message ? e.message : String(e))); }
+  let page = null, pog = null;
+  for (const og of RIVE_ORIGINS) {
+    try {
+      const r = await riveNav(og + '/iptv');
+      const b = await r.text();
+      L.push('S1 ' + og.replace('https://', '') + '/iptv: HTTP ' + r.status + ' | len ' + b.length);
+      if (r.status < 300 && b.length > 5000) { page = b; pog = og; break; }
+    } catch (e) { L.push('S1 ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); }
+  }
+  if (!page) { L.push('S1: nessuna pagina /iptv leggibile'); return; }
+  const buildId = (page.match(/"buildId":"([^"]+)"/) || [])[1];
+  L.push('S2 buildId: ' + (buildId || 'NON TROVATO'));
+  let m;
+  const hrefs = [];
+  const reA = /<a[^>]+href="([^"]+)"[^>]*>/gi; let nA = 0;
+  while ((m = reA.exec(page)) !== null && nA < 12) { const h = m[1]; if (h.indexOf('iptv') >= 0 || h.indexOf('channel') >= 0 || h.indexOf('watch') >= 0 || h.indexOf('live') >= 0) { hrefs.push(h); nA++; } }
+  L.push('S2 href canale: ' + (hrefs.length ? hrefs.slice(0, 6).join(' | ') : 'NESSUNO (lista senza link o client-side)'));
+  const apiIn = [];
+  const reApi = /["'](\/api\/[a-zA-Z0-9_\-\/\?=&%\.]+)["']/g; let nI = 0;
+  while ((m = reApi.exec(page)) !== null && nI < 10) { if (apiIn.indexOf(m[1]) < 0) apiIn.push(m[1]); nI++; }
+  L.push('S2 api inline: ' + (apiIn.length ? apiIn.slice(0, 8).join(' | ') : 'NESSUNA'));
+  const chunks = [];
+  const reS = /<script[^>]+src="(\/_next\/[^"]+\.js)"/gi; let nS = 0;
+  while ((m = reS.exec(page)) !== null && nS < 10) { chunks.push(m[1]); nS++; }
+  L.push('S2 chunk: ' + (chunks.length ? chunks.length + ' trovati (primi: ' + chunks.slice(0, 3).join(' | ') + ')' : 'NESSUNO'));
+  if (buildId) {
+    try {
+      const r = await riveNav(pog + '/_next/data/' + buildId + '/iptv.json');
+      const b = await r.text();
+      L.push('S3 data route: HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 160).replace(/\s+/g, ' '));
+      if (r.status < 300 && b.length > 100) {
+        const hit = b.indexOf('Eurosport');
+        if (hit >= 0) L.push('S3 props Eurosport @' + hit + ': ' + b.slice(Math.max(0, hit - 150), hit + 300).replace(/\s+/g, ' '));
+        const ids = b.match(/"(?:id|slug|ch)"\s*:\s*"?[A-Za-z0-9_\-]{2,40}"?/g);
+        if (ids) L.push('S3 id/slug (' + ids.length + ', primi): ' + ids.slice(0, 8).join(' | '));
+      }
+    } catch (e) { L.push('S3: ERR ' + (e && e.message ? e.message : String(e))); }
+  }
+  const found = [];
+  for (const c of chunks.slice(0, 6)) {
+    try {
+      const r = await riveNav(pog + c);
+      const b = await r.text();
+      if (r.status >= 400 || b.length < 100) continue;
+      const reF = /["'`](\/api\/[a-zA-Z0-9_\-\/\?=&%\.]+)["'`]/g;
+      while ((m = reF.exec(b)) !== null) { if (found.indexOf(m[1]) < 0) found.push(m[1]); }
+      if (b.indexOf('backendfetch') >= 0 && found.indexOf('/api/backendfetch') < 0) found.push('/api/backendfetch');
+      const reQ = /requestID=([a-zA-Z0-9_\-]+)/g;
+      while ((m = reQ.exec(b)) !== null) { const v = 'requestID=' + m[1]; if (found.indexOf(v) < 0) found.push(v); }
+    } catch (e) {}
+  }
+  L.push('S4 endpoint nei chunk: ' + (found.length ? found.slice(0, 14).join(' | ') : 'NESSUNO'));
+  const guess = apiIn.concat(found.filter(function (x) { return x.indexOf('/api/') === 0; })).slice(0, 8);
+  for (const g of guess) {
+    try {
+      const r = await riveNav(pog + g);
+      const b = await r.text();
+      L.push('S5 ' + g + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 120).replace(/\s+/g, ' '));
+    } catch (e) { L.push('S5 ' + g + ': ERR'); }
+  }
+  L.push('PROSSIMO PASSO: approfondire con /rawu?u=<url>&strip=0 gli endpoint trovati sopra.');
 }
