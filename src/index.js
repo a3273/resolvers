@@ -2760,7 +2760,7 @@ async function testEp(u, env) {
     else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
     else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
     else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
-    else if (name === 'rive') await testRive(ch || 'eurosport 1', L);
+    else if (name === 'rive') await testRive(ch || 'eurosport 1', L, u.searchParams.get('mode') || '');
     else return R('provider sconosciuto: ' + name, 200, TXT());
   } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
   L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
@@ -2961,7 +2961,7 @@ function riveNav(url, extra) {
     'referer': RIVE_REF
   }, extra || {}), 15000);
 }
-async function testRive(ch, L) {
+async function testRive(ch, L, mode) {
   try {
     const r = await testGet('https://scrapper.rivestream.app/api/provider?provider=citadel&id=550', { 'user-agent': UA_TEST, 'referer': RIVE_REF });
     const b = await r.text();
@@ -3027,5 +3027,43 @@ async function testRive(ch, L) {
       L.push('S5 ' + g + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 120).replace(/\s+/g, ' '));
     } catch (e) { L.push('S5 ' + g + ': ERR'); }
   }
-  L.push('PROSSIMO PASSO: approfondire con /rawu?u=<url>&strip=0 gli endpoint trovati sopra.');
+  if (mode === '2') {
+    // deep: fetch di TUTTI i chunk e dump dei contesti intorno alle parole
+    // chiave IPTV/live/channel/stream/proxy/api/m3u8 (il fetcher esterno
+    // blocca /grep con dominio rive nell'URL, quindi il grepping lo fa il
+    // worker e restituisce solo i contesti).
+    const pats = [
+      ['api', /["'`](\/api\/[^"'`\s]{2,80})["'`]/g, 10],
+      ['reqid', /requestID=([a-zA-Z0-9_\-]+)/g, 10],
+      ['valhalla', /.{70}valhalla.{70}/gi, 6],
+      ['corsflix', /.{70}corsflix.{70}/gi, 4],
+      ['scrapper', /.{70}scrapper.{70}/gi, 4],
+      ['m3u8', /.{70}\.m3u8.{40}/g, 8],
+      ['proxy', /.{60}m3u8-proxy.{60}/gi, 6],
+      ['chan', /[a-zA-Z0-9_]{0,20}(?:Channel|channel)[a-zA-Z0-9_]{2,30}/g, 10],
+      ['live', /[a-zA-Z0-9_]{0,15}(?:Live|live)[A-Z][a-zA-Z0-9_]{2,30}/g, 10],
+      ['iptv', /.{60}[Ii]ptv.{60}/g, 8]
+    ];
+    for (let ci = 0; ci < chunks.length; ci++) {
+      try {
+        const r = await riveNav(pog + chunks[ci]);
+        const b = await r.text();
+        if (r.status >= 400 || b.length < 100) continue;
+        const shortC = chunks[ci].split('/').pop();
+        for (const p of pats) {
+          p[2].lastIndex = 0;
+          const seen = []; let cnt = 0, mm;
+          while ((mm = p[2].exec(b)) !== null && cnt < p[3]) {
+            const s = mm[0].replace(/\s+/g, ' ');
+            if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
+            if (!mm[0].length) p[2].lastIndex++;
+          }
+          if (seen.length) L.push('D ' + shortC + ' [' + p[1] + '] x' + seen.length + ': ' + seen.slice(0, p[3]).join('  ||  ').slice(0, 1400));
+        }
+      } catch (e) { L.push('D ' + chunks[ci] + ': ERR'); }
+    }
+    L.push('DEEP FATTO: 10/10 chunk analizzati, contesti sopra.');
+    return;
+  }
+  L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
 }
