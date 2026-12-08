@@ -2952,14 +2952,14 @@ async function testDamitv(ch, L) {
 // candidati trovati. Budget: max ~20 subrequest per invocazione.
 const RIVE_ORIGINS = ['https://www.rivestream.app', 'https://rivestream.pro', 'https://rivestream.st', 'https://rivestream.cz'];
 const RIVE_REF = 'https://www.rivestream.app/';
-function riveNav(url, extra) {
+function riveNav(url, extra, ms) {
   return testGet(url, Object.assign({
     'user-agent': UA_TEST,
     'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'accept-language': 'en-US,en;q=0.9',
     'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'none',
     'referer': RIVE_REF
-  }, extra || {}), 15000);
+  }, extra || {}), ms || 15000);
 }
 async function testRive(ch, L, mode) {
   try {
@@ -3044,23 +3044,27 @@ async function testRive(ch, L, mode) {
       ['live', /[a-zA-Z0-9_]{0,15}(?:Live|live)[A-Z][a-zA-Z0-9_]{2,30}/g, 10],
       ['iptv', /.{60}[Ii]ptv.{60}/g, 8]
     ];
-    for (let ci = 0; ci < chunks.length; ci++) {
-      try {
-        const r = await riveNav(pog + chunks[ci]);
-        const b = await r.text();
-        if (r.status >= 400 || b.length < 100) { L.push('D ' + chunks[ci].split('/').pop() + ': HTTP ' + r.status + ' len ' + b.length); continue; }
-        const shortC = chunks[ci].split('/').pop();
-        for (const p of pats) {
-          const re = p[1]; re.lastIndex = 0;
-          const seen = []; let cnt = 0, mm;
-          while ((mm = re.exec(b)) !== null && cnt < p[2]) {
-            const s = mm[0].replace(/\s+/g, ' ');
-            if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
-            if (!mm[0].length) re.lastIndex++;
-          }
-          if (seen.length) L.push('D ' + shortC + ' [' + p[0] + '] x' + seen.length + ': ' + seen.slice(0, p[2]).join('  ||  ').slice(0, 1400));
+    // fetch in parallelo dei chunk non coperti da S4 (i primi 6 sono gia'
+    // stati analizzati), timeout 10s: la sequenza da 10 x 15s mandava in
+    // timeout la risposta
+    const todo = chunks.slice(6);
+    const bodies = await Promise.all(todo.map(async function (c) {
+      try { const r = await riveNav(pog + c, { }, 10000); const b = await r.text(); return { c: c, st: r.status, b: (r.status < 400 ? b : '') }; }
+      catch (e) { return { c: c, st: 0, b: '', err: (e && e.message ? e.message : String(e)) }; }
+    }));
+    for (const one of bodies) {
+      if (!one.b) { L.push('D ' + one.c.split('/').pop() + ': HTTP ' + one.st + (one.err ? ' ERR ' + one.err : '') + (one.b === '' && one.st < 400 ? ' (vuoto)' : '')); continue; }
+      const shortC = one.c.split('/').pop();
+      for (const p of pats) {
+        const re = p[1]; re.lastIndex = 0;
+        const seen = []; let cnt = 0, mm;
+        while ((mm = re.exec(one.b)) !== null && cnt < p[2]) {
+          const s = mm[0].replace(/\s+/g, ' ');
+          if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
+          if (!mm[0].length) re.lastIndex++;
         }
-      } catch (e) { L.push('D ' + chunks[ci] + ': ERR ' + (e && e.message ? e.message : String(e))); }
+        if (seen.length) L.push('D ' + shortC + ' [' + p[0] + '] x' + seen.length + ': ' + seen.slice(0, p[2]).join('  ||  ').slice(0, 1400));
+      }
     }
     L.push('DEEP FATTO: 10/10 chunk analizzati, contesti sopra.');
     return;
