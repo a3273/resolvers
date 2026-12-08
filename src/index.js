@@ -3020,7 +3020,7 @@ async function testRive(ch, L, mode) {
   }
   L.push('S4 endpoint nei chunk: ' + (found.length ? found.slice(0, 14).join(' | ') : 'NESSUNO'));
   const guess = apiIn.concat(found.filter(function (x) { return x.indexOf('/api/') === 0; })).slice(0, 8);
-  for (const g of guess) {
+  for (const g of (mode === '2' ? [] : guess)) {
     try {
       const r = await riveNav(pog + g);
       const b = await r.text();
@@ -3048,19 +3048,19 @@ async function testRive(ch, L, mode) {
       try {
         const r = await riveNav(pog + chunks[ci]);
         const b = await r.text();
-        if (r.status >= 400 || b.length < 100) continue;
+        if (r.status >= 400 || b.length < 100) { L.push('D ' + chunks[ci].split('/').pop() + ': HTTP ' + r.status + ' len ' + b.length); continue; }
         const shortC = chunks[ci].split('/').pop();
         for (const p of pats) {
-          p[2].lastIndex = 0;
+          const re = p[1]; re.lastIndex = 0;
           const seen = []; let cnt = 0, mm;
-          while ((mm = p[2].exec(b)) !== null && cnt < p[3]) {
+          while ((mm = re.exec(b)) !== null && cnt < p[2]) {
             const s = mm[0].replace(/\s+/g, ' ');
             if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
-            if (!mm[0].length) p[2].lastIndex++;
+            if (!mm[0].length) re.lastIndex++;
           }
-          if (seen.length) L.push('D ' + shortC + ' [' + p[1] + '] x' + seen.length + ': ' + seen.slice(0, p[3]).join('  ||  ').slice(0, 1400));
+          if (seen.length) L.push('D ' + shortC + ' [' + p[0] + '] x' + seen.length + ': ' + seen.slice(0, p[2]).join('  ||  ').slice(0, 1400));
         }
-      } catch (e) { L.push('D ' + chunks[ci] + ': ERR'); }
+      } catch (e) { L.push('D ' + chunks[ci] + ': ERR ' + (e && e.message ? e.message : String(e))); }
     }
     L.push('DEEP FATTO: 10/10 chunk analizzati, contesti sopra.');
     return;
