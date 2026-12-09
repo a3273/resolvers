@@ -3042,4 +3042,44 @@ async function testOndemand(ch, L, mode) {
     L.push('O5 array @' + iarr + ': ' + (iarr >= 0 ? page.slice(iarr, iarr + 400).replace(/\s+/g, ' ') : (iarr2 >= 0 ? page.slice(iarr2, iarr2 + 400).replace(/\s+/g, ' ') : 'NO (tabelle con nomi diversi)')));
     L.push('O5 DEEP FATTO.');
   } else if (mode === '2') { L.push('O5 saltato: pagina non grande (probabile blocco); rilanciare.'); }
+  if (mode === '3' && page.length > 100000) {
+    // I1: tutti gli embed del JSON canali (dedup per nome)
+    let m3;
+    const embs = []; const names = []; const reEmb = /"name":\s*"([^"]{1,80})",\s*"sd":\s*\d,\s*"hd":\s*\d,\s*"embed":\s*"([^"]{1,220})"/g; let n3 = 0;
+    while ((m3 = reEmb.exec(page)) !== null && n3 < 60) {
+      if (names.indexOf(m3[1]) < 0) { names.push(m3[1]); embs.push(m3[1] + ' => ' + m3[2]); }
+      n3++;
+    }
+    L.push('I1 canali nel JSON (' + names.length + '): ' + embs.slice(0, 20).join('  ||  ').slice(0, 2400));
+    // I4: contesti Italy
+    const ital = []; let p4 = 0, c4 = 0;
+    while (c4 < 4) { const i4 = page.indexOf('Italy', p4); if (i4 < 0) break; p4 = i4 + 5; const s4 = page.slice(Math.max(0, i4 - 150), i4 + 260).replace(/\s+/g, ' '); if (ital.indexOf(s4) < 0) { ital.push('@' + i4 + ': ' + s4); c4++; } }
+    L.push('I4 Italy (' + ital.length + '): ' + ital.join('  ||  ').slice(0, 1800));
+    // I2: catena /c/<hash>.m3u8 su damitv.st (3 varianti referer, 1 canale)
+    const hashes = []; const reH2 = /url=%2Fc%2F([a-f0-9]{8,24})\.m3u8/g; let h2 = 0;
+    while ((m3 = reH2.exec(page)) !== null && h2 < 4) { if (hashes.indexOf(m3[1]) < 0) hashes.push(m3[1]); h2++; }
+    L.push('I2 hash /c/ trovati (' + hashes.length + '): ' + hashes.join(' | ').slice(0, 200));
+    if (hashes.length) {
+      const refs = [null, 'https://damitv.st/', 'https://ondemand.st/'];
+      for (const rf of refs) {
+        try {
+          const hh = { 'user-agent': UA_TEST, 'accept': '*/*' };
+          if (rf) { hh['referer'] = rf; hh['origin'] = rf.replace(/\/+$/, ''); }
+          const r = await testGet('https://damitv.st/c/' + hashes[0] + '.m3u8', hh, 12000);
+          const b = await r.text();
+          L.push('I2 GET /c/' + hashes[0] + '.m3u8 ref=' + (rf || 'NESSUNO') + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 120).replace(/\s+/g, ' ') + (b.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+        } catch (e) { L.push('I2 ref=' + rf + ': ERR ' + (e && e.message ? e.message : String(e))); }
+      }
+    }
+    // I3: player embed
+    const eid = (page.match(/embed\/\?id=([a-zA-Z0-9\-_]{2,60})/) || [])[1];
+    if (eid) {
+      try {
+        const r = await ondNav('https://ondemand.st/embed/?id=' + eid, null, 12000);
+        const b = await r.text();
+        L.push('I3 embed /?id=' + eid + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 150).replace(/\s+/g, ' '));
+      } catch (e) { L.push('I3: ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    L.push('MODE3 OND FATTO.');
+  }
 }
