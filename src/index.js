@@ -3152,5 +3152,35 @@ async function testRive(ch, L, mode) {
     L.push('MODE4 FATTO.');
     return;
   }
+  if (mode === '5') {
+    // H5: base API vera trovata in H4a: bff.rivestream.app/api/v1 (piu' la
+    // via backendfetch con requestID=liveSports*). Probe dal worker con
+    // headers browser; se JSON, contesto attorno al canale richiesto.
+    const BFF = 'https://bff.rivestream.app/api/v1';
+    const paths = ['/streams', '/streams?category=all', '/categories', '/channels', '/iptv', '/live', '/events'];
+    for (const p of paths) {
+      try {
+        const r = await riveNav(BFF + p, { 'accept': 'application/json,text/plain,*/*', 'origin': 'https://www.rivestream.app' }, 12000);
+        const b = await r.text();
+        const iE = b.indexOf(ch.split(/\s+/)[0] || 'Euro');
+        L.push('H5 bff' + p + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 110).replace(/\s+/g, ' ') + (iE >= 0 ? ' | CANALE @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ''));
+      } catch (e) { L.push('H5 bff' + p + ': ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    // via backendfetch (base V = api/backendfetch del sito)
+    const reqs = ['liveSportsStreamFreeStreams', 'liveSportsStreamFreeCategories', 'iptv', 'iptvChannels', 'liveIptv'];
+    for (const q of reqs) {
+      for (const og of [RIVE_ORIGINS[0], RIVE_ORIGINS[1]]) {
+        try {
+          const r = await riveNav(og + '/api/backendfetch?requestID=' + q, { 'accept': 'application/json,text/plain,*/*' }, 12000);
+          const b = await r.text();
+          const iE = b.indexOf(ch.split(/\s+/)[0] || 'Euro');
+          L.push('H5 bf ' + q + ' @' + og.replace('https://', '') + ': HTTP ' + r.status + ' | len ' + b.length + (iE >= 0 ? ' | CANALE @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ' | head: ' + b.slice(0, 90).replace(/\s+/g, ' ')));
+          if (r.status < 400 && b.length > 100) break;
+        } catch (e) { L.push('H5 bf ' + q + '@' + og + ': ERR'); }
+      }
+    }
+    L.push('MODE5 FATTO.');
+    return;
+  }
   L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
 }
