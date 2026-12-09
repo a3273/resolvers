@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.72 - ONDEMAND EVENTI LIVE + DADDY P7 TOKEN (RIVE RIMOSSO)
+// TVNOW-CF v10.73 - DADDY CATENA TK + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.72';
+const VER = 'TVNOW-CF v10.73';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand|daddy7>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.72 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.73 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3503,6 +3503,40 @@ async function testDaddy7(ch, L) {
       } catch (e) { L.push('D3 ' + lab + ': ERR ' + (e && e.message)); }
     }
     if (found) { L.push('RISULTATO: player OK su ' + base.replace('https://', '')); return; }
+  }
+  // D7 (v10.73): catena tk da devtools utente: la pagina dembed fornisce
+  // tk=<exp>.<b64(ip)>.<md5> -> /api/playlist-token?slug=premium<id>&tk=<tk>
+  // -> JSON token -> master index.m3u8?t=<token>&_=<ms> (Origin dembed.st).
+  {
+    const pm7 = 'https://dembed.st/premiumtv/daddy.php?id=' + id;
+    try {
+      const r7 = await testGet(pm7, getBrowserHeaders('https://dembed.st/', ch + '|daddy'), 10000);
+      const h7 = r7.status < 400 ? await r7.text() : '';
+      L.push('D7 dembed page: HTTP ' + r7.status + ' | len ' + h7.length);
+      const tks = []; const reTk = /[0-9]{10}\.[A-Za-z0-9+/=]{12,30}\.[a-f0-9]{32}/g; let m7;
+      while ((m7 = reTk.exec(h7)) !== null && tks.length < 4) if (tks.indexOf(m7[0]) < 0) tks.push(m7[0]);
+      for (const k of ['tk', 'CHAL', 'playlist-token', 'challenge']) {
+        const seen = []; let c7 = 0, p7 = 0;
+        while (c7 < 2) { const i = h7.indexOf(k, p7); if (i < 0) break; p7 = i + k.length; const s = h7.slice(Math.max(0, i - 90), i + 130).replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); c7++; } }
+        if (seen.length) L.push('D7 [' + k + ']: ' + seen.join('  ||  ').slice(0, 900));
+      }
+      L.push('D7 tk trovati (' + tks.length + '): ' + tks.join(' | ').slice(0, 420));
+      for (const tk of tks.slice(0, 2)) {
+        try {
+          const r8 = await testGet('https://edge.wedd48c.top/api/playlist-token?slug=premium' + id + '&tk=' + encodeURIComponent(tk), { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/', 'origin': 'https://dembed.st' }, 10000);
+          const tb = await r8.text();
+          L.push('D7 playlist-token con tk: HTTP ' + r8.status + ' | ' + tb.slice(0, 170).replace(/\s+/g, ' '));
+          const tok8 = (tb.match(/"token":\s*"([^"]+)"/) || [])[1] || (/^[0-9]{10}\.[A-Za-z0-9+/=]+\.[a-f0-9]{32}$/.test(tb.trim()) ? tb.trim() : null);
+          if (tok8) {
+            const mu8 = 'https://edge.wedd48c.top/premium' + id + '/index.m3u8?t=' + encodeURIComponent(tok8) + '&_=' + Date.now();
+            const r9 = await testGet(mu8, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/', 'origin': 'https://dembed.st' }, 10000);
+            const t9 = r9.status < 400 ? await r9.text() : '';
+            L.push('D7 master t=: HTTP ' + r9.status + (t9.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ' | head: ' + t9.slice(0, 110).replace(/\s+/g, ' ')));
+            if (t9.indexOf('#EXTM3U') === 0) break;
+          }
+        } catch (e) { L.push('D7 token: ERR ' + (e && e.message)); }
+      }
+    } catch (e) { L.push('D7: ERR ' + (e && e.message)); }
   }
   L.push('DADDY7 FATTO.');
 }
