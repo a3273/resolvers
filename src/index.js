@@ -1,18 +1,17 @@
 // ============================================================================
-// TVNOW-CF v10.65 - RIVE IPTV DISCOVERY + WHITELIST RIVE
+// TVNOW-CF v10.66 - ONDEMAND.ST DISCOVERY (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v10.65 - Obiettivo: scoprire la catena IPTV di Rive (rivestream.app/iptv,
-//    lista "Private" con Eurosport 1/2 Italy, Sky, DAZN). Nessun repo pubblico
-//    documenta l'endpoint live (i moduli community coprono solo il VOD:
-//    scrapper.rivestream.app/api/provider + backendfetch + secretKey
-//    MurmurHash, stream incapsulati in proxy.valhallastream.com/m3u8-proxy
-//    che richiede Referer/Origin di rivestream). Aggiunto /test?name=rive
-//    (discovery: pagina /iptv -> buildId/props/data route /_next/data/<id>/
-//    iptv.json -> chunk /_next/static -> endpoint /api/ inline e nei chunk ->
-//    probe). Whitelist + origini rivestream (app/pro/st/cz/win, scrapper,
-//    watch) + proxy.valhallastream.com + cors.corsflix.net + img1.hscow.com.
-//    NTV/Vavoo/Daddy/Famelack invariati (v10.63/64).
+// v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
+//    whitelist). Nuovo obiettivo: ondemand.st/livetv (famiglia DamiTV,
+//    mirror OnDemand) con molti canali Italy. La pagina e' un unico HTML
+//    da ~845KB con JS offuscato inline (solo hls.min.js e mpegts.min.js
+//    esterni), anti-devtools lato client; la griglia Italy e' nell'SSR e
+//    gli endpoint sono nella string table offuscata. /test?name=ondemand
+//    auto: pagina -> grepping locale (papi/api/m3u8/token/Italy/href/url/
+//    string table) -> probe GET; POST /papi/hls-token ritorna 404 (il path
+//    esatto va trovato nella string table). NTV/Vavoo/Daddy/Famelack
+//    invariati (v10.63/64).
 //
 // v10.64 - Test live v10.63: NTV OK e NIENTE piu' DISCONTINUITY (dump pulito),
 //    famelack OK (master 4 varianti tutte avc). /test matchora: search e
@@ -178,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.65';
+const VER = 'TVNOW-CF v10.66';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -223,9 +222,6 @@ const HOST_WHITELIST = [
   '102.129.186.182','team-tv.co',
   'r.eu.cdn-redge.media','n-2-2.eu.cdn-redge.media',
   'matchora.st','matchora.pro','matchora.to','edge.matchora.pro',  // v10.64: relay matchora
-  // v10.65: rive (rivestream) + relay HLS
-  'rivestream.app','rivestream.pro','rivestream.st','rivestream.cz','rivestream.win','rivestream.org',
-  'scrapper.rivestream.app','watch.rivestream.app','proxy.valhallastream.com','cors.corsflix.net','img1.hscow.com',
   'screenistream.xyz','popcdn.day','thisnot.business','tim-streams.com','tims-001.servehttp.com',
   'raw.githubusercontent.com',
   'www.cloudflare.com'
@@ -2652,10 +2648,10 @@ function uso(P) { return [VER,'',
     '  /debug                     contatori completi',
     '  /test?name=<p>&ch=<c>      catena completa di risoluzione dei candidati',
     '                             nuovi (matchora, mediahosting, freeshot,',
-    '                             timstreams, famelack, damitv, rive);',
-    '                             rive = discovery catena IPTV; k= se token',
+    '                             timstreams, famelack, damitv, ondemand);',
+    '                             ondemand = discovery /livetv; k= se token',
     '',
-    'v10.65: provider ntv/vavoo/daddy/famelack; /test candidati; rive discovery.',''].join('\n'); }
+    'v10.66: provider ntv/vavoo/daddy/famelack; /test candidati; ondemand discovery.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
@@ -2751,8 +2747,8 @@ async function testEp(u, env) {
   const chRaw = u.searchParams.get('ch') || '';
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
-  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|rive>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.65 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand>&ch=<canale>', 200, TXT());
+  const L = ['TVNOW-CF v10.66 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -2760,8 +2756,7 @@ async function testEp(u, env) {
     else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
     else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
     else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
-    else if (name === 'rive') await testRive(ch || 'eurosport 1', L, u.searchParams.get('mode') || '');
-    else if (name === 'ondemand') await testOndemand(ch || 'italy', L);
+    else if (name === 'ondemand') await testOndemand(ch || 'italy', L, u.searchParams.get('mode') || '');
     else return R('provider sconosciuto: ' + name, 200, TXT());
   } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
   L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
@@ -2944,341 +2939,6 @@ async function testDamitv(ch, L) {
   L.push('canali trovati (' + hits.length + '): ' + (hits.length ? hits.slice(0, 6).join(' | ') : 'nessuno'));
   L.push('NOTA: i canali /c/ di DamitV sono rest TikTok (segmenti PNG zlib decodificati dal browser): non servibili direttamente dal worker.');
 }
-// v10.65: discovery catena IPTV di Rive. Output diagnostico, nessun side
-// effect: (S0) baseline VOD nota su scrapper.rivestream.app; (S1) pagina
-// /iptv dalle origini rivestream; (S2) hint HTML: buildId, href canali,
-// endpoint /api/ inline, chunk /_next; (S3) data route /_next/data/<buildId>/
-// iptv.json (props SSR complete, spesso contengono la lista canali con id);
-// (S4) fetch dei chunk JS e grep degli endpoint /api/; (S5) probe dei
-// candidati trovati. Budget: max ~20 subrequest per invocazione.
-const RIVE_ORIGINS = ['https://www.rivestream.app', 'https://rivestream.pro', 'https://rivestream.st', 'https://rivestream.cz'];
-const RIVE_REF = 'https://www.rivestream.app/';
-function riveNav(url, extra, ms) {
-  return testGet(url, Object.assign({
-    'user-agent': UA_TEST,
-    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'accept-language': 'en-US,en;q=0.9',
-    'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'none',
-    'referer': RIVE_REF
-  }, extra || {}), ms || 15000);
-}
-// v10.65: port della secretKey di Rive (da MXFia19/module-sora
-// rivestream/rivestream.js, port fedele del chunk _app del sito):
-// salt da word list + doppio hash murmur-like + base64 ASCII.
-const RIVE_SALTS = ['4Z7lUo', 'gwIVSMD', 'PLmz2elE2v', 'Z4OFV0', 'SZ6RZq6Zc', 'zhJEFYxrz8', 'FOm7b0', 'axHS3q4KDq', 'o9zuXQ', '4Aebt', 'wgjjWwKKx', 'rY4VIxqSN', 'kfjbnSo', '2DyrFA1M', 'YUixDM9B', 'JQvgEj0', 'mcuFx6JIek', 'eoTKe26gL', 'qaI9EVO1rB', '0xl33btZL', '1fszuAU', 'a7jnHzst6P', 'wQuJkX', 'cBNhTJlEOf', 'KNcFWhDvgT', 'XipDGjST', 'PCZJlbHoyt', '2AYnMZkqd', 'HIpJh', 'KH0C3iztrG', 'W81hjts92', 'rJhAT', 'NON7LKoMQ', 'NMdY3nsKzI', 't4En5v', 'Qq5cOQ9H', 'Y9nwrp', 'VX5FYVfsf', 'cE5SJG', 'x1vj1', 'HegbLe', 'zJ3nmt4OA', 'gt7rxW57dq', 'clIE9b', 'jyJ9g', 'B5jXjMCSx', 'cOzZBZTV', 'FTXGy', 'Dfh1q1', 'ny9jqZ2POI', 'X2NnMn', 'MBtoyD', 'qz4Ilys7wB', '68lbOMye', '3YUJnmxp', '1fv5Imona', 'PlfvvXD7mA', 'ZarKfHCaPR', 'owORnX', 'dQP1YU', 'dVdkx', 'qgiK0E', 'cx9wQ', '5F9bGa', '7UjkKrp', 'Yvhrj', 'wYXez5Dg3', 'pG4GMU', 'MwMAu', 'rFRD5wlM'];
-function riveAsciiToBase64(text) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let out = '';
-  for (let i = 0; i < text.length; i += 3) {
-    const a = text.charCodeAt(i) & 255;
-    const b = i + 1 < text.length ? text.charCodeAt(i + 1) & 255 : NaN;
-    const c = i + 2 < text.length ? text.charCodeAt(i + 2) & 255 : NaN;
-    out += alphabet[a >> 2];
-    out += alphabet[((a & 3) << 4) | (isNaN(b) ? 0 : (b >> 4))] + (isNaN(b) ? '=' : '');
-    out += isNaN(b) ? '' : alphabet[((b & 15) << 2) | (isNaN(c) ? 0 : (c >> 6))] + (isNaN(c) ? '=' : alphabet[c & 63]);
-  }
-  return out;
-}
-function riveInnerHash(input) {
-  const e = String(input);
-  let t = 0;
-  for (let n = 0; n < e.length; n++) {
-    const r = e.charCodeAt(n);
-    t = r + (t << 6) + (t << 16) - t >>> 0;
-    const i = (t << n % 5 | t >>> 32 - n % 5) >>> 0;
-    t ^= (i ^ (r << n % 7 | r >>> 8 - n % 7)) >>> 0;
-    t = t + (t >>> 11 ^ t << 3) >>> 0;
-  }
-  t ^= t >>> 15;
-  t = (65535 & t) * 49842 + (((t >>> 16) * 49842 & 65535) << 16) >>> 0;
-  t ^= t >>> 13;
-  t = (65535 & t) * 40503 + (((t >>> 16) * 40503 & 65535) << 16) >>> 0;
-  t ^= t >>> 16;
-  return t.toString(16).padStart(8, '0');
-}
-function riveOuterHash(input) {
-  const t = String(input);
-  let n = 3735928559 ^ t.length;
-  for (let e = 0; e < t.length; e++) {
-    let r = t.charCodeAt(e);
-    r ^= (131 * e + 89 ^ r << e % 5) & 255;
-    n = (n << 7 | n >>> 25) >>> 0 ^ r;
-    const lo = (65535 & n) * 60205;
-    const hi = (n >>> 16) * 60205 << 16;
-    n = lo + hi >>> 0;
-    n ^= n >>> 11;
-  }
-  n ^= n >>> 15;
-  n = (65535 & n) * 49842 + ((n >>> 16) * 49842 << 16) >>> 0;
-  n ^= n >>> 13;
-  n = (65535 & n) * 40503 + ((n >>> 16) * 40503 << 16) >>> 0;
-  n ^= n >>> 16;
-  n = (65535 & n) * 10196 + ((n >>> 16) * 10196 << 16) >>> 0;
-  n ^= n >>> 15;
-  return n.toString(16).padStart(8, '0');
-}
-function riveSecretKey(id) {
-  if (id === undefined || id === null || id === '') return 'rive';
-  try {
-    const text = String(id);
-    let salt, cut;
-    if (isNaN(Number(id))) {
-      const sum = text.split('').reduce(function (acc, ch2) { return acc + ch2.charCodeAt(0); }, 0);
-      salt = RIVE_SALTS[sum % RIVE_SALTS.length] || riveAsciiToBase64(text);
-      cut = Math.floor(sum % text.length / 2);
-    } else {
-      const num = Number(id);
-      salt = RIVE_SALTS[num % RIVE_SALTS.length] || riveAsciiToBase64(text);
-      cut = Math.floor(num % text.length / 2);
-    }
-    const salted = text.slice(0, cut) + salt + text.slice(cut);
-    return riveAsciiToBase64(riveOuterHash(riveInnerHash(salted)));
-  } catch (e) { return 'topSecret'; }
-}
-async function testRive(ch, L, mode) {
-  try {
-    const r = await testGet('https://scrapper.rivestream.app/api/provider?provider=citadel&id=550', { 'user-agent': UA_TEST, 'referer': RIVE_REF });
-    const b = await r.text();
-    L.push('S0 scrapper VOD (baseline nota): HTTP ' + r.status + ' | len ' + b.length + (b.indexOf('.m3u8') >= 0 ? ' | m3u8 presenti OK' : ''));
-  } catch (e) { L.push('S0 scrapper VOD: ERR ' + (e && e.message ? e.message : String(e))); }
-  let page = null, pog = null;
-  for (const og of RIVE_ORIGINS) {
-    try {
-      const r = await riveNav(og + '/iptv');
-      const b = await r.text();
-      L.push('S1 ' + og.replace('https://', '') + '/iptv: HTTP ' + r.status + ' | len ' + b.length);
-      if (r.status < 300 && b.length > 5000) { page = b; pog = og; break; }
-    } catch (e) { L.push('S1 ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); }
-  }
-  if (!page) { L.push('S1: nessuna pagina /iptv leggibile'); return; }
-  const buildId = (page.match(/"buildId":"([^"]+)"/) || [])[1];
-  L.push('S2 buildId: ' + (buildId || 'NON TROVATO'));
-  let m;
-  const hrefs = [];
-  const reA = /<a[^>]+href="([^"]+)"[^>]*>/gi; let nA = 0;
-  while ((m = reA.exec(page)) !== null && nA < 12) { const h = m[1]; if (h.indexOf('iptv') >= 0 || h.indexOf('channel') >= 0 || h.indexOf('watch') >= 0 || h.indexOf('live') >= 0) { hrefs.push(h); nA++; } }
-  L.push('S2 href canale: ' + (hrefs.length ? hrefs.slice(0, 6).join(' | ') : 'NESSUNO (lista senza link o client-side)'));
-  const apiIn = [];
-  const reApi = /["'](\/api\/[a-zA-Z0-9_\-\/\?=&%\.]+)["']/g; let nI = 0;
-  while ((m = reApi.exec(page)) !== null && nI < 10) { if (apiIn.indexOf(m[1]) < 0) apiIn.push(m[1]); nI++; }
-  L.push('S2 api inline: ' + (apiIn.length ? apiIn.slice(0, 8).join(' | ') : 'NESSUNA'));
-  const chunks = [];
-  const reS = /<script[^>]+src="(\/_next\/[^"]+\.js)"/gi; let nS = 0;
-  while ((m = reS.exec(page)) !== null && nS < 10) { chunks.push(m[1]); nS++; }
-  L.push('S2 chunk: ' + (chunks.length ? chunks.length + ' trovati (primi: ' + chunks.slice(0, 3).join(' | ') + ')' : 'NESSUNO'));
-  if (buildId) {
-    try {
-      const r = await riveNav(pog + '/_next/data/' + buildId + '/iptv.json');
-      const b = await r.text();
-      L.push('S3 data route: HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 160).replace(/\s+/g, ' '));
-      if (r.status < 300 && b.length > 100) {
-        const hit = b.indexOf('Eurosport');
-        if (hit >= 0) L.push('S3 props Eurosport @' + hit + ': ' + b.slice(Math.max(0, hit - 150), hit + 300).replace(/\s+/g, ' '));
-        const ids = b.match(/"(?:id|slug|ch)"\s*:\s*"?[A-Za-z0-9_\-]{2,40}"?/g);
-        if (ids) L.push('S3 id/slug (' + ids.length + ', primi): ' + ids.slice(0, 8).join(' | '));
-      }
-    } catch (e) { L.push('S3: ERR ' + (e && e.message ? e.message : String(e))); }
-  }
-  const found = [];
-  for (const c of (mode === '3' ? [] : chunks.slice(0, 6))) {
-    try {
-      const r = await riveNav(pog + c);
-      const b = await r.text();
-      if (r.status >= 400 || b.length < 100) continue;
-      const reF = /["'`](\/api\/[a-zA-Z0-9_\-\/\?=&%\.]+)["'`]/g;
-      while ((m = reF.exec(b)) !== null) { if (found.indexOf(m[1]) < 0) found.push(m[1]); }
-      if (b.indexOf('backendfetch') >= 0 && found.indexOf('/api/backendfetch') < 0) found.push('/api/backendfetch');
-      const reQ = /requestID=([a-zA-Z0-9_\-]+)/g;
-      while ((m = reQ.exec(b)) !== null) { const v = 'requestID=' + m[1]; if (found.indexOf(v) < 0) found.push(v); }
-    } catch (e) {}
-  }
-  L.push('S4 endpoint nei chunk: ' + (found.length ? found.slice(0, 14).join(' | ') : 'NESSUNO'));
-  const guess = apiIn.concat(found.filter(function (x) { return x.indexOf('/api/') === 0; })).slice(0, 8);
-  for (const g of (mode === '2' ? [] : guess)) {
-    try {
-      const r = await riveNav(pog + g);
-      const b = await r.text();
-      L.push('S5 ' + g + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 120).replace(/\s+/g, ' '));
-    } catch (e) { L.push('S5 ' + g + ': ERR'); }
-  }
-  if (mode === '2') {
-    // deep: fetch di TUTTI i chunk e dump dei contesti intorno alle parole
-    // chiave IPTV/live/channel/stream/proxy/api/m3u8 (il fetcher esterno
-    // blocca /grep con dominio rive nell'URL, quindi il grepping lo fa il
-    // worker e restituisce solo i contesti).
-    const pats = [
-      ['api', /["'`](\/api\/[^"'`\s]{2,80})["'`]/g, 10],
-      ['reqid', /requestID=([a-zA-Z0-9_\-]+)/g, 10],
-      ['valhalla', /.{70}valhalla.{70}/gi, 6],
-      ['corsflix', /.{70}corsflix.{70}/gi, 4],
-      ['scrapper', /.{70}scrapper.{70}/gi, 4],
-      ['m3u8', /.{70}\.m3u8.{40}/g, 8],
-      ['proxy', /.{60}m3u8-proxy.{60}/gi, 6],
-      ['chan', /[a-zA-Z0-9_]{0,20}(?:Channel|channel)[a-zA-Z0-9_]{2,30}/g, 10],
-      ['live', /[a-zA-Z0-9_]{0,15}(?:Live|live)[A-Z][a-zA-Z0-9_]{2,30}/g, 10],
-      ['iptv', /.{60}[Ii]ptv.{60}/g, 8]
-    ];
-    // fetch in parallelo dei chunk non coperti da S4 (i primi 6 sono gia'
-    // stati analizzati), timeout 10s: la sequenza da 10 x 15s mandava in
-    // timeout la risposta
-    const todo = chunks.slice(6);
-    const bodies = await Promise.all(todo.map(async function (c) {
-      try { const r = await riveNav(pog + c, { }, 10000); const b = await r.text(); return { c: c, st: r.status, b: (r.status < 400 ? b : '') }; }
-      catch (e) { return { c: c, st: 0, b: '', err: (e && e.message ? e.message : String(e)) }; }
-    }));
-    for (const one of bodies) {
-      if (!one.b) { L.push('D ' + one.c.split('/').pop() + ': HTTP ' + one.st + (one.err ? ' ERR ' + one.err : '') + (one.b === '' && one.st < 400 ? ' (vuoto)' : '')); continue; }
-      const shortC = one.c.split('/').pop();
-      for (const p of pats) {
-        const re = p[1]; re.lastIndex = 0;
-        const seen = []; let cnt = 0, mm;
-        while ((mm = re.exec(one.b)) !== null && cnt < p[2]) {
-          const s = mm[0].replace(/\s+/g, ' ');
-          if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
-          if (!mm[0].length) re.lastIndex++;
-        }
-        if (seen.length) L.push('D ' + shortC + ' [' + p[0] + '] x' + seen.length + ': ' + seen.slice(0, p[2]).join('  ||  ').slice(0, 1400));
-      }
-    }
-    L.push('DEEP FATTO: 10/10 chunk analizzati, contesti sopra.');
-    return;
-  }
-  if (mode === '3') {
-    // H1: nell'HTML SSR di /iptv, contesti attorno a streamUrl e all'oggetto
-    // JSON del canale richiesto (la lista canali e' server-renderizzata:
-    // se porta gia' gli id, la catena parte da li')
-    let m;
-    const su = []; const reSu = /.{100}streamUrl.{140}/g; let c1 = 0;
-    while ((m = reSu.exec(page)) !== null && c1 < 6) { su.push(m[0].replace(/\s+/g, ' ')); c1++; }
-    L.push('H1 streamUrl nell\'SSR (' + c1 + '): ' + (su.length ? su.join('  ||  ').slice(0, 1800) : 'ASSENTE'));
-    const q = ch.split(/\s+/)[0] || 'Eurosport';
-    const near = []; const reNear = new RegExp('.{60}' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '.{420}', 'gi'); let c2 = 0;
-    while ((m = reNear.exec(page)) !== null && c2 < 2) { near.push(m[0].replace(/\s+/g, ' ')); c2++; }
-    L.push('H1 oggetto canale (' + q + '): ' + (near.length ? near.join('  ||  ').slice(0, 1600) : 'NON TROVATO NELL\'SSR'));
-    // H2: quale chunk definisce /api/v1/streams|categories (contesto, in parallelo)
-    const h2bodies = await Promise.all(chunks.map(async function (c) {
-      try { const r = await riveNav(pog + c, null, 10000); const b = await r.text(); return { c: c, b: (r.status < 400 ? b : '') }; }
-      catch (e) { return { c: c, b: '' }; }
-    }));
-    for (const one of h2bodies) {
-      if (!one.b) continue;
-      const reV = /.{130}api\/v1\/(?:streams|categories).{130}/g;
-      const seen = []; let cnt = 0;
-      while ((m = reV.exec(one.b)) !== null && cnt < 4) { seen.push(m[0].replace(/\s+/g, ' ')); cnt++; }
-      if (seen.length) L.push('H2 ' + one.c.split('/').pop() + ': ' + seen.join('  ||  ').slice(0, 1600));
-    }
-    // H3: probe diretto delle API v1 su due origini
-    for (const og of [RIVE_ORIGINS[0], RIVE_ORIGINS[1]]) {
-      for (const path of ['/api/v1/categories', '/api/v1/streams', '/api/v1/streams?category=iptv']) {
-        try {
-          const r = await riveNav(og + path, null, 10000);
-          const b = await r.text();
-          L.push('H3 ' + og.replace('https://', '') + path + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 150).replace(/\s+/g, ' '));
-        } catch (e) { L.push('H3 ' + og + path + ': ERR ' + (e && e.message ? e.message : String(e))); }
-      }
-    }
-    L.push('MODE3 FATTO.');
-    return;
-  }
-  if (mode === '4') {
-    let m;
-    // H4a: chunk _app -> host API assoluti + contesti liveSports/iptv
-    // (la mappa endpoint usa una base E variabile da ricostruire)
-    const appC = chunks.find(function (c) { return c.indexOf('_app') >= 0; });
-    if (appC) {
-      try {
-        const r = await riveNav(pog + appC, null, 12000);
-        const b = await r.text();
-        L.push('H4a ' + appC.split('/').pop() + ': HTTP ' + r.status + ' | len ' + b.length);
-        if (r.status < 400 && b.length > 100) {
-          const hosts = []; const reH = /https:\/\/[a-zA-Z0-9.\-]+\.[a-z]{2,}(?:\/api[^"'`\\ \)]{0,60})?/g; let n = 0;
-          while ((m = reH.exec(b)) !== null && n < 30) { if (hosts.indexOf(m[0]) < 0) hosts.push(m[0]); n++; }
-          L.push('H4a host API (' + hosts.length + '): ' + hosts.join(' | ').slice(0, 1500));
-          const reC = /.{350}liveSportsStreamFreeStreams.{250}/g; const cs = []; let k = 0;
-          while ((m = reC.exec(b)) !== null && k < 2) { cs.push(m[0].replace(/\s+/g, ' ')); k++; }
-          L.push('H4a ctx streamFree: ' + (cs.join('  ||  ') || 'NO').slice(0, 1900));
-          const reI = /.{100}[Ii]ptv.{120}/g; const is = []; k = 0;
-          while ((m = reI.exec(b)) !== null && k < 6) { is.push(m[0].replace(/\s+/g, ' ')); k++; }
-          L.push('H4a ctx iptv: ' + (is.join('  ||  ') || 'NO').slice(0, 1700));
-        }
-      } catch (e) { L.push('H4a: ERR ' + (e && e.message ? e.message : String(e))); }
-    } else L.push('H4a: chunk _app non trovato in S2');
-    // H4b: /iptv dal mirror .pro/.st (SSR con la lista canali: l'origin .app
-    // non contiene i nomi canale, come visto in mode=3)
-    for (const og of [RIVE_ORIGINS[1], RIVE_ORIGINS[2]]) {
-      try {
-        const r = await riveNav(og + '/iptv', null, 12000);
-        const b = await r.text();
-        L.push('H4b ' + og.replace('https://', '') + '/iptv: HTTP ' + r.status + ' | len ' + b.length + ' | Private? ' + (b.indexOf('Private Channels') >= 0) + ' | Eurosport? ' + (b.toLowerCase().indexOf('eurosport') >= 0));
-        if (r.status < 300 && b.indexOf('Private Channels') >= 0) {
-          const su = []; const reSu = /.{100}streamUrl.{140}/g; let c1 = 0;
-          while ((m = reSu.exec(b)) !== null && c1 < 6) { su.push(m[0].replace(/\s+/g, ' ')); c1++; }
-          L.push('H4b streamUrl (' + c1 + '): ' + (su.join('  ||  ') || 'ASSENTE').slice(0, 1800));
-          const q = ch.split(/\s+/)[0] || 'Eurosport';
-          const reNear = new RegExp('.{60}' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '.{420}', 'gi');
-          const near = []; let c2 = 0;
-          while ((m = reNear.exec(b)) !== null && c2 < 2) { near.push(m[0].replace(/\s+/g, ' ')); c2++; }
-          L.push('H4b oggetto ' + q + ': ' + (near.join('  ||  ') || 'NO').slice(0, 1700));
-          break;
-        }
-      } catch (e) { L.push('H4b ' + og + ': ERR ' + (e && e.message ? e.message : String(e))); }
-    }
-    L.push('MODE4 FATTO.');
-    return;
-  }
-  if (mode === '5') {
-    // H5: base API vera trovata in H4a: bff.rivestream.app/api/v1 (piu' la
-    // via backendfetch con requestID=liveSports*). Probe dal worker con
-    // headers browser; se JSON, contesto attorno al canale richiesto.
-    const BFF = 'https://bff.rivestream.app/api/v1';
-    const paths = ['/streams', '/streams?category=all', '/categories', '/channels', '/iptv', '/live', '/events'];
-    for (const p of paths) {
-      try {
-        const r = await riveNav(BFF + p, { 'accept': 'application/json,text/plain,*/*', 'origin': 'https://www.rivestream.app' }, 12000);
-        const b = await r.text();
-        const iE = b.indexOf(ch.split(/\s+/)[0] || 'Euro');
-        L.push('H5 bff' + p + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 110).replace(/\s+/g, ' ') + (iE >= 0 ? ' | CANALE @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ''));
-      } catch (e) { L.push('H5 bff' + p + ': ERR ' + (e && e.message ? e.message : String(e))); }
-    }
-    // via backendfetch (base V = api/backendfetch del sito)
-    const reqs = ['liveSportsStreamFreeStreams', 'liveSportsStreamFreeCategories', 'iptv', 'iptvChannels', 'liveIptv'];
-    for (const q of reqs) {
-      for (const og of [RIVE_ORIGINS[0], RIVE_ORIGINS[1]]) {
-        try {
-          const r = await riveNav(og + '/api/backendfetch?requestID=' + q, { 'accept': 'application/json,text/plain,*/*' }, 12000);
-          const b = await r.text();
-          const iE = b.indexOf(ch.split(/\s+/)[0] || 'Euro');
-          L.push('H5 bf ' + q + ' @' + og.replace('https://', '') + ': HTTP ' + r.status + ' | len ' + b.length + (iE >= 0 ? ' | CANALE @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ' | head: ' + b.slice(0, 90).replace(/\s+/g, ' ')));
-          if (r.status < 400 && b.length > 100) break;
-        } catch (e) { L.push('H5 bf ' + q + '@' + og + ': ERR'); }
-      }
-    }
-    L.push('MODE5 FATTO.');
-    return;
-  }
-  if (mode === '6') {
-    // H6: backendfetch con secretKey calcolata (algoritmo portato sopra).
-    // Massimo 5 chiamate per non aggravare il rate limit (429 visto in mode=5).
-    const tries = [
-      'requestID=liveSportsStreamFreeStreams&secretKey=rive',
-      'requestID=liveSportsStreamFreeCategories&secretKey=rive',
-      'requestID=liveSportsStreamFreeStreams&secretKey=' + encodeURIComponent(riveSecretKey('liveSportsStreamFreeStreams')),
-      'requestID=liveSportsStreamFreeStreams&secretKey=' + encodeURIComponent(riveSecretKey('live')),
-      'requestID=VideoProviderServices&secretKey=rive&proxyMode=undefined'
-    ];
-    for (const q of tries) {
-      try {
-        const r = await riveNav(RIVE_ORIGINS[0] + '/api/backendfetch?' + q, { 'accept': 'application/json,text/plain,*/*' }, 12000);
-        const b = await r.text();
-        const iE = b.indexOf('Euro');
-        L.push('H6 ' + q.slice(0, 70) + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 170).replace(/\s+/g, ' ') + (iE >= 0 ? ' | EURO @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ''));
-      } catch (e) { L.push('H6: ERR ' + (e && e.message ? e.message : String(e))); }
-    }
-    L.push('MODE6 FATTO. (se 429: riprovare dopo qualche minuto)');
-    return;
-  }
-  L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
-}
 // v10.65: discovery ondemand.st/livetv (famiglia DamiTV, mirror OnDemand).
 // Modalita' auto unica: O1 pagina /livetv (SSR/anti-devtools), O2 chunk JS
 // in parallelo con contesti hls-token/mint/italy/channel//c/, O3 probe GET
@@ -3299,7 +2959,7 @@ async function ondNav(url, extra, ms) {
 async function ondPost(url, body, ms) {
   return fetchT(url, { method: 'POST', headers: { 'user-agent': UA_TEST, 'accept': 'application/json,text/plain,*/*', 'content-type': 'application/json', 'origin': OND_ORIGIN, 'referer': OND_REF }, body: body || '{}', cf: TEST_CF }, ms || 12000);
 }
-async function testOndemand(ch, L) {
+async function testOndemand(ch, L, mode) {
   let m;
   let page = '';
   try { const r = await ondNav(OND_ORIGIN + '/livetv'); page = await r.text(); L.push('O1 /livetv: HTTP ' + r.status + ' | len ' + page.length + ' | head: ' + page.slice(0, 120).replace(/\s+/g, ' ')); }
@@ -3350,4 +3010,48 @@ async function testOndemand(ch, L) {
     L.push('O4 POST /papi/hls-token {}: HTTP ' + r.status + ' | head: ' + b.slice(0, 200).replace(/\s+/g, ' '));
   } catch (e) { L.push('O4: ERR ' + (e && e.message ? e.message : String(e))); }
   L.push('OND AUTOMATICO FATTO.');
+  if (mode === '2' && page.length > 100000) {
+    // O5: pagina unica offuscata (~845KB): grepping locale. La string table
+    // _0xNNNN contiene le stringhe; cerchiamo contesti leggibili e la
+    // struttura della tabella.
+    let m;
+    const pats = [
+      ['papi', /.{70}papi.{90}/gi, 8],
+      ['api', /.{70}(?:\/api\/|api\.php|\.php).{80}/g, 8],
+      ['m3u8', /.{80}m3u8.{80}/gi, 8],
+      ['token', /.{70}token.{100}/gi, 8],
+      ['hls', /.{60}hls-token|mint|hlsToken.{80}/gi, 6],
+      ['italy', /.{50}Italy.{260}/g, 5],
+      ['iframe', /.{70}iframe.{90}/gi, 6]
+    ];
+    for (const p of pats) {
+      const re = p[1]; re.lastIndex = 0;
+      const seen = []; let cnt = 0, mm;
+      while ((mm = re.exec(page)) !== null && cnt < p[2]) {
+        const s = mm[0].replace(/\s+/g, ' ');
+        if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
+        if (!mm[0].length) re.lastIndex++;
+      }
+      if (seen.length) L.push('O5 [' + p[0] + '] x' + seen.length + ': ' + seen.join('  ||  ').slice(0, 2000));
+    }
+    // host assoluti (dedup per host)
+    const hosts = []; const reH = /https?:\/\/[a-zA-Z0-9.\-]+\.[a-z]{2,}/g; let n = 0;
+    while ((m = reH.exec(page)) !== null && n < 400) { const h = m[0]; if (hosts.indexOf(h) < 0 && hosts.length < 25) hosts.push(h); n++; }
+    L.push('O5 host (' + hosts.length + '): ' + hosts.join(' | ').slice(0, 1200));
+    // markup canali: href e data-attribute
+    const hrefs = []; const reA = /<a[^>]{0,150}href="([^"]{1,120})"/g; n = 0;
+    while ((m = reA.exec(page)) !== null && n < 40) { const h = m[1]; if (hrefs.indexOf(h) < 0 && hrefs.length < 15) hrefs.push(h); n++; }
+    L.push('O5 href (' + hrefs.length + '): ' + hrefs.join(' | ').slice(0, 900));
+    const dats = []; const reD = /data-[a-z-]+="[^"]{1,80}"/g; n = 0;
+    while ((m = reD.exec(page)) !== null && n < 60) { const d = m[0]; if (dats.indexOf(d) < 0 && dats.length < 15) dats.push(d); n++; }
+    L.push('O5 data-attr (' + dats.length + '): ' + dats.join(' | ').slice(0, 900));
+    // string table: primo elemento lungo di array di stringhe offuscate
+    const reT = /\[\s*'(?:[^'\\]|\\.){2,80}'(?:\s*,\s*'(?:[^'\\]|\\.){2,80}'){15,}\s*\]/g;
+    const tab = reT.exec(page);
+    L.push('O5 string table: ' + (tab ? 'TROVATA @' + tab.index + ' len ' + tab[0].length + ' | primi 700: ' + tab[0].slice(0, 700).replace(/\s+/g, ' ') : 'NON TROVATA con pattern standard'));
+    // funzione decodificatore (pattern _0xNNNN(a,b))
+    const reF = /function\s+_0x[a-f0-9]+\([^)]*\)\{[\s\S]{0,300}/g; let f1 = reF.exec(page);
+    L.push('O5 decodificatore: ' + (f1 ? f1[0].slice(0, 320).replace(/\s+/g, ' ') : 'NO'));
+    L.push('O5 DEEP FATTO.');
+  } else if (mode === '2') { L.push('O5 saltato: pagina non grande (probabile blocco); rilanciare.'); }
 }
