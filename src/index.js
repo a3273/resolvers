@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.68 - ONDEMAND.ST CATENA /c/ (RIVE RIMOSSO)
+// TVNOW-CF v10.69 - ONDEMAND.ST CATENA /c/ (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.68';
+const VER = 'TVNOW-CF v10.69';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.68 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.69 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3250,5 +3250,55 @@ async function testOndemand(ch, L, mode) {
       } catch (e) { L.push('M5 ' + ep + ': ERR'); }
     }
     L.push('MODE6 OND FATTO.');
+  }
+  if (mode === '7') {
+    // N1 (v10.69): catena pulita extract-url -> hlsUrl (messi.damitv.st,
+    // /live-hls/channel/<slug>/playlist.m3u8?tk&e): verificare playlist reale.
+    for (const id of ['247-nfl-network', '247-dl-70']) {
+      try {
+        const r = await testGet('https://damitv.st/papi/extract-url/' + id, {
+          'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/embed/?id=' + id
+        }, 12000);
+        const b = await r.text();
+        L.push('N1 ' + id + ': HTTP ' + r.status + ' | ' + b.slice(0, 260).replace(/\s+/g, ' '));
+        let hu = (b.match(/"hlsUrl":"([^"]+)"/) || [])[1];
+        if (hu) {
+          const u = hu.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
+          const r2 = await testGet(u, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/' }, 12000);
+          const b2 = await r2.text();
+          L.push('N1 ' + id + ' playlist: HTTP ' + r2.status + ' | len ' + b2.length + ' | head: ' + b2.slice(0, 400).replace(/\s+/g, ' ') + (b2.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+        }
+      } catch (e) { L.push('N1 ' + id + ': ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    // N2: tutti i 24/7 di matches/all + IT-like in /papi/api/streams
+    try {
+      const r = await testGet('https://damitv.st/papi/matches/all', { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/' }, 15000);
+      const j = JSON.parse(await r.text());
+      const c247 = (Array.isArray(j) ? j : []).filter(function (x) { return x && (String(x.category || '') === '24/7-streams' || /^247-/.test(String(x.id || ''))); });
+      L.push('N2 24/7 (' + c247.length + '): ' + c247.slice(0, 20).map(function (x) { return x.id + '::' + x.title; }).join(' | ').slice(0, 2000));
+    } catch (e) { L.push('N2: ERR ' + (e && e.message ? e.message : String(e))); }
+    try {
+      const r = await testGet('https://damitv.st/papi/api/streams', { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/' }, 15000);
+      const b = await r.text();
+      const itT = []; const reS7 = /"name":\s*"([^"]{1,80})"/g; let mS7, nS7 = 0;
+      const itPat7 = /ital|sky|dazn|eurosport|\brai\b|mediaset|la7|sportitalia/i;
+      while ((mS7 = reS7.exec(b)) !== null && nS7 < 900) { nS7++; if (itPat7.test(mS7[1]) && itT.indexOf(mS7[1]) < 0 && itT.length < 25) itT.push(mS7[1]); }
+      L.push('N2 api/streams: HTTP ' + r.status + ' | len ' + b.length + ' | IT-like (' + itT.length + ' su ' + nS7 + '): ' + itT.join(' | ').slice(0, 1200));
+    } catch (e) { L.push('N2 streams: ERR ' + (e && e.message ? e.message : String(e))); }
+    // N3: probe /papi/tv/ (route esiste: player usa /papi/tv/ come classe URL)
+    for (const p of ['all', 'list', 'channels', 'index', '1', '542', 'ita', 'italia', '247-nfl-network']) {
+      try {
+        const r = await testGet('https://ondemand.st/papi/tv/' + p, { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://ondemand.st/livetv' }, 9000);
+        const b = await r.text();
+        L.push('N3 /papi/tv/' + p + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 120).replace(/\s+/g, ' '));
+      } catch (e) { L.push('N3 /papi/tv/' + p + ': ERR'); }
+    }
+    // N4: cosa contiene davvero la pagina /livetv (conteggi + contesti italy)
+    const cnts = [['"embed"', /"embed"/g], ['embed/?id=', /embed\/\?id=/g], ['247-', /247-/g], ['"source": "hls"', /"source": "hls"/g], ['/c/', /\/c\//g], ['live-hls', /live-hls/g], ['papi/tv', /papi\/tv/g]];
+    for (const c of cnts) L.push('N4 count ' + c[0] + ': ' + (page.match(c[1]) || []).length);
+    const itCtx = []; let p7 = 0, c7 = 0;
+    while (c7 < 4) { const i = page.toLowerCase().indexOf('italy', p7); if (i < 0) break; p7 = i + 5; itCtx.push('@' + i + ': ' + page.slice(Math.max(0, i - 130), i + 170).replace(/\s+/g, ' ')); c7++; }
+    L.push('N4 italy (' + itCtx.length + '): ' + itCtx.join('  ||  ').slice(0, 1600));
+    L.push('MODE7 OND FATTO.');
   }
 }
