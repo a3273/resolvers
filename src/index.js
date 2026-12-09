@@ -2761,6 +2761,7 @@ async function testEp(u, env) {
     else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
     else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
     else if (name === 'rive') await testRive(ch || 'eurosport 1', L, u.searchParams.get('mode') || '');
+    else if (name === 'ondemand') await testOndemand(ch || 'italy', L);
     else return R('provider sconosciuto: ' + name, 200, TXT());
   } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
   L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
@@ -3277,4 +3278,76 @@ async function testRive(ch, L, mode) {
     return;
   }
   L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
+}
+// v10.65: discovery ondemand.st/livetv (famiglia DamiTV, mirror OnDemand).
+// Modalita' auto unica: O1 pagina /livetv (SSR/anti-devtools), O2 chunk JS
+// in parallelo con contesti hls-token/mint/italy/channel//c/, O3 probe GET
+// degli endpoint /papi/ trovati, O4 catena DamiTV nota (POST /papi/hls-token
+// + GET /c/<n>.m3u8 referer ondemand.st). /papi/api/streams e /papi/matches/
+// all sono eventi; la griglia fissa sta altrove.
+const OND_ORIGIN = 'https://ondemand.st';
+const OND_REF = 'https://ondemand.st/';
+async function ondNav(url, extra, ms) {
+  return testGet(url, Object.assign({
+    'user-agent': UA_TEST,
+    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'accept-language': 'it-IT,it;q=0.9,en;q=0.8',
+    'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'none',
+    'referer': OND_REF
+  }, extra || {}), ms || 12000);
+}
+async function ondPost(url, body, ms) {
+  return fetchT(url, { method: 'POST', headers: { 'user-agent': UA_TEST, 'accept': 'application/json,text/plain,*/*', 'content-type': 'application/json', 'origin': OND_ORIGIN, 'referer': OND_REF }, body: body || '{}', cf: TEST_CF }, ms || 12000);
+}
+async function testOndemand(ch, L) {
+  let m;
+  let page = '';
+  try { const r = await ondNav(OND_ORIGIN + '/livetv'); page = await r.text(); L.push('O1 /livetv: HTTP ' + r.status + ' | len ' + page.length + ' | head: ' + page.slice(0, 120).replace(/\s+/g, ' ')); }
+  catch (e) { L.push('O1: ERR ' + (e && e.message ? e.message : String(e))); }
+  if (page) {
+    const eps = []; const reE = /["'`](\/papi\/[a-zA-Z0-9_\-\/\?=&%\.]+)["'`]/g; let n = 0;
+    while ((m = reE.exec(page)) !== null && n < 15) { if (eps.indexOf(m[1]) < 0) eps.push(m[1]); n++; }
+    L.push('O1 papi inline (' + eps.length + '): ' + (eps.join(' | ') || 'NESSUNO'));
+    const chunks = []; const reS = /<script[^>]+src="([^"]+\.js)"/gi; n = 0;
+    while ((m = reS.exec(page)) !== null && n < 12) { chunks.push(m[1]); n++; }
+    L.push('O1 chunk: ' + chunks.length + (chunks.length ? ' | primi: ' + chunks.slice(0, 3).join(' | ') : ''));
+    L.push('O1 Italy nel SSR? ' + (page.toLowerCase().indexOf('italy') >= 0 || page.indexOf('Italia') >= 0 ? 'SI' : 'NO'));
+    const bodies = await Promise.all(chunks.slice(0, 6).map(async function (c) {
+      try { const r = await ondNav(c.indexOf('http') === 0 ? c : OND_ORIGIN + c, { 'accept': '*/*' }, 10000); const b = await r.text(); return { c: c, b: (r.status < 400 ? b : '') }; }
+      catch (e) { return { c: c, b: '' }; }
+    }));
+    const epsAll = eps.slice();
+    for (const one of bodies) {
+      if (!one.b) { L.push('O2 ' + one.c.split('/').pop() + ': vuoto/bloccato'); continue; }
+      const reE2 = /["'`](\/papi\/[a-zA-Z0-9_\-\/\?=&%\.]+)["'`]/g;
+      while ((m = reE2.exec(one.b)) !== null) { if (epsAll.indexOf(m[1]) < 0) epsAll.push(m[1]); }
+      const pats = [
+        ['hls-token', /.{80}hls-token.{100}/g, 4],
+        ['mint', /.{60}mint.{80}/gi, 4],
+        ['italy', /.{80}[Ii]taly.{100}/g, 5],
+        ['channel', /.{60}"channels?".{120}/g, 6],
+        ['slc', /.{60}["'`]\/c\/.{80}/g, 5]
+      ];
+      for (const p of pats) {
+        const re = p[1]; re.lastIndex = 0; const seen = []; let cnt = 0, mm;
+        while ((mm = re.exec(one.b)) !== null && cnt < p[2]) { const s = mm[0].replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push(s); cnt++; } if (!mm[0].length) re.lastIndex++; }
+        if (seen.length) L.push('O2 ' + one.c.split('/').pop() + ' [' + p[0] + '] x' + seen.length + ': ' + seen.join('  ||  ').slice(0, 1200));
+      }
+    }
+    L.push('O2 papi totali (' + epsAll.length + '): ' + epsAll.slice(0, 20).join(' | '));
+    for (const e2 of epsAll.slice(0, 8)) {
+      try {
+        const r = await ondNav(OND_ORIGIN + e2, { 'accept': 'application/json,text/plain,*/*' }, 12000);
+        const b = await r.text();
+        const iIt = b.indexOf('Italy');
+        L.push('O3 ' + e2 + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 110).replace(/\s+/g, ' ') + (iIt >= 0 ? ' | ITALY @' + iIt + ': ' + b.slice(Math.max(0, iIt - 120), iIt + 300).replace(/\s+/g, ' ') : ''));
+      } catch (e) { L.push('O3 ' + e2 + ': ERR'); }
+    }
+  }
+  try {
+    const r = await ondPost(OND_ORIGIN + '/papi/hls-token', '{}');
+    const b = await r.text();
+    L.push('O4 POST /papi/hls-token {}: HTTP ' + r.status + ' | head: ' + b.slice(0, 200).replace(/\s+/g, ' '));
+  } catch (e) { L.push('O4: ERR ' + (e && e.message ? e.message : String(e))); }
+  L.push('OND AUTOMATICO FATTO.');
 }
