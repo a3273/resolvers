@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.69 - ONDEMAND.ST CATENA /c/ (RIVE RIMOSSO)
+// TVNOW-CF v10.70 - ONDEMAND.ST CATENA /c/ (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.69';
+const VER = 'TVNOW-CF v10.70';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.69 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.70 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3300,5 +3300,48 @@ async function testOndemand(ch, L, mode) {
     while (c7 < 4) { const i = page.toLowerCase().indexOf('italy', p7); if (i < 0) break; p7 = i + 5; itCtx.push('@' + i + ': ' + page.slice(Math.max(0, i - 130), i + 170).replace(/\s+/g, ' ')); c7++; }
     L.push('N4 italy (' + itCtx.length + '): ' + itCtx.join('  ||  ').slice(0, 1600));
     L.push('MODE7 OND FATTO.');
+  }
+  if (mode === '8') {
+    // P1 (v10.70): item Italy-like in /papi/api/streams con id + embed.
+    const itPat8 = /ital|dazn|sky sport|eurosport|\brai\b|mediaset|la7|sportitalia|premium sport|twentyseven/i;
+    let firstIt = null;
+    try {
+      const r = await testGet('https://damitv.st/papi/api/streams', { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/' }, 15000);
+      const j = JSON.parse(await r.text());
+      const groups = (j && j.success && Array.isArray(j.streams)) ? j.streams : [];
+      const its = [];
+      for (const g of groups) {
+        if (!g || !Array.isArray(g.streams)) continue;
+        for (const s of g.streams) {
+          if (!s || !s.name || !itPat8.test(String(s.name))) continue;
+          const srcs = (Array.isArray(s.sources) ? s.sources : []).map(function (x) { return (x && x.embed) ? x.embed : (x ? (x.source || '?') + ':' + (x.id || '?') : '?'); });
+          its.push({ id: s.id, name: s.name, cat: g.category, st: s.status, starts: s.starts_at, srcs: srcs });
+        }
+      }
+      L.push('P1 IT-like (' + its.length + '):');
+      for (const it of its.slice(0, 10)) {
+        L.push('P1 - ' + it.id + ' :: ' + it.name + ' | cat ' + it.cat + ' | st ' + it.st + ' | ' + (it.srcs.join(' ; ') || 'no src').slice(0, 300));
+      }
+      firstIt = its.find(function (x) { return Array.isArray(x.srcs) && x.srcs.some(function (u) { return String(u).indexOf('embed/?id=') >= 0 || String(u).indexOf('/c/') >= 0; }); }) || its[0] || null;
+    } catch (e) { L.push('P1: ERR ' + (e && e.message ? e.message : String(e))); }
+    // P2: extract-url su un item Italy
+    if (firstIt) {
+      const id8 = firstIt.id;
+      try {
+        const r = await testGet('https://damitv.st/papi/extract-url/' + id8, {
+          'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/embed/?id=' + id8
+        }, 12000);
+        const b = await r.text();
+        L.push('P2 extract-url/' + id8 + ' (' + firstIt.name + '): HTTP ' + r.status + ' | ' + b.slice(0, 300).replace(/\s+/g, ' '));
+        let hu = (b.match(/"hlsUrl":"([^"]+)"/) || [])[1];
+        if (hu) {
+          const u = hu.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
+          const r2 = await testGet(u, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/' }, 12000);
+          const b2 = await r2.text();
+          L.push('P2 playlist: HTTP ' + r2.status + ' | len ' + b2.length + ' | head: ' + b2.slice(0, 380).replace(/\s+/g, ' ') + (b2.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+        }
+      } catch (e) { L.push('P2: ERR ' + (e && e.message ? e.message : String(e))); }
+    } else L.push('P2: nessun item Italy con embed');
+    L.push('MODE8 OND FATTO.');
   }
 }
