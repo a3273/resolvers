@@ -2961,6 +2961,79 @@ function riveNav(url, extra, ms) {
     'referer': RIVE_REF
   }, extra || {}), ms || 15000);
 }
+// v10.65: port della secretKey di Rive (da MXFia19/module-sora
+// rivestream/rivestream.js, port fedele del chunk _app del sito):
+// salt da word list + doppio hash murmur-like + base64 ASCII.
+const RIVE_SALTS = ['4Z7lUo', 'gwIVSMD', 'PLmz2elE2v', 'Z4OFV0', 'SZ6RZq6Zc', 'zhJEFYxrz8', 'FOm7b0', 'axHS3q4KDq', 'o9zuXQ', '4Aebt', 'wgjjWwKKx', 'rY4VIxqSN', 'kfjbnSo', '2DyrFA1M', 'YUixDM9B', 'JQvgEj0', 'mcuFx6JIek', 'eoTKe26gL', 'qaI9EVO1rB', '0xl33btZL', '1fszuAU', 'a7jnHzst6P', 'wQuJkX', 'cBNhTJlEOf', 'KNcFWhDvgT', 'XipDGjST', 'PCZJlbHoyt', '2AYnMZkqd', 'HIpJh', 'KH0C3iztrG', 'W81hjts92', 'rJhAT', 'NON7LKoMQ', 'NMdY3nsKzI', 't4En5v', 'Qq5cOQ9H', 'Y9nwrp', 'VX5FYVfsf', 'cE5SJG', 'x1vj1', 'HegbLe', 'zJ3nmt4OA', 'gt7rxW57dq', 'clIE9b', 'jyJ9g', 'B5jXjMCSx', 'cOzZBZTV', 'FTXGy', 'Dfh1q1', 'ny9jqZ2POI', 'X2NnMn', 'MBtoyD', 'qz4Ilys7wB', '68lbOMye', '3YUJnmxp', '1fv5Imona', 'PlfvvXD7mA', 'ZarKfHCaPR', 'owORnX', 'dQP1YU', 'dVdkx', 'qgiK0E', 'cx9wQ', '5F9bGa', '7UjkKrp', 'Yvhrj', 'wYXez5Dg3', 'pG4GMU', 'MwMAu', 'rFRD5wlM'];
+function riveAsciiToBase64(text) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < text.length; i += 3) {
+    const a = text.charCodeAt(i) & 255;
+    const b = i + 1 < text.length ? text.charCodeAt(i + 1) & 255 : NaN;
+    const c = i + 2 < text.length ? text.charCodeAt(i + 2) & 255 : NaN;
+    out += alphabet[a >> 2];
+    out += alphabet[((a & 3) << 4) | (isNaN(b) ? 0 : (b >> 4))] + (isNaN(b) ? '=' : '');
+    out += isNaN(b) ? '' : alphabet[((b & 15) << 2) | (isNaN(c) ? 0 : (c >> 6))] + (isNaN(c) ? '=' : alphabet[c & 63]);
+  }
+  return out;
+}
+function riveInnerHash(input) {
+  const e = String(input);
+  let t = 0;
+  for (let n = 0; n < e.length; n++) {
+    const r = e.charCodeAt(n);
+    t = r + (t << 6) + (t << 16) - t >>> 0;
+    const i = (t << n % 5 | t >>> 32 - n % 5) >>> 0;
+    t ^= (i ^ (r << n % 7 | r >>> 8 - n % 7)) >>> 0;
+    t = t + (t >>> 11 ^ t << 3) >>> 0;
+  }
+  t ^= t >>> 15;
+  t = (65535 & t) * 49842 + (((t >>> 16) * 49842 & 65535) << 16) >>> 0;
+  t ^= t >>> 13;
+  t = (65535 & t) * 40503 + (((t >>> 16) * 40503 & 65535) << 16) >>> 0;
+  t ^= t >>> 16;
+  return t.toString(16).padStart(8, '0');
+}
+function riveOuterHash(input) {
+  const t = String(input);
+  let n = 3735928559 ^ t.length;
+  for (let e = 0; e < t.length; e++) {
+    let r = t.charCodeAt(e);
+    r ^= (131 * e + 89 ^ r << e % 5) & 255;
+    n = (n << 7 | n >>> 25) >>> 0 ^ r;
+    const lo = (65535 & n) * 60205;
+    const hi = (n >>> 16) * 60205 << 16;
+    n = lo + hi >>> 0;
+    n ^= n >>> 11;
+  }
+  n ^= n >>> 15;
+  n = (65535 & n) * 49842 + ((n >>> 16) * 49842 << 16) >>> 0;
+  n ^= n >>> 13;
+  n = (65535 & n) * 40503 + ((n >>> 16) * 40503 << 16) >>> 0;
+  n ^= n >>> 16;
+  n = (65535 & n) * 10196 + ((n >>> 16) * 10196 << 16) >>> 0;
+  n ^= n >>> 15;
+  return n.toString(16).padStart(8, '0');
+}
+function riveSecretKey(id) {
+  if (id === undefined || id === null || id === '') return 'rive';
+  try {
+    const text = String(id);
+    let salt, cut;
+    if (isNaN(Number(id))) {
+      const sum = text.split('').reduce(function (acc, ch2) { return acc + ch2.charCodeAt(0); }, 0);
+      salt = RIVE_SALTS[sum % RIVE_SALTS.length] || riveAsciiToBase64(text);
+      cut = Math.floor(sum % text.length / 2);
+    } else {
+      const num = Number(id);
+      salt = RIVE_SALTS[num % RIVE_SALTS.length] || riveAsciiToBase64(text);
+      cut = Math.floor(num % text.length / 2);
+    }
+    const salted = text.slice(0, cut) + salt + text.slice(cut);
+    return riveAsciiToBase64(riveOuterHash(riveInnerHash(salted)));
+  } catch (e) { return 'topSecret'; }
+}
 async function testRive(ch, L, mode) {
   try {
     const r = await testGet('https://scrapper.rivestream.app/api/provider?provider=citadel&id=550', { 'user-agent': UA_TEST, 'referer': RIVE_REF });
@@ -3180,6 +3253,27 @@ async function testRive(ch, L, mode) {
       }
     }
     L.push('MODE5 FATTO.');
+    return;
+  }
+  if (mode === '6') {
+    // H6: backendfetch con secretKey calcolata (algoritmo portato sopra).
+    // Massimo 5 chiamate per non aggravare il rate limit (429 visto in mode=5).
+    const tries = [
+      'requestID=liveSportsStreamFreeStreams&secretKey=rive',
+      'requestID=liveSportsStreamFreeCategories&secretKey=rive',
+      'requestID=liveSportsStreamFreeStreams&secretKey=' + encodeURIComponent(riveSecretKey('liveSportsStreamFreeStreams')),
+      'requestID=liveSportsStreamFreeStreams&secretKey=' + encodeURIComponent(riveSecretKey('live')),
+      'requestID=VideoProviderServices&secretKey=rive&proxyMode=undefined'
+    ];
+    for (const q of tries) {
+      try {
+        const r = await riveNav(RIVE_ORIGINS[0] + '/api/backendfetch?' + q, { 'accept': 'application/json,text/plain,*/*' }, 12000);
+        const b = await r.text();
+        const iE = b.indexOf('Euro');
+        L.push('H6 ' + q.slice(0, 70) + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 170).replace(/\s+/g, ' ') + (iE >= 0 ? ' | EURO @' + iE + ': ' + b.slice(Math.max(0, iE - 150), iE + 350).replace(/\s+/g, ' ') : ''));
+      } catch (e) { L.push('H6: ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    L.push('MODE6 FATTO. (se 429: riprovare dopo qualche minuto)');
     return;
   }
   L.push('PROSSIMO PASSO: ripetere con &mode=2 per il dump dei contesti nei chunk (il fetcher esterno blocca /grep su dominio rive, il grepping ora lo fa il worker).');
