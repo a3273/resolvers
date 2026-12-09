@@ -3011,47 +3011,35 @@ async function testOndemand(ch, L, mode) {
   } catch (e) { L.push('O4: ERR ' + (e && e.message ? e.message : String(e))); }
   L.push('OND AUTOMATICO FATTO.');
   if (mode === '2' && page.length > 100000) {
-    // O5: pagina unica offuscata (~845KB): grepping locale. La string table
-    // _0xNNNN contiene le stringhe; cerchiamo contesti leggibili e la
-    // struttura della tabella.
-    let m;
-    const pats = [
-      ['papi', /.{70}papi.{90}/gi, 8],
-      ['api', /.{70}(?:\/api\/|api\.php|\.php).{80}/g, 8],
-      ['m3u8', /.{80}m3u8.{80}/gi, 8],
-      ['token', /.{70}token.{100}/gi, 8],
-      ['hls', /.{60}hls-token|mint|hlsToken.{80}/gi, 6],
-      ['italy', /.{50}Italy.{260}/g, 5],
-      ['iframe', /.{70}iframe.{90}/gi, 6]
-    ];
-    for (const p of pats) {
-      const re = p[1]; re.lastIndex = 0;
-      const seen = []; let cnt = 0, mm;
-      while ((mm = re.exec(page)) !== null && cnt < p[2]) {
-        const s = mm[0].replace(/\s+/g, ' ');
-        if (seen.indexOf(s) < 0) { seen.push(s); cnt++; }
-        if (!mm[0].length) re.lastIndex++;
+    // O5 (v10.66b): scansione indexOf a costo lineare (la versione con regex
+    // annidate esauriva la CPU del worker su 845KB). Contesti +-120 attorno
+    // alle keyword, max 5 occorrenze per keyword, dedup.
+    const keys = ['papi', 'm3u8', '.php', 'token', 'Italy', 'iframe', '/play', 'live.php', 'stream'];
+    for (const k of keys) {
+      const seen = []; let cnt = 0, pos = 0;
+      while (cnt < 5) {
+        const i = page.indexOf(k, pos);
+        if (i < 0) break;
+        pos = i + k.length;
+        const s = page.slice(Math.max(0, i - 100), i + 140).replace(/\s+/g, ' ');
+        if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); cnt++; }
       }
-      if (seen.length) L.push('O5 [' + p[0] + '] x' + seen.length + ': ' + seen.join('  ||  ').slice(0, 2000));
+      if (seen.length) L.push('O5 [' + k + '] x' + cnt + ': ' + seen.join('  ||  ').slice(0, 1500));
     }
-    // host assoluti (dedup per host)
-    const hosts = []; const reH = /https?:\/\/[a-zA-Z0-9.\-]+\.[a-z]{2,}/g; let n = 0;
-    while ((m = reH.exec(page)) !== null && n < 400) { const h = m[0]; if (hosts.indexOf(h) < 0 && hosts.length < 25) hosts.push(h); n++; }
+    const hosts = []; const reH = /https?:\/\/[a-zA-Z0-9.\-]+\.[a-z]{2,}/g; let m2; let n = 0;
+    while ((m2 = reH.exec(page)) !== null && n < 400) { const h = m2[0]; if (hosts.indexOf(h) < 0 && hosts.length < 25) hosts.push(h); n++; }
     L.push('O5 host (' + hosts.length + '): ' + hosts.join(' | ').slice(0, 1200));
-    // markup canali: href e data-attribute
     const hrefs = []; const reA = /<a[^>]{0,150}href="([^"]{1,120})"/g; n = 0;
-    while ((m = reA.exec(page)) !== null && n < 40) { const h = m[1]; if (hrefs.indexOf(h) < 0 && hrefs.length < 15) hrefs.push(h); n++; }
+    while ((m2 = reA.exec(page)) !== null && n < 40) { const h = m2[1]; if (hrefs.indexOf(h) < 0 && hrefs.length < 15) hrefs.push(h); n++; }
     L.push('O5 href (' + hrefs.length + '): ' + hrefs.join(' | ').slice(0, 900));
     const dats = []; const reD = /data-[a-z-]+="[^"]{1,80}"/g; n = 0;
-    while ((m = reD.exec(page)) !== null && n < 60) { const d = m[0]; if (dats.indexOf(d) < 0 && dats.length < 15) dats.push(d); n++; }
+    while ((m2 = reD.exec(page)) !== null && n < 60) { const d = m2[0]; if (dats.indexOf(d) < 0 && dats.length < 15) dats.push(d); n++; }
     L.push('O5 data-attr (' + dats.length + '): ' + dats.join(' | ').slice(0, 900));
-    // string table: primo elemento lungo di array di stringhe offuscate
-    const reT = /\[\s*'(?:[^'\\]|\\.){2,80}'(?:\s*,\s*'(?:[^'\\]|\\.){2,80}'){15,}\s*\]/g;
-    const tab = reT.exec(page);
-    L.push('O5 string table: ' + (tab ? 'TROVATA @' + tab.index + ' len ' + tab[0].length + ' | primi 700: ' + tab[0].slice(0, 700).replace(/\s+/g, ' ') : 'NON TROVATA con pattern standard'));
-    // funzione decodificatore (pattern _0xNNNN(a,b))
-    const reF = /function\s+_0x[a-f0-9]+\([^)]*\)\{[\s\S]{0,300}/g; let f1 = reF.exec(page);
-    L.push('O5 decodificatore: ' + (f1 ? f1[0].slice(0, 320).replace(/\s+/g, ' ') : 'NO'));
+    const ifx = page.indexOf('function _0x');
+    L.push('O5 decodificatore @' + ifx + ': ' + (ifx >= 0 ? page.slice(ifx, ifx + 300).replace(/\s+/g, ' ') : 'NO'));
+    const iarr = page.indexOf("=['", ifx >= 0 ? ifx : 0);
+    const iarr2 = iarr >= 0 ? iarr : page.indexOf('=["');
+    L.push('O5 array @' + iarr + ': ' + (iarr >= 0 ? page.slice(iarr, iarr + 400).replace(/\s+/g, ' ') : (iarr2 >= 0 ? page.slice(iarr2, iarr2 + 400).replace(/\s+/g, ' ') : 'NO (tabelle con nomi diversi)')));
     L.push('O5 DEEP FATTO.');
   } else if (mode === '2') { L.push('O5 saltato: pagina non grande (probabile blocco); rilanciare.'); }
 }
