@@ -3082,4 +3082,37 @@ async function testOndemand(ch, L, mode) {
     }
     L.push('MODE3 OND FATTO.');
   }
+  if (mode === '4' && page.length > 100000) {
+    // I5: dump del blocco JSON canali (dal primo "source": "hls")
+    const iSrc = page.indexOf('"source": "hls"');
+    L.push('I5 JSON canali @' + iSrc + ': ' + (iSrc >= 0 ? page.slice(iSrc, iSrc + 3600).replace(/\s+/g, ' ') : 'NO'));
+    // I6: player embed: dtk + contesti chiave
+    const eid = (page.match(/embed\/\?id=([a-zA-Z0-9\-_]{2,60})/) || [])[1];
+    if (eid) {
+      try {
+        const r = await ondNav('https://ondemand.st/embed/?id=' + eid, null, 12000);
+        const pb = await r.text();
+        const dtk = (pb.match(/name="dtk" content="([^"]+)"/) || [])[1];
+        L.push('I6 embed ' + eid + ': HTTP ' + r.status + ' | len ' + pb.length + ' | dtk: ' + (dtk || 'NO'));
+        const ks = ['dmc_token', 'dmc_sup', '?st=', '&st=', '/c/', 'm3u8', 'papi', '.php', 'sup='];
+        for (const k of ks) {
+          const seen = []; let cnt = 0, pos = 0;
+          while (cnt < 3) { const i = pb.indexOf(k, pos); if (i < 0) break; pos = i + k.length; const s = pb.slice(Math.max(0, i - 100), i + 140).replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); cnt++; } }
+          if (seen.length) L.push('I6 [' + k + ']: ' + seen.join('  ||  ').slice(0, 1100));
+        }
+        // I7: /c/<hash>.m3u8 con ?st=<dtk> e ?dmc_token=<dtk>
+        const hash = (page.match(/url=%2Fc%2F([a-f0-9]{8,24})\.m3u8/) || [])[1];
+        if (hash && dtk) {
+          for (const qs of ['?st=' + dtk, '?dmc_token=' + dtk, '?token=' + dtk]) {
+            try {
+              const r2 = await testGet('https://damitv.st/c/' + hash + '.m3u8' + qs, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/' }, 12000);
+              const b2 = await r2.text();
+              L.push('I7 GET /c/' + hash + '.m3u8' + qs.slice(0, 12) + '...: HTTP ' + r2.status + ' | len ' + b2.length + ' | head: ' + b2.slice(0, 110).replace(/\s+/g, ' ') + (b2.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+            } catch (e) { L.push('I7 ' + qs.slice(0, 10) + ': ERR'); }
+          }
+        } else L.push('I7: hash o dtk mancanti');
+      } catch (e) { L.push('I6: ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    L.push('MODE4 OND FATTO.');
+  }
 }
