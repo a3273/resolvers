@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.71 - ONDEMAND.CATENA + DADDY PLAYER 7 (RIVE RIMOSSO)
+// TVNOW-CF v10.72 - ONDEMAND EVENTI LIVE + DADDY P7 TOKEN (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.71';
+const VER = 'TVNOW-CF v10.72';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand|daddy7>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.71 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.72 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3379,6 +3379,51 @@ async function testOndemand(ch, L, mode) {
     }
     L.push('MODE9 OND FATTO.');
   }
+  if (mode === '10') {
+    // R1 (v10.72): eventi LIVE in api/streams -> extract-url -> playlist.
+    let live = [];
+    try {
+      const r = await testGet('https://damitv.st/papi/api/streams', { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/' }, 15000);
+      const j = JSON.parse(await r.text());
+      const groups = (j && j.success && Array.isArray(j.streams)) ? j.streams : [];
+      for (const g of groups) {
+        if (!g || !Array.isArray(g.streams)) continue;
+        for (const s of g.streams) {
+          if (!s || s.status !== 'live' || !s.id) continue;
+          live.push({ id: s.id, name: s.name, lg: g.category || s.league || '' });
+          if (live.length >= 6) break;
+        }
+        if (live.length >= 6) break;
+      }
+      L.push('R1 live (' + live.length + '): ' + live.map(function (x) { return x.id + '::' + x.name; }).join(' | ').slice(0, 1000));
+    } catch (e) { L.push('R1: ERR ' + (e && e.message ? e.message : String(e))); }
+    for (const it of live.slice(0, 3)) {
+      try {
+        const r = await testGet('https://damitv.st/papi/extract-url/' + it.id, {
+          'user-agent': UA_TEST, 'accept': 'application/json', 'referer': 'https://damitv.st/embed/?id=' + encodeURIComponent(it.id)
+        }, 12000);
+        const b = await r.text();
+        let hu = (b.match(/"hlsUrl":"([^"]+)"/) || [])[1];
+        L.push('R2 extract-url/' + it.id + ' (' + it.name + '): HTTP ' + r.status + ' | ' + (hu ? 'hlsUrl OK' : b.slice(0, 120).replace(/\s+/g, ' ')));
+        if (hu) {
+          const u = hu.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
+          const r2 = await testGet(u, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/' }, 12000);
+          const b2 = await r2.text();
+          L.push('R2 playlist: HTTP ' + r2.status + ' | len ' + b2.length + ' | head: ' + b2.slice(0, 260).replace(/\s+/g, ' ') + (b2.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+          break;
+        }
+      } catch (e) { L.push('R2 ' + it.id + ': ERR ' + (e && e.message ? e.message : String(e))); }
+    }
+    // R3: /papi/tv/<id> su damitv (classe URL del player)
+    for (const tv of ['247-nfl-network', 'mm-own-b1d5bf3d09']) {
+      try {
+        const r = await testGet('https://damitv.st/papi/tv/' + tv, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/' }, 10000);
+        const b = await r.text();
+        L.push('R3 damitv /papi/tv/' + tv + ': HTTP ' + r.status + ' | ct ' + (r.headers && r.headers.get ? r.headers.get('content-type') : '?') + ' | head: ' + b.slice(0, 130).replace(/\s+/g, ' '));
+      } catch (e) { L.push('R3 ' + tv + ': ERR'); }
+    }
+    L.push('MODE10 OND FATTO.');
+  }
 }
 // v10.71: i 7 PLAYER di watch.php (provider che ruotano entro ore, il 7mo
 // segnalato funzionante dall'utente). Enumerazione data-url su thedaddy.li
@@ -3427,6 +3472,25 @@ async function testDaddy7(ch, L) {
               const mt = r3.status < 400 ? await r3.text() : '';
               L.push('D4 ' + lab + ' master ' + mu.replace('https://', '').slice(0, 90) + ': HTTP ' + r3.status + (mt.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
               if (mt.indexOf('#EXTM3U') === 0) found = { u: mu, ref: po };
+              else if (r3.status === 403 && mu.indexOf('.m3u8') > 0) {
+                // D6: ultimo reto dembed: token /api/playlist-token?slug= (Origin embed)
+                const eOrig = new URL(mu).origin;
+                const slug6 = (mu.match(/premium\d+/i) || ['premium' + id])[0];
+                try {
+                  const r5 = await testGet(eOrig + '/api/playlist-token?slug=' + slug6, { 'user-agent': UA_TEST, 'accept': 'application/json', 'referer': pm, 'origin': po.replace(/\/$/, '') }, 10000);
+                  const tb = await r5.text();
+                  L.push('D6 token ' + eOrig + '/api/playlist-token?slug=' + slug6 + ': HTTP ' + r5.status + ' | ' + tb.slice(0, 150).replace(/\s+/g, ' '));
+                  const tk6 = (tb.match(/"token":\s*"([^"]+)"/) || (tb.match(/"([A-Za-z0-9_\-\.]{16,})"/) || [null, null]))[1];
+                  if (tk6) {
+                    for (const v6 of ['?token=' + tk6, '?tk=' + tk6]) {
+                      const r6 = await testGet(mu + v6, getBrowserHeaders(po, ch + '|daddy'), 10000);
+                      const t6 = r6.status < 400 ? await r6.text() : '';
+                      L.push('D6 master' + v6.slice(0, 7) + ': HTTP ' + r6.status + (t6.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+                      if (t6.indexOf('#EXTM3U') === 0) { found = { u: mu + v6, ref: po }; break; }
+                    }
+                  }
+                } catch (e) { L.push('D6: ERR ' + (e && e.message)); }
+              }
             } else L.push('D4 ' + lab + ': nessun master');
           } else L.push('D4 ' + lab + ' premTV HTTP ' + r2.status);
         }
