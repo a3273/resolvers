@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.66 - ONDEMAND.ST DISCOVERY (RIVE RIMOSSO)
+// TVNOW-CF v10.67 - ONDEMAND.ST CATENA /c/ (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.66';
+const VER = 'TVNOW-CF v10.67';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2651,7 +2651,7 @@ function uso(P) { return [VER,'',
     '                             timstreams, famelack, damitv, ondemand);',
     '                             ondemand = discovery /livetv; k= se token',
     '',
-    'v10.66: provider ntv/vavoo/daddy/famelack; /test candidati; ondemand discovery.',''].join('\n'); }
+    'v10.67: provider ntv/vavoo/daddy/famelack; /test candidati; ondemand discovery + catena /c/ (hls-token GET).',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.66 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.67 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3114,5 +3114,53 @@ async function testOndemand(ch, L, mode) {
       } catch (e) { L.push('I6: ERR ' + (e && e.message ? e.message : String(e))); }
     }
     L.push('MODE4 OND FATTO.');
+  }
+  if (mode === '5' && page.length > 100000) {
+    // I8 (catena reale /c/, fonte: extractor DamiTv pubblici su GitHub):
+    // GET (non POST) https://damitv.st/papi/hls-token con Referer+Origin
+    // damitv.st -> {"tk","e"} (~12h, stesso token per ogni canale), poi
+    // GET /c/<n>.m3u8?tk=<tk>&e=<e> con Referer https://damitv.st/.
+    let tok = null;
+    try {
+      const r = await testGet('https://damitv.st/papi/hls-token', {
+        'user-agent': UA_TEST, 'accept': 'application/json',
+        'referer': 'https://damitv.st/', 'origin': 'https://damitv.st'
+      }, 12000);
+      const b = await r.text();
+      L.push('I8 GET damitv.st/papi/hls-token: HTTP ' + r.status + ' | head: ' + b.slice(0, 220).replace(/\s+/g, ' '));
+      try { const j = JSON.parse(b); if (j && j.tk) tok = j; } catch (e) { }
+    } catch (e) { L.push('I8: ERR ' + (e && e.message ? e.message : String(e))); }
+    const hash = (page.match(/url=%2Fc%2F([a-f0-9]{8,24})\.m3u8/) || [])[1] || '1ac9bf5091';
+    const paths = ['/c/' + hash + '.m3u8', '/c/379.m3u8'];
+    if (tok) {
+      for (const p of paths) {
+        try {
+          const sep = p.indexOf('?') >= 0 ? '&' : '?';
+          const r2 = await testGet('https://damitv.st' + p + sep + 'tk=' + encodeURIComponent(tok.tk) + '&e=' + tok.e, {
+            'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://damitv.st/'
+          }, 12000);
+          const b2 = await r2.text();
+          L.push('I9 GET ' + p + '?tk=..: HTTP ' + r2.status + ' | len ' + b2.length + ' | head: ' + b2.slice(0, 300).replace(/\s+/g, ' ') + (b2.indexOf('#EXTM3U') === 0 ? ' | OK m3u8' : ''));
+          for (const k of ['.image', 'tiktokcdn', 'byteoversea', '.php', 'EXT-X-KEY', 'URL:']) {
+            const i = b2.indexOf(k);
+            if (i >= 0) L.push('I9 [' + k + '] @' + i + ': ' + b2.slice(Math.max(0, i - 90), i + 150).replace(/\s+/g, ' '));
+          }
+        } catch (e) { L.push('I9 ' + p + ': ERR ' + (e && e.message ? e.message : String(e))); }
+      }
+    } else L.push('I9: token assente');
+    // I10: griglia completa canali dal SSR (parse lineare, dedup per nome).
+    const names = []; const pairs = [];
+    const reN = /"name":\s*"([^"]{1,80})",\s*"sd":\s*\d,\s*"hd":\s*\d,\s*"embed":\s*"([^"]{1,220})"/g; let n5 = 0, m5;
+    while ((m5 = reN.exec(page)) !== null && n5 < 500) {
+      n5++;
+      if (names.indexOf(m5[1]) < 0) { names.push(m5[1]); pairs.push(m5[1] + ' => ' + m5[2]); }
+    }
+    L.push('I10 canali SSR (' + names.length + ' su ' + n5 + '): ' + names.slice(0, 45).join(' | ').slice(0, 2400));
+    const itPat = /ital|sky|dazn|eurosport|rai\b|mediaset|la7|sportitalia/i;
+    const itCh = names.filter(function (x) { return itPat.test(x); });
+    L.push('I10 IT-like (' + itCh.length + '): ' + itCh.slice(0, 30).join(' | ').slice(0, 1800));
+    const itPairs = pairs.filter(function (x) { return itPat.test(x); });
+    L.push('I10 IT embed: ' + itPairs.slice(0, 14).join('  ||  ').slice(0, 2200));
+    L.push('MODE5 OND FATTO.');
   }
 }
