@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.73 - DADDY CATENA TK + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
+// TVNOW-CF v10.74 - DADDY TK JS + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.73';
+const VER = 'TVNOW-CF v10.74';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2748,7 +2748,7 @@ async function testEp(u, env) {
   const ch = chRaw.toLowerCase();
   const fx = u.searchParams.get('fx') || '';
   if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack|damitv|ondemand|daddy7>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.73 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
+  const L = ['TVNOW-CF v10.74 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
   try {
     if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L, fx);
     else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
@@ -3538,5 +3538,17 @@ async function testDaddy7(ch, L) {
       }
     } catch (e) { L.push('D7: ERR ' + (e && e.message)); }
   }
+  // D8 (v10.74): daddy.min.js e' il generatore del tk (CHAL n/e/m + Turnstile
+  // TSITE nel page). Contesti dei punti chiave per ricostruire la formula.
+  try {
+    const rj = await testGet('https://dembed.st/daddy.min.js?v=1796719647', { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/' }, 10000);
+    const bj = rj.status < 400 ? await rj.text() : '';
+    L.push('D8 daddy.min.js: HTTP ' + rj.status + ' | len ' + bj.length);
+    for (const k of ['tk', 'playlist-token', 'md5', 'MD5', 'turnstile', 'CHAL', 'btoa', 'index.m3u8', 'sha', 'digest']) {
+      const seen = []; let c8 = 0, p8 = 0;
+      while (c8 < 3) { const i = bj.indexOf(k, p8); if (i < 0) break; p8 = i + k.length; const s = bj.slice(Math.max(0, i - 110), i + 160).replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); c8++; } }
+      if (seen.length) L.push('D8 [' + k + ']: ' + seen.join('  ||  ').slice(0, 1500));
+    }
+  } catch (e) { L.push('D8: ERR ' + (e && e.message)); }
   L.push('DADDY7 FATTO.');
 }
