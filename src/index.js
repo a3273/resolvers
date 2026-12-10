@@ -3607,5 +3607,28 @@ async function testDaddy7(ch, L, u) {
       } catch (e) { L.push('D9 ' + sl + ': ERR ' + (e && e.message)); }
     }
   }
+  // D10 (v10.75): i player P2-P6 non hanno il marker dembed: cerco backend
+  // alternativi senza tk (host esterni, .m3u8, iframe, stamat) nelle pagine.
+  const SKIP_H = ['thedaddy.li', 'dembed.st', 'challenges.cloudflare.com', 'www.google.com', 'fonts.googleapis.com', 'fonts.gstatic.com', 'www.w3.org', 'ajax.googleapis.com'];
+  for (const pl of ['cast', 'watch', 'plus', 'casting', 'player']) {
+    try {
+      const rp = await testGet('https://thedaddy.li/' + pl + '/stream-' + id + '.php', { 'user-agent': UA_TEST, 'accept': 'text/html,*/*', 'referer': 'https://thedaddy.li/watch.php?id=' + id }, 12000);
+      const hp = rp.status < 400 ? await rp.text() : '';
+      if (!hp) { L.push('D10 ' + pl + ': HTTP ' + rp.status); continue; }
+      const urls = {}; let mp;
+      const reU = /https?:\/\/[a-zA-Z0-9.-]+[^\s'"<>\\]*/g;
+      while ((mp = reU.exec(hp)) !== null) {
+        try { const d = new URL(mp[0]).hostname; if (SKIP_H.indexOf(d) >= 0) continue; urls[d] = (urls[d] || 0) + 1; } catch (e) {}
+      }
+      const doms = Object.keys(urls).sort((a, b) => urls[b] - urls[a]).slice(0, 6).map(d => d + 'x' + urls[d]);
+      const marks = [];
+      for (const k of ['.m3u8', 'stamat', 'cvltjacdboidu', 'wo=1', 'premTV', 'premiumtv', 'video.src', 'jwplayer', 'hls.loadSource', 'file:']) {
+        const i10 = hp.indexOf(k);
+        if (i10 >= 0) marks.push(k + '@' + i10 + ': ' + hp.slice(i10, i10 + 130).replace(/\s+/g, ' '));
+      }
+      L.push('D10 ' + pl + ': HTTP ' + rp.status + ' | host [' + doms.join(', ') + ']');
+      if (marks.length) L.push('D10 ' + pl + ' marks: ' + marks.join('  ||  ').slice(0, 1100));
+    } catch (e) { L.push('D10 ' + pl + ': ERR ' + (e && e.message)); }
+  }
   L.push('DADDY7 FATTO.');
 }
