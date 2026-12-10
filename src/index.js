@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.74 - DADDY TK JS + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
+// TVNOW-CF v10.75 - DADDY TK JS + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -2757,7 +2757,7 @@ async function testEp(u, env) {
     else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
     else if (name === 'damitv') await testDamitv(ch || 'sky sport 24', L);
     else if (name === 'ondemand') await testOndemand(ch || 'italy', L, u.searchParams.get('mode') || '');
-    else if (name === 'daddy7') await testDaddy7(ch || 'sky-sport-24', L);
+    else if (name === 'daddy7') await testDaddy7(ch || 'sky-sport-24', L, u);
     else return R('provider sconosciuto: ' + name, 200, TXT());
   } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
   L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
@@ -3428,7 +3428,19 @@ async function testOndemand(ch, L, mode) {
 // v10.71: i 7 PLAYER di watch.php (provider che ruotano entro ore, il 7mo
 // segnalato funzionante dall'utente). Enumerazione data-url su thedaddy.li
 // (poi .pk), P7 PRIMO, per ognuno: pagina player, premiumtv 2-hop, SRC chiaro.
-async function testDaddy7(ch, L) {
+async function testDaddy7(ch, L, u) {
+  const modeJ = u ? (u.searchParams.get('mode') || '') : '';
+  if (modeJ.indexOf('js') === 0) {
+    // dump raw di daddy.min.js per reverse offline: &mode=js<offset>
+    const off = parseInt(modeJ.slice(2), 10) || 0;
+    try {
+      const rj = await testGet('https://dembed.st/premiumtv/daddy.min.js?v=1796719647', { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/premiumtv/daddy.php' }, 12000);
+      const bj = await rj.text();
+      L.push('DUMP len ' + bj.length + ' | slice ' + off + '-' + (off + 18000));
+      L.push(bj.slice(off, off + 18000));
+    } catch (e) { L.push('DUMP ERR ' + (e && e.message)); }
+    return R(L.join('\n'), 200, TXT());
+  }
   const c = CHANNELS.find(function (x) { return x.slug === ch; }) || CHANNELS.find(function (x) { return x.daddy; });
   const id = c && c.daddy;
   L.push('D0 ' + ch + ' -> daddy id ' + id + (c ? ' (' + c.slug + ')' : ''));
@@ -3554,6 +3566,45 @@ async function testDaddy7(ch, L) {
       const seen = []; let c8 = 0, p8 = 0;
       while (c8 < 3) { const i = bj.indexOf(k, p8); if (i < 0) break; p8 = i + k.length; const s = bj.slice(Math.max(0, i - 110), i + 160).replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); c8++; } }
       if (seen.length) L.push('D8 [' + k + ']: ' + seen.join('  ||  ').slice(0, 1500));
+    }
+  }
+  // D9 (v10.75): tk fornito dall'utente (devtools). Il tk e' mintato dal
+  // server dembed dopo validazione Turnstile + HMAC(proofKey, CHANNEL|n|e),
+  // quindi non forgiabile dal worker: si riusa quello del browser finche'
+  // valido (exp = primo campo, unix sec). &tk=<tk> [&slug=premium577]
+  // Oppure &mu=<master url> per provare direttamente il master.
+  const uTk = u ? (u.searchParams.get('tk') || '') : '';
+  const uMu = u ? (u.searchParams.get('mu') || '') : '';
+  const uSlug = u ? (u.searchParams.get('slug') || '') : '';
+  if (uMu) {
+    try {
+      const rm = await testGet(uMu, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/', 'origin': 'https://dembed.st' }, 10000);
+      const tm = rm.status < 400 ? await rm.text() : '';
+      L.push('D9 master diretto: HTTP ' + rm.status + (tm.indexOf('#EXTM3U') === 0 ? ' | OK m3u8 | ' + tm.slice(0, 200).replace(/\s+/g, ' ') : ' | head: ' + tm.slice(0, 140).replace(/\s+/g, ' ')));
+    } catch (e) { L.push('D9 master: ERR ' + (e && e.message)); }
+  }
+  if (uTk) {
+    const slugs = [];
+    if (uSlug) slugs.push(uSlug);
+    const defSlug = 'premium' + id;
+    if (slugs.indexOf(defSlug) < 0) slugs.push(defSlug);
+    if (slugs.indexOf('premium577') < 0) slugs.push('premium577');
+    const expTk = parseInt(uTk.split('.')[0], 10) || 0;
+    const secLeft = expTk - Math.floor(Date.now() / 1000);
+    L.push('D9 tk exp ' + expTk + ' | residuo ' + (secLeft > 0 ? secLeft + 's' : 'SCADUTO'));
+    for (const sl of slugs) {
+      try {
+        const r8 = await testGet('https://edge.wedd48c.top/api/playlist-token?slug=' + sl + '&tk=' + encodeURIComponent(uTk), { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/', 'origin': 'https://dembed.st' }, 10000);
+        const tb = await r8.text();
+        L.push('D9 ' + sl + ' playlist-token: HTTP ' + r8.status + ' | ' + tb.slice(0, 180).replace(/\s+/g, ' '));
+        const tok8 = (tb.match(/"token":\s*"([^"]+)"/) || [])[1] || (/^[0-9]{10}\.[A-Za-z0-9+/=]+\.[a-f0-9]{32}$/.test(tb.trim()) ? tb.trim() : null);
+        if (tok8) {
+          const mu8 = 'https://edge.wedd48c.top/' + sl + '/index.m3u8?t=' + encodeURIComponent(tok8) + '&_=' + Date.now();
+          const r9 = await testGet(mu8, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/', 'origin': 'https://dembed.st' }, 10000);
+          const t9 = r9.status < 400 ? await r9.text() : '';
+          L.push('D9 ' + sl + ' master: HTTP ' + r9.status + (t9.indexOf('#EXTM3U') === 0 ? ' | OK m3u8 | ' + t9.slice(0, 220).replace(/\s+/g, ' ') : ' | head: ' + t9.slice(0, 140).replace(/\s+/g, ' ')));
+        }
+      } catch (e) { L.push('D9 ' + sl + ': ERR ' + (e && e.message)); }
     }
   }
   L.push('DADDY7 FATTO.');
