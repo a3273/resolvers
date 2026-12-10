@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.76 - DADDY CANDY (xstream/candyshop) + FINESTRA 6 SEGMENTI
+// TVNOW-CF v10.77 - RELAY GRATUITI (IP alternativo) + DADDY CANDY + FINESTRA 6 SEGMENTI
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -114,6 +114,7 @@ export default { async fetch(req, env, ctx) {
         case '/diag':  return R(await diag(u), 200, TXT());
         case '/test':  return await testEp(u, env);
         case '/debug': return R(debug(), 200, TXT());
+        case '/px':    return R(await pxEp(u), 200, TXT());
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
         case '/ip': {
@@ -177,7 +178,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.76';
+const VER = 'TVNOW-CF v10.77';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -220,6 +221,7 @@ const HOST_WHITELIST = [
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'xstream.st','candyshop.st',  // v10.76: catena Daddy senza Turnstile
+  'r.jina.ai','api.allorigins.win','api.codetabs.com','corsproxy.org','cors.eu.org','cors.x2u.in',  // v10.77: relay gratuiti
   'iosplayer.ru','ilovetoplay.xyz',
   'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
   '102.129.186.182','team-tv.co',
@@ -854,8 +856,20 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
   if (e&&e.inflight) return e.inflight;
   const prevTxt = e&&e.txt ? e.txt : null;
   const p=(async () => {
-    const r=await fetchPlaylistSmart(url,headers,timeoutMs);
+    // v10.77: se il fetch diretto e' bloccato, la playlist si chiede a un relay
+    // pubblico (IP diverso), cosi' il blocco per IP non ferma il canale.
+    let r=null;
+    try { r=await fetchPlaylistSmart(url,headers,timeoutMs); }
+    catch (e) {
+      const t=await relayText(url, timeoutMs||7000, 2);
+      if (t && t.includes('#EXTM3U')) { log('relay playlist OK (errore diretto)'); return t; }
+      throw e;
+    }
     const txt=r.ok?await r.text():'';
+    if (!txt.includes('#EXTM3U') && RELAY_RETRY.has(r.status)) {
+      const t=await relayText(url, timeoutMs||7000, 2);
+      if (t && t.includes('#EXTM3U')) { log('relay playlist OK (diretto '+r.status+')'); return t; }
+    }
     if (!txt.includes('#EXTM3U')) throw new Error('upstream '+r.status);
     return txt; })();
   plFetchCache.set(key,{t:now,inflight:p});
@@ -1133,7 +1147,79 @@ function fetchD(url,opt,ms) {
   }
   DADDY_FETCHES++; SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
   log('daddy fetchD: OK ('+DADDY_FETCHES+'/'+DADDY_FETCH_MAX+', sub='+SUB_BUDGET+') -> '+url.slice(0,80));
-  return fetchT(url,opt,ms); }
+  return fetchDRelay(url,opt,ms); }
+
+// --- v10.77: RELAY GRATUITI (nessun account, nessun costo) ------------------
+// Se il fetch diretto torna un blocco (403/404/429/5xx) o non risponde, la
+// stessa URL viene richiesta da un servizio pubblico che esce con un IP
+// diverso. Serve per testi: pagina HTML, playlist m3u8, risposte JSON.
+// NON serve per i segmenti video (i relay gratuiti hanno limiti di banda).
+const RELAYS = [
+  { n:'codetabs',    t:u=>'https://api.codetabs.com/v1/proxy?quest='+encodeURIComponent(u), h:{} },
+  { n:'allorigins',  t:u=>'https://api.allorigins.win/raw?url='+encodeURIComponent(u), h:{} },
+  { n:'corsproxyorg',t:u=>'https://corsproxy.org/?'+encodeURIComponent(u), h:{} },
+  { n:'jina',        t:u=>'https://r.jina.ai/'+u, h:{ 'x-respond-with':'text' } }
+];
+const relayHealth = new Map();
+const RELAY_DOWN_MS = 5*60*1000;
+function relayOk(n) { relayHealth.set(n, { ok:((relayHealth.get(n)||{}).ok||0)+1, ko:0, down:0 }); }
+function relayKo(n) {
+  const h = relayHealth.get(n) || { ok:0, ko:0, down:0 };
+  h.ko = (h.ko||0)+1;
+  if (h.ko >= 3) { h.down = Date.now() + RELAY_DOWN_MS; h.ko = 0; }
+  relayHealth.set(n, h); }
+function relayOrder(max) {
+  const now = Date.now();
+  const live = RELAYS.filter(r => ((relayHealth.get(r.n)||{}).down||0) < now);
+  const list = (live.length ? live : RELAYS).slice().sort((a,b) =>
+    ((relayHealth.get(b.n)||{}).ok||0) - ((relayHealth.get(a.n)||{}).ok||0));
+  return list.slice(0, max || 2); }
+// stati per cui vale la pena riprovare da un altro IP
+const RELAY_RETRY = new Set([0, 401, 403, 404, 429, 500, 502, 503, 521, 522, 525, 526]);
+// Prova la stessa URL su piu' relay. Ritorna il testo del primo che risponde.
+async function relayText(url, ms, maxN) {
+  for (const rl of relayOrder(maxN || 2)) {
+    if (SUB_BUDGET < 10) break;
+    SUB_BUDGET = Math.max(0, SUB_BUDGET - 1);
+    try {
+      const rr = await fetchT(rl.t(url), {
+        headers: Object.assign({ 'Accept':'*/*','Accept-Language':'it-IT,it;q=0.9' }, rl.h || {}),
+        cf: { cacheTtl:0, cacheEverything:false } }, ms || 7000);
+      const body = rr.ok ? await rr.text() : '';
+      if (body && body.length > 20) { relayOk(rl.n); log('relay '+rl.n+' OK -> '+url.slice(0,60)); return body; }
+      relayKo(rl.n); log('relay '+rl.n+' KO '+(rr && rr.status)+' -> '+url.slice(0,50));
+    } catch (e) { relayKo(rl.n); log('relay '+rl.n+' err '+(e && e.message)); }
+  }
+  return null;
+}
+async function fetchDRelay(url, opt, ms) {
+  let r = null, err = null;
+  try { r = await fetchT(url, opt, ms); } catch (e) { err = e; }
+  if (r && !RELAY_RETRY.has(r.status)) return r;
+  const st = r ? r.status : 0;
+  const body = await relayText(url, ms || 7000, 2);
+  if (body) return new Response(body, { status:200, headers:{ 'content-type':'text/plain; charset=utf-8' } });
+  if (r) return r;
+  throw err || new Error('fetchD: rete KO (stato '+st+')');
+}
+// /px: prova tutti i relay dall'IP del worker e dice quali rispondono.
+async function pxEp(u) {
+  const target = u.searchParams.get('u') || 'https://example.com/';
+  const out = ['PX test v10.77', 'target: ' + target, ''];
+  for (const rl of RELAYS) {
+    const t0 = Date.now();
+    try {
+      const r = await fetchT(rl.t(target), {
+        headers: Object.assign({ 'Accept':'*/*' }, rl.h || {}),
+        cf: { cacheTtl:0, cacheEverything:false } }, 8000);
+      const b = r.ok ? (await r.text()).slice(0,60).replace(/\s+/g,' ') : '';
+      out.push(rl.n.padEnd(13) + 'HTTP ' + r.status + '  ' + (Date.now()-t0) + 'ms  ' + (r.ok ? 'OK ' + b : ''));
+      if (r.ok) relayOk(rl.n); else relayKo(rl.n);
+    } catch (e) { out.push(rl.n.padEnd(13) + 'ERR ' + (e && e.message) + '  ' + (Date.now()-t0) + 'ms'); relayKo(rl.n); }
+  }
+  out.push('', 'uso: /px?u=<url da provare>');
+  return out.join('\n');
+}
 // v10.50: rimuove i blob pubblicitari (Adcash ~660KB) prima del parsing
 function dlhdCleanHtml(html) {
   return String(html)
