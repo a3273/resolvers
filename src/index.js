@@ -3540,15 +3540,21 @@ async function testDaddy7(ch, L) {
   }
   // D8 (v10.74): daddy.min.js e' il generatore del tk (CHAL n/e/m + Turnstile
   // TSITE nel page). Contesti dei punti chiave per ricostruire la formula.
-  try {
-    const rj = await testGet('https://dembed.st/daddy.min.js?v=1796719647', { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/' }, 10000);
-    const bj = rj.status < 400 ? await rj.text() : '';
-    L.push('D8 daddy.min.js: HTTP ' + rj.status + ' | len ' + bj.length);
+  let bj = '';
+  for (const ju of ['https://dembed.st/premiumtv/daddy.min.js?v=1796719647', 'https://dembed.st/premiumtv/daddy.min.js', 'https://dembed.st/js/daddy.min.js']) {
+    try {
+      const rj = await testGet(ju, { 'user-agent': UA_TEST, 'accept': '*/*', 'referer': 'https://dembed.st/premiumtv/daddy.php?id=' + id }, 10000);
+      bj = rj.status < 400 ? await rj.text() : '';
+      L.push('D8 ' + ju.replace('https://dembed.st', '') + ': HTTP ' + rj.status + ' | len ' + bj.length);
+      if (bj) break;
+    } catch (e) { L.push('D8 ' + ju + ': ERR ' + (e && e.message)); }
+  }
+  if (bj) {
     for (const k of ['tk', 'playlist-token', 'md5', 'MD5', 'turnstile', 'CHAL', 'btoa', 'index.m3u8', 'sha', 'digest']) {
       const seen = []; let c8 = 0, p8 = 0;
       while (c8 < 3) { const i = bj.indexOf(k, p8); if (i < 0) break; p8 = i + k.length; const s = bj.slice(Math.max(0, i - 110), i + 160).replace(/\s+/g, ' '); if (seen.indexOf(s) < 0) { seen.push('@' + i + ': ' + s); c8++; } }
       if (seen.length) L.push('D8 [' + k + ']: ' + seen.join('  ||  ').slice(0, 1500));
     }
-  } catch (e) { L.push('D8: ERR ' + (e && e.message)); }
+  }
   L.push('DADDY7 FATTO.');
 }
