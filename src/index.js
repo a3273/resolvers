@@ -1,5 +1,5 @@
 // ============================================================================
-// TVNOW-CF v10.75 - DADDY TK JS + ONDEMAND EVENTI LIVE (RIVE RIMOSSO)
+// TVNOW-CF v10.76 - DADDY CANDY (xstream/candyshop) + FINESTRA 6 SEGMENTI
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.66 - Rive rimosso completamente su richiesta (test, helper crypto,
@@ -177,7 +177,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.74';
+const VER = 'TVNOW-CF v10.76';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -206,10 +206,12 @@ const DADDY_KNOWN_SERVERS = ['ddy6', 'zeko', 'wind', 'dokko1', 'nfs', 'wiki', 'x
 const daddyEdgeWorking = new Map();
 const FREEZE_TTL = 20 * 1000;
 const PROV_CFG = {
-  ntv:      { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300, plStale: 2000 },
-  vavoo:    { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300, plStale: 2000 },
-  daddy:    { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300, plStale: 2000 },
-  famelack: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300, plStale: 2000 }
+  // v10.76: segsMin 2 -> 6. Con 2 segmenti (8s) i player non riempiono il
+  // buffer: playlist 200 ma schermo nero (verificato live su NTV).
+  ntv:      { runwayBase: 0, runwayMin: 1, segsMin: 6, plFresh: 300, plStale: 2000 },
+  vavoo:    { runwayBase: 0, runwayMin: 1, segsMin: 6, plFresh: 300, plStale: 2000 },
+  daddy:    { runwayBase: 0, runwayMin: 1, segsMin: 6, plFresh: 300, plStale: 2000 },
+  famelack: { runwayBase: 0, runwayMin: 1, segsMin: 6, plFresh: 300, plStale: 2000 }
 };
 const HOST_WHITELIST = [
   'cfbu247.sbs','tvnow247.today',
@@ -217,6 +219,7 @@ const HOST_WHITELIST = [
   'huhu.to','oha.to','voltop.net',
   '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
+  'xstream.st','candyshop.st',  // v10.76: catena Daddy senza Turnstile
   'iosplayer.ru','ilovetoplay.xyz',
   'newkso.ru','hitsplay.fun','dvalna.ru','enviromentalanimal.horse','soyspace.cyou','dlstreams.top','codepcplay.fun','ksohls.ru','romponalis.st','waterera.net','livelive24.com','assetrage.net','tiestep.top','icelanders.st','epiembeds.online',
   '102.129.186.182','team-tv.co',
@@ -1492,8 +1495,45 @@ async function daddyResolveDirect(id, slug) {
     log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ', fetches=' + DADDY_FETCHES + ')');
   return null; }
 
+// v10.76: Daddy via candyshop. La pagina xstream.st/dady.php?stream=DADY<id>
+// contiene gia' il link firmato https://(edge2.)candyshop.st/live3/DADY<id>/
+// index.m3u8?st=...&e=... (nel sorgente con \u0026). Nessun Turnstile, 2 fetch.
+// Verificato live il 10 dic 2026: playlist 200 e segmenti TS validi.
+const DADDY_CANDY_TTL = 3 * 60 * 1000;
+async function daddyCandyResolve(id, slug) {
+  if (!id || !/^\d+$/.test(String(id))) return null;
+  const page = 'https://xstream.st/dady.php?stream=DADY' + id;
+  const href = 'https://xstream.st/';
+  let html;
+  try {
+    const r = await fetchD(page, { headers: getBrowserHeaders(href, (slug||id)+'|daddy'), cf: { cacheTtl: 0, cacheEverything: false } }, 6000);
+    if (!r.ok) { log('daddy-candy '+id+': pagina HTTP '+r.status); return null; }
+    html = await r.text();
+  } catch (e) { log('daddy-candy '+id+' err: '+(e&&e.message)); return null; }
+  const txt = String(html).replace(/\\u0026/gi,'&').replace(/\\\//g,'/');
+  const m = txt.match(/https:\/\/(?:edge2?\.)?candyshop\.st\/live3\/DADY\d+\/index\.m3u8\?[^"'\s\\<>]+/);
+  if (!m) { log('daddy-candy '+id+': nessun link candyshop'); return null; }
+  const url = m[0];
+  try {
+    const vr = await fetchD(url, { headers: getBrowserHeaders(href, (slug||id)+'|daddy') }, 6000);
+    if (!vr.ok) { log('daddy-candy '+id+': master HTTP '+vr.status); return null; }
+    const vt = await vr.text();
+    if (!vt.includes('#EXTM3U')) { log('daddy-candy '+id+': master non HLS'); return null; }
+  } catch (e) { log('daddy-candy '+id+' verify err: '+(e&&e.message)); return null; }
+  let ttl = DADDY_CANDY_TTL;
+  const eRaw = +(String(url).match(/[?&]e=(\d+)/) || [])[1];
+  if (eRaw) {
+    const expMs = eRaw > 1e11 ? eRaw : eRaw * 1000;
+    const left = expMs - Date.now();
+    if (left > 90000) ttl = Math.min(ttl, left - 60000);
+  }
+  log('daddy-candy '+id+' OK '+String(url).slice(0,70));
+  return { url, ref: href, origin: 'https://xstream.st', exp: Date.now() + Math.max(45000, ttl) };
+}
+
 // v10.60: Daddy con catena REINTEGRATA. La v10.59 aveva rimosso la catena ma
 // edge relay + regex semplice non trovano nulla (stream offuscati).
+// Strategia 0 (v10.76): candyshop via xstream.st (2 fetch, niente Turnstile).
 // Strategia 1: edge relay (2 fetch, veloce). Strategia 2: daddyResolveDirect
 // (che include gia' daddyPlayersResolve + fallback JWT newkso).
 async function daddyResolve(id,slug,noWatch) {
@@ -1504,6 +1544,15 @@ async function daddyResolve(id,slug,noWatch) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
+
+  // --- Strategia 0: candyshop (v10.76) ---
+  try {
+    const cd = await daddyCandyResolve(id, slug);
+    if (cd && cd.url) {
+      daddyCache.set(id, { url: cd.url, ref: cd.ref, origin: cd.origin, exp: cd.exp });
+      return cd.url;
+    }
+  } catch (e) { log('daddy-candy '+id+' err: '+(e&&e.message)); }
     if (DADDY_EDGE_IDS.indexOf(String(id))<0) return null;
   // v10.62: NON bloccare per fail recente. La catena players/JWT e' indipendente
   // dall'edge. Se l'edge e' morto, proviamo comunque le altre strategie.
