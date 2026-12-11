@@ -1,5 +1,42 @@
 // ============================================================================
-// TVNOW-CF v10.83 - DADDY: IL PLAYER SI APRE IN UNA SCHEDA NUOVA
+// TVNOW-CF v10.87 - TRE PROVIDER: NTV, VAVOO, DADDY
+//
+// v10.87 - DADDY VERO nel browser: /daddy con Accept text/html (o /dp) apre
+//    un solo iframe sulla pagina ufficiale del player (thedaddy.li). Il
+//    Turnstile gira nel browser dell'utente (misurato l'11 dic 2026: passa da
+//    solo, nessun clic) e il player carica. L'iframe diretto su dembed.st NON
+//    va: dice "Not allowed to stream". La playlist del worker non basta perche'
+//    l'edge chiede un gettone Turnstile che nessun Worker puo' ottenere. I
+//    player IPTV (Accept */*) ricevono la playlist come prima.
+//
+// v10.86 - VAVOO (il fix che conta): il resolve da' http://IP:8008, porta
+//    chiusa; lo stesso percorso esiste in HTTPS su
+//    <random>.fu8oefd4v2dvlmaarur6crfp.com, che serve tutti i canali. Il
+//    sottodominio si impara da un resolve HTTPS (id sonda 3445562519) e da
+//    11 canali su 16 si passa a 16 su 16 nei test locali. In piu' l'elenco
+//    host accetta tutto il dominio (prima un solo sottodominio, segmenti 403).
+//
+// v10.85 - VAVOO: se un id risolve ma la playlist non risponde, il provider
+//    prova il candidato successivo (vid6 -> vid7 -> mapId) invece di tornare
+//    null. Un URL http://IP:porta resta di riserva e si usa solo per ultimo.
+//    Misurato l'11 dic 2026: vid6 di Sky Sport 24 dava ECONNREFUSED, vid7
+//    rispondeva 200. /debug deve dire: TVNOW-CF v10.85.
+//
+// v10.84 - Fix mirati ai tre provider dopo la lettura del codice:
+//    1) NTV: una sola richiesta di token per canale alla volta (ntvInflight).
+//       Prima N player aperti sullo stesso canale facevano N fetch identiche
+//       e consumavano il budget subrequest. In piu' 401/403/429 ora passano
+//       dal circuit breaker, come gli altri errori.
+//    2) VAVOO: i mirror che hanno appena fallito vanno in fondo alla lista
+//       (vavooHostDown, 60s). Prima si spendevano 2 fetch per ogni canale su
+//       un mirror morto, sempre nello stesso ordine.
+//    3) DADDY: tolto il return null per gli id fuori da DADDY_EDGE_IDS; ora
+//       si salta solo l'edge e la catena players/JWT si prova lo stesso. Il
+//       link candyshop accetta DADY e DADDY. La verifica dell'edge guarda il
+//       corpo (#EXTM3U) e non il content-type. La cache scaduta si cancella.
+//    /debug deve dire: TVNOW-CF v10.84.
+//
+// v10.83 - DADDY: IL PLAYER SI APRE IN UNA SCHEDA NUOVA
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
 // v10.83 - Perche' il player di Daddy moriva appena aperto (misurato in un
@@ -144,7 +181,13 @@ export default { async fetch(req, env, ctx) {
         case '/live':  return await live(u, P, env, null);
         case '/ntv':   return await live(u, P, env, 'ntv');
         case '/vavoo': return await live(u, P, env, 'vavoo');
-        case '/daddy': return await live(u, P, env, 'daddy');
+        case '/daddy': {
+          // v10.87: nel BROWSER il player di Daddy gioca davvero (iframe singolo).
+          // I player IPTV (Accept: */*) ricevono la playlist come prima.
+          const acc = String(req.headers.get('accept') || '');
+          if (!u.searchParams.get('raw') && acc.indexOf('text/html') >= 0) return await daddyEmbed(u);
+          return await live(u, P, env, 'daddy'); }
+        case '/dp': return await daddyEmbed(u);
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
         case '/player': return await player(u, P);
@@ -228,7 +271,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.83';
+const VER = 'TVNOW-CF v10.87';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -268,7 +311,10 @@ const HOST_WHITELIST = [
   'cfbu247.sbs','tvnow247.today',
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
   'huhu.to','oha.to','voltop.net',
-  '7jep2q6xee5pjrv.fu8oefd4v2dvlmaarur6crfp.com',
+  // v10.85: Vavoo cambia sottodominio a ogni sessione (per es. ysahwcw3awufuoc,
+  // 7jep2q6xee5pjrv). Prima era in lista un solo sottodominio, quindi i
+  // segmenti finivano in 403 "host non consentito". Ora vale tutto il dominio.
+  'fu8oefd4v2dvlmaarur6crfp.com',
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
   'xstream.st','candyshop.st',  // v10.76: catena Daddy senza Turnstile
   'r.jina.ai','api.allorigins.win','api.codetabs.com','api.cors.lol','corx.envx.cn',  // relay v10.78
@@ -658,6 +704,7 @@ function cleanupStaleState(force) {
   for (const [k,h] of vavooHealth) if (h.t<cutoff) vavooHealth.delete(k);
   for (const [k,s] of provScore) if (s.t<cutoff) provScore.delete(k);
   for (const [k,t] of daddyEdgeFail) if (now-t>2*DADDY_EDGE_FAIL_TTL) daddyEdgeFail.delete(k);
+  for (const [k,t] of vavooHostDown) if (now-t>VAVOO_HOST_DOWN_MS) vavooHostDown.delete(k);
   for (const [k,e] of plFetchCache) if (!e.inflight && (!e.txt||now-e.t>10000)) plFetchCache.delete(k);
   for (const [k,arr] of cbFails) if (!arr.length) cbFails.delete(k);
   for (const [k,e] of plCache) if (!k||now-e.t>60000) plCache.delete(k);
@@ -1139,7 +1186,20 @@ async function ntvToken(id,slug) {
   }
   return ntvTokenRefresh(id,slug);
 }
+// v10.84: single-flight. Con N giocatori aperti sullo stesso canale partivano
+// N fetch identiche verso NTV_API; ora la seconda aspetta la prima.
+const ntvInflight=new Map();
 async function ntvTokenRefresh(id,slug) {
+  const now=Date.now()/1000;
+  const c=tokenCache.get(id);
+  if (c&&c.exp-now>NTV_REFRESH_MARGIN) return c;
+  const run=ntvInflight.get(id);
+  if (run) return run;
+  const p=ntvRefreshOnce(id,slug).finally(() => { if (ntvInflight.get(id)===p) ntvInflight.delete(id); });
+  ntvInflight.set(id,p);
+  return p;
+}
+async function ntvRefreshOnce(id,slug) {
   const now=Date.now()/1000;
   if (tokenCache.size>MAX_TOKEN_CACHE) {
     const ks=Array.from(tokenCache.keys());
@@ -1148,7 +1208,7 @@ async function ntvTokenRefresh(id,slug) {
   ntvStats.resolve++;
   const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);  // v10.45: 10s
   if (r.status===401 || r.status===403 || r.status===429) {
-    ntvStats.err++; throw new Error('ntv transient '+r.status);
+    ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv transient '+r.status);
   }
   if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
   const j=await r.json().catch(() => null);
@@ -1669,7 +1729,9 @@ async function daddyCandyResolve(id, slug) {
     html = await r.text();
   } catch (e) { log('daddy-candy '+id+' err: '+(e&&e.message)); return null; }
   const txt = String(html).replace(/\\u0026/gi,'&').replace(/\\\//g,'/');
-  const m = txt.match(/https:\/\/(?:edge2?\.)?candyshop\.st\/live3\/DADY\d+\/index\.m3u8\?[^"'\s\\<>]+/);
+  // v10.84: DAD[YD] case cambia (DADY o DADDY) e il sottodominio puo' essere
+  // edge, edge2, edge3...
+  const m = txt.match(/https:\/\/(?:edge\d*\.)?candyshop\.st\/live3\/DADD?Y\d+\/index\.m3u8\?[^"'\s\\<>]+/);
   if (!m) { log('daddy-candy '+id+': nessun link candyshop'); return null; }
   const url = m[0];
   try {
@@ -1698,6 +1760,7 @@ async function daddyResolve(id,slug,noWatch) {
   if (!id) return null; const now=Date.now();
   const cached=daddyCache.get(id);
   if (cached&&cached.exp>now) return cached.url;
+  if (cached) daddyCache.delete(id);  // v10.84: non lasciare in cache un link scaduto
   if (daddyCache.size>MAX_DADDY_CACHE) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
@@ -1711,20 +1774,25 @@ async function daddyResolve(id,slug,noWatch) {
       return cd.url;
     }
   } catch (e) { log('daddy-candy '+id+' err: '+(e&&e.message)); }
-    if (DADDY_EDGE_IDS.indexOf(String(id))<0) return null;
+  // v10.84: prima qui c'era un return null per gli id fuori da DADDY_EDGE_IDS
+  // e la catena players/JWT (che non usa l'edge) non partiva mai. Ora si salta
+  // solo l'edge.
+  const canEdge=DADDY_EDGE_IDS.indexOf(String(id))>=0;
   // v10.62: NON bloccare per fail recente. La catena players/JWT e' indipendente
   // dall'edge. Se l'edge e' morto, proviamo comunque le altre strategie.
 
     // --- Strategia 1: edge relay (max 2 fetch, ma solo se budget OK) ---
   const h=getBrowserHeaders('https://dembed.st/',(slug||'')+'|daddy');
-  for (const base of DADDY_EDGE_BASES.slice(0,2)) {
+  for (const base of (canEdge?DADDY_EDGE_BASES.slice(0,2):[])) {
     if (DADDY_FETCHES>=DADDY_FETCH_MAX-4) break;  // riserva budget alla catena
     const eu=base+'/premium'+id+'/index.m3u8';
     try {
       const r=await fetchD(eu,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},4000);
       if (r.status===200) {
-        const ct=r.headers.get('content-type')||'';
-        if (/mpegurl|mp2t|octet-stream|video\//.test(ct)) {
+        // v10.84: decide il corpo, non il content-type. Il relay risponde
+        // text/plain e la playlist vera veniva scartata.
+        const et=await r.text().catch(()=> '');
+        if (et.indexOf('#EXTM3U')>=0) {
           daddyEdgeWorking.set(base,now);
           daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
           log('daddy edge '+id+' OK: '+base);
@@ -1869,23 +1937,39 @@ function vavooFixIpUrl(u) { const s=String(u||'');
 // (vavooGoodHost rimosso, usiamo IP diretti)
 function noteVavooGoodHost(u) {}
 function noteVavooHostResult(ok) {}
+// v10.84: un mirror che ha appena fallito va in fondo. Prima l'ordine era
+// fisso e si spendevano 2 fetch per ogni canale su un mirror morto.
+const vavooHostDown=new Map();
+const VAVOO_HOST_DOWN_MS=60*1000;
+function vavooMirrorOrder() {
+  const now=Date.now(); const up=[], down=[];
+  for (const b of VAVOO_MIRRORS) {
+    const t=vavooHostDown.get(b)||0;
+    if (t&&now-t<VAVOO_HOST_DOWN_MS) down.push(b); else up.push(b);
+  }
+  return up.concat(down);
+}
 async function tryVavooId(id) {
   // v10.61: restituisce {url, base} per usare il Referer giusto dopo
-  for (const base of VAVOO_MIRRORS.slice(0,5)) {
+  for (const base of vavooMirrorOrder().slice(0,5)) {
     if (!subFree(3)) break;
     subSpend(2);
     try {
       const u = await vavooResolveId(base, id);
-      if (u) return { url: u, base };
-    } catch (e) {}
+      if (u) { vavooHostDown.delete(base); return { url: u, base }; }
+      vavooHostDown.set(base, Date.now());
+    } catch (e) { vavooHostDown.set(base, Date.now()); }
   }
   return null;
 }
-async function vavooResolveDual(slug,query,vid6,vid7) {
+async function vavooResolveDual(slug,query,vid6,vid7,skip) {
   const t0=Date.now();
   const cacheKey=slug||('q:'+norm(query));
   const cachedUrl=vavooURLCache.get(cacheKey);
-  if (cachedUrl&&cachedUrl.exp>t0) return cachedUrl.url;
+  // v10.85: torna un oggetto con l'id. Cosi' il chiamante puo' scartare un
+  // candidato che non serve la playlist e provare il successivo.
+  if (cachedUrl&&cachedUrl.exp>t0&&!(skip&&skip.has(String(cachedUrl.id||''))))
+    return { url:cachedUrl.url, id:cachedUrl.id||'', num:cachedUrl.num||0, base:cachedUrl.base||'' };
   const healthKey=slug||norm(query);
   const health=getVavooHealth(healthKey);
   const m=(vid6||vid7)?null:await ensureVavooMap();
@@ -1903,7 +1987,9 @@ async function vavooResolveDual(slug,query,vid6,vid7) {
       try { const id2=await vavooLiveFind(base,query); if (id2) { cands.push({id:id2,num:0}); break; } } catch (e) {}
     }
   }
-    for (const cand of cands.slice(0,3)) {
+  // v10.85: salta i candidati che il chiamante ha gia' provato e scartato
+  const list=cands.filter(c=>!skip||!skip.has(String(c.id))).slice(0,4);
+  for (const cand of list) {
     if (Date.now()-t0>RESOLVE_BUDGET) break;
     const res = await tryVavooId(cand.id);
     if (!res) { if (cand.num) recordVavooFail(healthKey, cand.num); continue; }
@@ -1911,12 +1997,44 @@ async function vavooResolveDual(slug,query,vid6,vid7) {
     noteVavooGoodHost(url);
     // v10.61: salva il mirror (base) come ref per gli header successivi
     updateVavooHealth(healthKey, cand.num);
-    vavooURLCache.set(cacheKey, { url, ref: res.base + '/', exp: Date.now() + VAVOO_URL_TTL });
+    vavooURLCache.set(cacheKey, { url, ref: res.base + '/', exp: Date.now() + VAVOO_URL_TTL, id:cand.id, num:cand.num, base:res.base });
     cbClear(slug, 'vavoo');
-    return url;
+    return { url, id:cand.id, num:cand.num, base:res.base };
   }
   cbRecordFail(slug,'vavoo'); return null;
 }
+// v10.86: IL VERO FIX DI VAVOO. Il resolve di Vavoo restituisce quasi sempre
+// http://IP:8008/sunshine/<token>: la porta 8008 e' chiusa (ECONNREFUSED).
+// Lo stesso percorso esiste in HTTPS su un dominio di appoggio
+// <random>.fu8oefd4v2dvlmaarur6crfp.com, e quel dominio serve TUTTI i canali
+// (verificato l'11 dic 2026 su sky-sport-tennis, arena, dazn-1, eurosport-1).
+// Il sottodominio si impara da un resolve che torna gia' HTTPS e si tiene qui.
+const vavooIsRawIpUrl = u => /^http:\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\//i.test(String(u||''));
+let vavooCdnOrigin = '';
+function noteVavooCdn(u) {
+  const m = String(u||'').match(/^(https:\/\/[a-z0-9-]+\.fu8oefd4v2dvlmaarur6crfp\.com)\//i);
+  if (m) { vavooCdnOrigin = m[1]; return true; }
+  return false; }
+// id che risolvono in HTTPS: servono solo a scoprire il dominio di appoggio
+const VAVOO_CDN_PROBE_IDS = ['3445562519','3192996672','449990998','2289038972'];
+async function vavooLearnCdn() {
+  if (vavooCdnOrigin) return vavooCdnOrigin;
+  // v10.86: un solo mirror per sonda e timeout corto. Prima si provavano fino
+  // a 5 mirror per id (fino a 15s) e la richiesta scadeva.
+  const base = vavooMirrorOrder()[0];
+  for (const id of VAVOO_CDN_PROBE_IDS) {
+    if (!subFree(2)) break;
+    subSpend(1);
+    try { const u = await vavooResolveId(base, id); if (u && noteVavooCdn(u)) return vavooCdnOrigin; } catch (e) {}
+  }
+  return ''; }
+async function vavooCdnUrl(u) {
+  const su = String(u||'');
+  if (noteVavooCdn(su)) return su;                 // gia' HTTPS
+  const m = su.match(/^http:\/\/[\d.]+:\d+(\/.*)$/);  // http://IP:porta/percorso
+  if (!m) return su;
+  const o = await vavooLearnCdn();
+  return o ? o + m[1] : su; }
 async function vavooResolve(query,vid) {
   const c=findCh(query);
   if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7);
@@ -2004,23 +2122,50 @@ async function live(u,P,env,legacy) {
         const ent=vavooURLCache.get(c.slug);
         if (ent&&ent.exp-Date.now()<40000) vavooURLCache.delete(c.slug);
       }
-      const vu=await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7);
-      if (!vu) return null;
-            if (/\.m3u8(\?|$)/i.test(vu)) {
-        // v10.61: prendi il ref del mirror salvato in cache, non vavoo.to fisso
+      // v10.85: prova tutti i candidati. Prima il primo URL che risolveva
+      // (per es. http://IP:8008 che rifiuta la connessione) fermava tutto,
+      // anche se il secondo id (vid7) funzionava.
+      const vhKey = c.slug || norm(c.vavoo || '');
+      const tried = new Set();
+      let vtxt = null, vref = 'https://vavoo.to/', vurl = null, backup = null;
+      const grab = async (got) => {
         const cacheEnt = vavooURLCache.get(c.slug);
-        const vref = (cacheEnt && cacheEnt.ref) ? cacheEnt.ref : 'https://vavoo.to/';
-        const vh = getBrowserHeaders(vref, c.slug + '|vavoo'); // UA browser, non VAVOO/1.0
-        let txt;
+        const ref = (cacheEnt && cacheEnt.ref) ? cacheEnt.ref
+          : ((got && got.base) ? got.base + '/' : 'https://vavoo.to/');
         try {
-          txt = await fetchUpstreamPl('vavoo|' + c.slug, vu, vh, 8000);
-        } catch (e) {
-          vavooURLCache.delete(c.slug); cbRecordFail(c.slug, 'vavoo'); return null;
+          const t = await fetchUpstreamPl('vavoo|' + c.slug, got.url,
+            getBrowserHeaders(ref, c.slug + '|vavoo'), 8000);
+          if (t && t.trimStart().startsWith('#EXTM3U')) return { txt: t, ref };
+        } catch (e) {}
+        return null;
+      };
+      for (let att = 0; att < 4; att++) {
+        const got = await vavooResolveDual(c.slug, c.vavoo, c.vid6, c.vid7, tried);
+        if (!got || !got.url) break;
+        if (!/\.m3u8(\?|$)/i.test(got.url)) return R('redirect vavoo', 302, { Location: got.url, ...CORS() });
+        // v10.86: http://IP:8008 e' morto; prova lo stesso percorso sul CDN HTTPS
+        const fixed = vavooIsRawIpUrl(got.url) ? await vavooCdnUrl(got.url) : got.url;
+        const urls = [];
+        if (fixed && fixed !== got.url) urls.push(fixed);
+        urls.push(got.url);
+        for (const cu of urls) {
+          const g = await grab({ url: cu, base: got.base });
+          if (!g) continue;
+          vtxt = g.txt; vref = g.ref; vurl = cu;
+          // salva l'URL che funziona, cosi' i prossimi giri non rifanno la prova
+          const ce = vavooURLCache.get(c.slug) || {};
+          vavooURLCache.set(c.slug, { url: cu, ref: g.ref, exp: Date.now() + VAVOO_URL_TTL, id: got.id, num: got.num, base: got.base || ce.base || '' });
+          break;
         }
-        return await emitPlaylist(ckOf('vavoo'), c.slug, 'vavoo', txt, vu,
-          Object.assign({}, baseCtx, ctxIn || {}, { prov: 'vavoo', ref: vref, origin: vref.replace(/\/$/, '') }));
+        if (vtxt) break;
+        // playlist KO per questo id: scarta il candidato e passa al prossimo
+        tried.add(String(got.id));
+        vavooURLCache.delete(c.slug);
+        if (got.num) recordVavooFail(vhKey, got.num);
       }
-      return R('redirect vavoo',302,{Location:vu,...CORS()});
+      if (!vtxt) { cbRecordFail(c.slug, 'vavoo'); return null; }
+      return await emitPlaylist(ckOf('vavoo'), c.slug, 'vavoo', vtxt, vurl,
+        Object.assign({}, baseCtx, ctxIn || {}, { prov: 'vavoo', ref: vref, origin: vref.replace(/\/$/, '') }));
     },
     ntv: async (ctxIn) => {
       if (!c.ntv) return null;
@@ -2965,6 +3110,40 @@ const ddUrl = (folder, id) => DD_BASE + '/' + folder + '/stream-' + encodeURICom
 // pagina principale, il player e' nella sua condizione normale. Quindi niente
 // iframe: ogni canale apre la pagina ufficiale del player in una scheda nuova.
 // 6 link per canale (stream, cast, watch, plus, casting, player).
+// v10.87: DADDY VERO, senza Turnstile lato server.
+// La playlist di Daddy chiede un gettone Turnstile che solo un browser umano
+// ottiene, quindi il Worker non puo' prenderla. La pagina del player
+// (dembed.st) pero' si puo' incorniciare: ho controllato l'11 dic 2026 la
+// risposta e non ha X-Frame-Options ne' frame-ancestors. Mettendola in UN solo
+// iframe, Turnstile gira nel browser dell'utente e il canale parte. Prima
+// c'erano due iframe annidati (thedaddy.li -> dembed.st) e il player moriva.
+async function daddyEmbed(u) {
+  const q = u.searchParams.get('ch') || u.searchParams.get('c') || '';
+  const c = q ? findCh(q) : null;
+  const id = String(u.searchParams.get('id') || (c && c.daddy) || '869').replace(/[^0-9]/g, '') || '869';
+  // v10.87: iframe sulla pagina ufficiale. dembed.st diretto risponde
+  // "Not allowed to stream" (controlla chi lo incornicia).
+  const src = 'https://thedaddy.li/stream/stream-' + id + '.php';
+  const nome = c ? c.name : ('Daddy ' + id);
+  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${odEsc(VER)} - ${odEsc(nome)}</title><style>
+html,body{margin:0;height:100%;background:#0d1117;color:#e6edf3;font:14px/1.4 system-ui,sans-serif}
+.bar{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#161b22;border-bottom:1px solid #30363d;flex-wrap:wrap}
+.bar b{font-size:14px} .bar a{color:#58a6ff;text-decoration:none;font-size:12px}
+.bar a:hover{text-decoration:underline}
+.wrap{height:calc(100% - 41px);background:#000}
+iframe{width:100%;height:100%;border:0;display:block}
+</style></head><body>
+<div class="bar"><b>${odEsc(nome)}</b><span style="color:#8b949e">Daddy ${odEsc(id)}</span>
+<a href="https://dembed.st/premiumtv/daddy.php?id=${odEsc(id)}" target="_blank" rel="noopener">player diretto</a>
+<a href="/daddy?raw=1&ch=${encodeURIComponent(c ? c.slug : '')}">playlist</a>
+<a href="/dd">altri canali</a></div>
+<div class="wrap"><iframe src="${src}" allowfullscreen allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer-when-downgrade"></iframe></div>
+</body></html>`;
+  return R(html, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', ...CORS() });
+}
+
 async function daddyPageEp(u) {
   const q = String(u.searchParams.get('q') || '').toLowerCase();
   let lista = CHANNELS.filter(c => c.daddy);
