@@ -1,6 +1,10 @@
 // ============================================================================
-// TVNOW-CF v10.80 - NUOVA PAGINA /dd PER I CANALI DADDY
+// TVNOW-CF v10.81 - PLAYER DADDY SENZA IFRAME (hls.js)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.81 - Il player nell'iframe partiva e si fermava. Ora /dd suona il
+//    flusso del worker (/live?ch=slug) in un <video> con hls.js, che
+//    ricarica da solo. I 6 player ufficiali sono link in una nuova scheda.
 //
 // v10.80 - Pagina /dd (11 dic 2026):
 //    Daddy blocca il worker (403 su ogni hop che serve video), ma non il
@@ -208,7 +212,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.80';
+const VER = 'TVNOW-CF v10.81';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2934,45 +2938,79 @@ const DD_PLAYERS = [
   ['plus', 'Player 4'], ['casting', 'Player 5'], ['player', 'Player 6']
 ];
 const ddUrl = (folder, id) => DD_BASE + '/' + folder + '/stream-' + encodeURIComponent(String(id)) + '.php';
+// v10.81 - Il player ufficiale dentro l'iframe partiva e poi si fermava
+// (token/anti-embed del sito). Ora /dd suona il flusso del worker
+// (/live?ch=slug, playlist e segmenti con CORS) in un <video> con hls.js:
+// hls.js ricarica da solo in caso di errore. I 6 player ufficiali restano
+// come link di riserva, aperti in una nuova scheda.
 async function daddyPageEp(u) {
   const q = String(u.searchParams.get('q') || '').toLowerCase();
   let lista = CHANNELS.filter(c => c.daddy);
   if (q) lista = lista.filter(c => (c.name + ' ' + c.slug).toLowerCase().indexOf(q) >= 0);
-  const card = c => '<button class="c" data-id="' + odEsc(c.daddy) + '" data-nome="' + odEsc(c.name) + '">' +
+  const card = c => '<button class="c" data-slug="' + odEsc(c.slug) + '" data-id="' + odEsc(c.daddy) + '" data-nome="' + odEsc(c.name) + '">' +
     '<b>' + odEsc(c.name) + '</b><span>Daddy ' + odEsc(c.daddy) + '</span></button>';
-  const pbtn = DD_PLAYERS.map(p => '<button class="p" data-f="' + p[0] + '">' + p[1] + '</button>').join('');
+  const plink = DD_PLAYERS.map(p => '<a class="p" target="_blank" rel="noopener" data-f="' + p[0] + '" href="' + DD_BASE + '/' + p[0] + '/">' + p[1] + '</a>').join('');
   const html = '<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + odEsc(VER) + ' - Daddy</title><style>' +
     'body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0d1117;color:#e6edf3}' +
     'header{padding:14px 16px;background:#161b22;border-bottom:1px solid #30363d}' +
     'h1{font-size:18px;margin:0 0 6px} .m{color:#8b949e;font-size:12px;margin:0 0 10px}' +
     '#plwrap{display:none;margin:0 0 14px} #tit{font-size:15px;margin:0 0 8px;color:#e6edf3}' +
-    '#pbtn{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px} .p{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer}' +
-    '.p:hover{border-color:#3b82f6} iframe{width:100%;aspect-ratio:16/9;border:1px solid #30363d;border-radius:10px;background:#000}' +
-    '.l{font-size:12px;color:#8b949e;margin:6px 0 0} .l a{color:#58a6ff}' +
+    '#pbtn{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}' +
+    '.p{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}' +
+    '.p:hover{border-color:#3b82f6} video{width:100%;aspect-ratio:16/9;border:1px solid #30363d;border-radius:10px;background:#000}' +
+    '.l{font-size:12px;color:#8b949e;margin:6px 0 0} .l a{color:#58a6ff} .l b{color:#e6edf3;font-weight:500}' +
     'main{padding:12px 16px 40px} .g{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}' +
     '.c{display:flex;flex-direction:column;gap:3px;text-align:left;padding:10px 12px;border:1px solid #30363d;border-radius:10px;background:#161b22;color:#e6edf3;cursor:pointer;font:inherit}' +
     '.c:hover{border-color:#3b82f6} .c b{font-weight:600;font-size:14px} .c span{color:#8b949e;font-size:11px}' +
     'input{width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:15px}' +
     'code{color:#8b949e;font-size:11px;word-break:break-all}' +
     '</style></head><body><header><h1>Daddy - canali live</h1>' +
-    '<p class="m">' + lista.length + ' canali. Tocca un canale: il player ufficiale si apre qui sotto. Il sito blocca i server, non il tuo browser.</p>' +
-    '<div id="plwrap"><div id="tit"></div><div id="pbtn">' + pbtn + '</div>' +
-    '<iframe id="pl" src="about:blank" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>' +
-    '<p class="l">Se il video non parte, prova un altro Player. Apri in <a id="open" href="#" target="_blank" rel="noopener">nuova scheda</a>. <code id="src"></code></p></div>' +
+    '<p class="m">' + lista.length + ' canali. Tocca un canale: il video parte qui sotto, senza iframe.</p>' +
+    '<div id="plwrap"><div id="tit"></div>' +
+    '<video id="pl" controls autoplay playsinline></video>' +
+    '<p class="l"><b id="st">Scegli un canale.</b> <a href="#" id="retry">Ricarica</a> | <a id="open" href="#" target="_blank" rel="noopener">nuova scheda</a> | <code id="src"></code></p>' +
+    '<p class="l">Se non parte, player ufficiale: <span id="off">' + plink + '</span></p></div>' +
     '<input id="q" placeholder="Cerca un canale... (es. Sky, DAZN)"' + (q ? ' value="' + odEsc(q) + '"' : '') + '></header><main><div class="g" id="g">' +
     lista.map(card).join('') + '</div>' +
     '<p class="m" style="margin-top:18px">Eventi live: <a href="' + DD_BASE + '/" target="_blank" rel="noopener" style="color:#58a6ff">thedaddy.li</a>. ' +
-    'Se Daddy non risponde, usa <code>/live?ch=&lt;slug&gt;&amp;p=daddy</code>: ripiega su un altro provider.</p></main><script>' +
-    'var cur=null;' +
-    'function loadp(f){if(!cur)return;var u="' + DD_BASE + '/"+f+"/stream-"+cur.id+".php";' +
-    'document.getElementById("pl").src=u;document.getElementById("open").href=u;document.getElementById("src").textContent=u;}' +
-    'function play(id,nome){cur={id:id,nome:nome};document.getElementById("plwrap").style.display="block";' +
-    'document.getElementById("tit").textContent=nome+" (Daddy "+id+")";loadp("stream");window.scrollTo({top:0,behavior:"smooth"});}' +
-    'document.getElementById("g").addEventListener("click",function(e){var b=e.target.closest(".c");if(b)play(b.dataset.id,b.dataset.nome);});' +
-    'document.getElementById("pbtn").addEventListener("click",function(e){var b=e.target.closest(".p");if(b)loadp(b.dataset.f);});' +
+    'Se un canale non parte, usa <code>/live?ch=&lt;slug&gt;</code> o <code>/live?ch=&lt;slug&gt;&amp;p=ntv</code>.</p></main>' +
+    '<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script><script>' +
+    'var cur=null,H=null,tries=0;' +
+    'function status(t){var e=document.getElementById("st");if(e)e.textContent=t||"";}' +
+    'function stopH(){if(H){try{H.destroy()}catch(e){}H=null}}' +
+    'function offs(){if(!cur)return;document.querySelectorAll("#off a").forEach(function(a){a.href="' + DD_BASE + '/"+a.dataset.f+"/stream-"+cur.id+".php";});}' +
+    'function build(url){' +
+    'var v=document.getElementById("pl");' +
+    'if(window.Hls&&Hls.isSupported()){' +
+    'stopH();' +
+    'H=new Hls({liveSyncDurationCount:4,manifestLoadingTimeOut:20000,fragLoadingTimeOut:25000,manifestLoadingMaxRetry:4,fragLoadingMaxRetry:8,startLevel:-1});' +
+    'H.on(Hls.Events.ERROR,function(ev,d){' +
+    'if(!d||!d.fatal)return;' +
+    'if(d.type===Hls.ErrorTypes.MEDIA_ERROR){if(tries<2){tries++;status("Errore video, recupero...");try{H.recoverMediaError();return;}catch(e){}}build(url);return;}' +
+    'tries++;if(tries>10){status("Stream non disponibile. Prova un player ufficiale o un altro canale.");return;}' +
+    'status("Segnale perso, riprovo ("+tries+")...");' +
+    'setTimeout(function(){build(url);},1500*tries);' +
+    '});' +
+    'H.loadSource(url);H.attachMedia(v);' +
+    '}else{v.src=url;}' +
+    '}' +
+    'function play(slug,id,nome){' +
+    'cur={slug:slug,id:id,nome:nome};tries=0;' +
+    'document.getElementById("plwrap").style.display="block";' +
+    'document.getElementById("tit").textContent=nome;' +
+    'document.getElementById("open").href="/live?ch="+slug;' +
+    'document.getElementById("src").textContent="/live?ch="+slug;' +
+    'offs();status("Carico "+nome+"...");' +
+    'build("/live?ch="+encodeURIComponent(slug));' +
+    'var v=document.getElementById("pl");' +
+    'setTimeout(function(){var p=v.play();if(p&&p.catch)p.catch(function(){status("Tocca play per far partire il video.");});},400);' +
+    'window.scrollTo({top:0,behavior:"smooth"});' +
+    '}' +
+    'document.getElementById("g").addEventListener("click",function(e){var b=e.target.closest(".c");if(b)play(b.dataset.slug,b.dataset.id,b.dataset.nome);});' +
+    'document.getElementById("retry").addEventListener("click",function(e){e.preventDefault();if(cur)play(cur.slug,cur.id,cur.nome);});' +
     'document.getElementById("q").addEventListener("input",function(){var v=this.value.toLowerCase();' +
-    'document.querySelectorAll("#g .c").forEach(function(a){a.style.display=a.textContent.toLowerCase().indexOf(v)>=0?"":"none"});});' +
+    'document.querySelectorAll("#g .c").forEach(function(a){a.style.display=a.textContent.toLowerCase().indexOf(v)>=0?"":"none";});});' +
     '</script></body></html>';
   return R(html, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300', ...CORS() });
 }
