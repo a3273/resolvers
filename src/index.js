@@ -1,6 +1,13 @@
 // ============================================================================
-// TVNOW-CF v10.78 - RELAY PUBBLICI VERI (cors.dev) + FALLBACK DADDY->NTV
+// TVNOW-CF v10.80 - NUOVA PAGINA /dd PER I CANALI DADDY
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v10.80 - Pagina /dd (11 dic 2026):
+//    Daddy blocca il worker (403 su ogni hop che serve video), ma non il
+//    browser dell'utente. Quindi /dd elenca i 27 canali Daddy e carica il
+//    player ufficiale (thedaddy.li) dentro un iframe, con 6 player di
+//    riserva e il link "nuova scheda". La playlist /daddy resta com'e'.
+//    /debug deve dire: TVNOW-CF v10.80. Cambiata solo questa pagina.
 //
 // v10.78 - Test live della v10.77 (10 dic 2026):
 //    1) I 4 relay della v10.77 sono MORTI: codetabs 521, allorigins 403,
@@ -136,6 +143,8 @@ export default { async fetch(req, env, ctx) {
         case '/test':  return await testEp(u, env);
         case '/debug': return R(debug(), 200, TXT());
         case '/px':    return R(await pxEp(u), 200, TXT());
+        case '/damitv': return await damitvEp(u);
+        case '/dd':    return await daddyPageEp(u);
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
         case '/ip': {
@@ -199,7 +208,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;
 const LIVE_DEADLINE_MS = 22000;
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v10.78';
+const VER = 'TVNOW-CF v10.80';
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
 const DADDY_EDGE_BASES = [
   'https://edge.wedd48c.top',
@@ -2847,7 +2856,126 @@ function uso(P) { return [VER,'',
     '                             timstreams, famelack, damitv, ondemand);',
     '                             ondemand = discovery /livetv; k= se token',
     '',
-    'v10.67: provider ntv/vavoo/daddy/famelack; /test candidati; ondemand discovery + catena /c/ (hls-token GET).',''].join('\n'); }
+    'v10.67: provider ntv/vavoo/daddy/famelack; /test candidati; ondemand discovery + catena /c/ (hls-token GET).',
+    '  /dd                        canali Daddy con player ufficiale in pagina',
+    '                             (se non parte: apri nel player o cambia Player)',
+    'v10.79: /damitv = canali e partite live di ondemand.st (DAMITV), apertura nel browser.',
+    'v10.80: /dd = canali Daddy (thedaddy.li) con i 6 player ufficiali in pagina;',
+    '        il video si apre nel browser perche\' il sito blocca i server.',''].join('\n'); }
+
+// ============================================================================
+// v10.79: /damitv - ponte verso ondemand.st (DAMITV).
+// Loro proteggono il video (token + controllo browser "IRON DOME"): un worker
+// non puo' scaricare i segmenti. Il loro player ufficiale invece funziona, ed
+// e' l'uso che la loro API pubblica permette. Quindi qui elenchiamo i canali e
+// gli eventi live e apriamo il player ufficiale (nuova scheda / iframe).
+// ============================================================================
+const OD_BASE = 'https://ondemand.st';
+function odEsc(s) { return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const OD_PAESI = { it:'Italia', us:'USA', uk:'Regno Unito', de:'Germania', fr:'Francia', es:'Spagna', ca:'Canada', pl:'Polonia', gr:'Grecia', cz:'Cechia', rs:'Serbia', za:'Sudafrica', br:'Brasile', pt:'Portogallo', nl:'Olanda', tr:'Turchia', ar:'Argentina', mx:'Messico', au:'Australia', ie:'Irlanda', ch:'Svizzera', at:'Austria', se:'Svezia', no:'Norvegia', dk:'Danimarca', fi:'Finlandia', ro:'Romania', hu:'Ungheria', bg:'Bulgaria', hr:'Croazia', si:'Slovenia', sk:'Slovacchia', be:'Belgio', in:'India', jp:'Giappone', kr:'Corea', cn:'Cina', ru:'Russia', ua:'Ucraina', il:'Israele', sa:'Arabia', ae:'Emirati', eg:'Egitto', ma:'Marocco', ng:'Nigeria', ke:'Kenya', cl:'Cile', co:'Colombia', pe:'Peru', uy:'Uruguay', ec:'Ecuador', ve:'Venezuela', py:'Paraguay', bo:'Bolivia', nz:'Nuova Zelanda' };
+const odPaese = c => OD_PAESI[String(c||'').toLowerCase()] || (c ? String(c).toUpperCase() : 'Altri');
+async function damitvEp(u) {
+  const h = getBrowserHeaders(OD_BASE + '/', 'damitv');
+  h['accept'] = 'application/json, text/html;q=0.9, */*;q=0.8';
+  let canali = [], eventi = [];
+  try {
+    const r = await fetchT(OD_BASE + '/papi/tv-list', { headers: h, cf: { cacheTtl: 300, cacheEverything: false } }, 9000);
+    if (r.ok) { const j = await r.json(); canali = Array.isArray(j.channels) ? j.channels : []; }
+  } catch (e) {}
+  try {
+    const r = await fetchT(OD_BASE + '/papi/matches/live', { headers: h, cf: { cacheTtl: 60, cacheEverything: false } }, 9000);
+    if (r.ok) { const j = await r.json(); eventi = Array.isArray(j) ? j : []; }
+  } catch (e) {}
+  const solo = String(u.searchParams.get('c') || '').toLowerCase();
+  const q = String(u.searchParams.get('q') || '').toLowerCase();
+  let lista = canali;
+  if (solo) lista = lista.filter(c => String(c.country || '').toLowerCase() === solo);
+  if (q) lista = lista.filter(c => String(c.name || '').toLowerCase().includes(q));
+  const gruppi = new Map();
+  for (const c of lista) { const k = odPaese(c.country); if (!gruppi.has(k)) gruppi.set(k, []); gruppi.get(k).push(c); }
+  const nomi = [...gruppi.keys()].sort((a, b) => a.localeCompare(b));
+  const card = (id, nome, sotto) => '<a class="c" target="_blank" rel="noopener" href="' + OD_BASE + '/embed/?id=' + encodeURIComponent(id) + '">' +
+    '<b>' + odEsc(nome) + '</b><span>' + odEsc(sotto || '') + '</span></a>';
+  const evHtml = eventi.slice(0, 60).map(e => card(e.id, e.name || e.title || e.id, [e.league, e.status, (e.teams && e.teams.home && e.teams.home.name) ? e.teams.home.name + ' - ' + e.teams.away.name : ''].filter(Boolean).join(' | '))).join('');
+  const canHtml = nomi.map(k => '<h2>' + odEsc(k) + ' <i>' + gruppi.get(k).length + '</i></h2><div class="g">' + gruppi.get(k).map(c => card(c.id, c.name, c.id)).join('') + '</div>').join('');
+  const html = '<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + odEsc(VER) + ' - ondemand</title><style>' +
+    'body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0d1117;color:#e6edf3}' +
+    'header{padding:14px 16px;background:#161b22;border-bottom:1px solid #30363d;position:sticky;top:0}' +
+    'h1{font-size:18px;margin:0 0 8px} .m{color:#8b949e;font-size:12px;margin:0 0 10px}' +
+    'input{width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:15px}' +
+    'main{padding:12px 16px 40px} h2{font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:#8b949e;margin:22px 0 8px}' +
+    'h2 i{font-style:normal;opacity:.6} .g{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}' +
+    '.c{display:flex;flex-direction:column;gap:3px;padding:10px 12px;border:1px solid #30363d;border-radius:10px;background:#161b22;color:#e6edf3;text-decoration:none}' +
+    '.c:hover{border-color:#3b82f6} .c b{font-weight:600;font-size:14px} .c span{color:#8b949e;font-size:11px}' +
+    'a.c:active{background:#1f6feb}' +
+    '</style></head><body><header><h1>ondemand.st - canali e dirette</h1>' +
+    '<p class="m">' + canali.length + ' canali | ' + eventi.length + ' eventi live | il video si apre nel player ufficiale (nuova scheda)</p>' +
+    '<input id="q" placeholder="Cerca un canale... (es. Sky, DAZN, Rai)" oninput="f(this.value)"></header><main>' +
+    '<div id="ev"><h2>Dirette adesso <i>' + eventi.length + '</i></h2><div class="g">' + evHtml + '</div></div>' +
+    '<div id="ch">' + canHtml + '</div></main><script>' +
+    'function f(v){v=v.toLowerCase();document.querySelectorAll("#ch .c").forEach(function(a){a.style.display=a.textContent.toLowerCase().indexOf(v)>=0?"":"none"});}' +
+    '</script></body></html>';
+  return R(html, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=120', ...CORS() });
+}
+
+// ============================================================================
+// v10.80: /dd - ponte verso Daddy (thedaddy.li).
+// Misurato l'11 dic 2026: la playlist finale risponde 403 a qualunque IP da
+// datacenter (4 provati), con 8 Referer/Origin diversi e anche con i cookie
+// della pagina del player. La pagina del player invece risponde 200 e mostra
+// 6 player (stream, cast, watch, plus, casting, player), ognuno con un suo
+// provider. Quindi qui elenchiamo i canali e carichiamo il player ufficiale in
+// un iframe: il browser dell'utente supera il controllo al posto del worker.
+// ============================================================================
+const DD_BASE = 'https://thedaddy.li';
+const DD_PLAYERS = [
+  ['stream', 'Player 1'], ['cast', 'Player 2'], ['watch', 'Player 3'],
+  ['plus', 'Player 4'], ['casting', 'Player 5'], ['player', 'Player 6']
+];
+const ddUrl = (folder, id) => DD_BASE + '/' + folder + '/stream-' + encodeURIComponent(String(id)) + '.php';
+async function daddyPageEp(u) {
+  const q = String(u.searchParams.get('q') || '').toLowerCase();
+  let lista = CHANNELS.filter(c => c.daddy);
+  if (q) lista = lista.filter(c => (c.name + ' ' + c.slug).toLowerCase().indexOf(q) >= 0);
+  const card = c => '<button class="c" data-id="' + odEsc(c.daddy) + '" data-nome="' + odEsc(c.name) + '">' +
+    '<b>' + odEsc(c.name) + '</b><span>Daddy ' + odEsc(c.daddy) + '</span></button>';
+  const pbtn = DD_PLAYERS.map(p => '<button class="p" data-f="' + p[0] + '">' + p[1] + '</button>').join('');
+  const html = '<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + odEsc(VER) + ' - Daddy</title><style>' +
+    'body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#0d1117;color:#e6edf3}' +
+    'header{padding:14px 16px;background:#161b22;border-bottom:1px solid #30363d}' +
+    'h1{font-size:18px;margin:0 0 6px} .m{color:#8b949e;font-size:12px;margin:0 0 10px}' +
+    '#plwrap{display:none;margin:0 0 14px} #tit{font-size:15px;margin:0 0 8px;color:#e6edf3}' +
+    '#pbtn{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px} .p{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer}' +
+    '.p:hover{border-color:#3b82f6} iframe{width:100%;aspect-ratio:16/9;border:1px solid #30363d;border-radius:10px;background:#000}' +
+    '.l{font-size:12px;color:#8b949e;margin:6px 0 0} .l a{color:#58a6ff}' +
+    'main{padding:12px 16px 40px} .g{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}' +
+    '.c{display:flex;flex-direction:column;gap:3px;text-align:left;padding:10px 12px;border:1px solid #30363d;border-radius:10px;background:#161b22;color:#e6edf3;cursor:pointer;font:inherit}' +
+    '.c:hover{border-color:#3b82f6} .c b{font-weight:600;font-size:14px} .c span{color:#8b949e;font-size:11px}' +
+    'input{width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:15px}' +
+    'code{color:#8b949e;font-size:11px;word-break:break-all}' +
+    '</style></head><body><header><h1>Daddy - canali live</h1>' +
+    '<p class="m">' + lista.length + ' canali. Tocca un canale: il player ufficiale si apre qui sotto. Il sito blocca i server, non il tuo browser.</p>' +
+    '<div id="plwrap"><div id="tit"></div><div id="pbtn">' + pbtn + '</div>' +
+    '<iframe id="pl" src="about:blank" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>' +
+    '<p class="l">Se il video non parte, prova un altro Player. Apri in <a id="open" href="#" target="_blank" rel="noopener">nuova scheda</a>. <code id="src"></code></p></div>' +
+    '<input id="q" placeholder="Cerca un canale... (es. Sky, DAZN)"' + (q ? ' value="' + odEsc(q) + '"' : '') + '></header><main><div class="g" id="g">' +
+    lista.map(card).join('') + '</div>' +
+    '<p class="m" style="margin-top:18px">Eventi live: <a href="' + DD_BASE + '/" target="_blank" rel="noopener" style="color:#58a6ff">thedaddy.li</a>. ' +
+    'Se Daddy non risponde, usa <code>/live?ch=&lt;slug&gt;&amp;p=daddy</code>: ripiega su un altro provider.</p></main><script>' +
+    'var cur=null;' +
+    'function loadp(f){if(!cur)return;var u="' + DD_BASE + '/"+f+"/stream-"+cur.id+".php";' +
+    'document.getElementById("pl").src=u;document.getElementById("open").href=u;document.getElementById("src").textContent=u;}' +
+    'function play(id,nome){cur={id:id,nome:nome};document.getElementById("plwrap").style.display="block";' +
+    'document.getElementById("tit").textContent=nome+" (Daddy "+id+")";loadp("stream");window.scrollTo({top:0,behavior:"smooth"});}' +
+    'document.getElementById("g").addEventListener("click",function(e){var b=e.target.closest(".c");if(b)play(b.dataset.id,b.dataset.nome);});' +
+    'document.getElementById("pbtn").addEventListener("click",function(e){var b=e.target.closest(".p");if(b)loadp(b.dataset.f);});' +
+    'document.getElementById("q").addEventListener("input",function(){var v=this.value.toLowerCase();' +
+    'document.querySelectorAll("#g .c").forEach(function(a){a.style.display=a.textContent.toLowerCase().indexOf(v)>=0?"":"none"});});' +
+    '</script></body></html>';
+  return R(html, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300', ...CORS() });
+}
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
