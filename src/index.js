@@ -1,4 +1,22 @@
 // ============================================================================
+// TVNOW-CF v11.2 - PROVIDER INDIPENDENTI: VIA LA CASCATA
+//
+// v11.2 - Ogni provider e ogni canale ora lavora da solo (12 dic 2026):
+//   1) NIENTE PIU' CASCATA TRA PROVIDER. Una richiesta usa UN SOLO
+//      provider: quello della stanza (/daddy, /ntv, /vavoo, /kaizu) oppure,
+//      in auto (/live?ch=), il migliore per quel canale. Se quel provider
+//      fallisce non si passa a un altro: errore chiaro con i link agli
+//      altri provider.
+//   2) TOLTO IL PONTE DADDY -> KAIZU/NTV. La stanza Daddy non serve piu'
+//      playlist di altri provider (i canali Sky Cinema restano senza
+//      sorgente Daddy: usare /kaizu?ch=<canale>).
+//   3) NIENTE CACHE DI ALTRI PROVIDER: la playlist "buona" di riserva e il
+//      graceful retry usano solo il provider scelto per quel canale.
+//   4) NIENTE AUTO-WARM GLOBALE dentro /live: una richiesta su un canale
+//      non scalda piu' tutti gli altri canali (era lavoro condiviso che
+//      toglieva budget alla richiesta in corso). Restano /warm e il cron.
+//
+// ============================================================================
 // TVNOW-CF v11.1 - DADDY: DAZN SU HDM1 + PONTE PER I CANALI SENZA SORGENTE
 //
 // v11.1 - Due correzioni per Daddy (12 dic 2026):
@@ -168,10 +186,10 @@ const ZOMBIE_TIMEOUT_MS = 90*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const AUTO_WARM_INTERVAL_MS = 3*60*1000;  // v10.42: auto-warm
 let lastAutoWarm = 0;
-const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
-const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
+const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
+const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.1';
+const VER = 'TVNOW-CF v11.2';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -591,6 +609,16 @@ function cbInCooldown(slug,prov) {
   if (Date.now()>=until) { cbCooldown.delete(key); cbFails.delete(key); return false; }
   return true; }
 const cbClear = (slug,prov) => { const k=cbKey(slug,prov); cbFails.delete(k); cbCooldown.delete(k); };
+// v11.2: "questo provider non ha sorgente per questo canale".
+// Memoria per canale|provider: nella modalita' auto la richiesta successiva
+// sceglie un altro provider per QUEL canale. Non e' una cascata (una
+// richiesta = un provider) e non tocca gli altri canali.
+const NOSRC_SKIP_MS = 90 * 1000;
+function markNoSource(slug,prov,why) {
+  if (!slug||!prov) return;
+  skipUntil.set(cbKey(slug,prov),Date.now()+NOSRC_SKIP_MS);
+  log('no-source '+slug+'|'+prov+' ('+why+'): salto '+Math.round(NOSRC_SKIP_MS/1000)+'s');
+}
 
 // --- ANTI-BLOCK SEGMENTI ---------------------------------------------------
 const recordSegFail = (ch,prov) => {
@@ -2039,9 +2067,8 @@ async function vavooResolve(query,vid) {
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live');
-  // v10.42: auto-warm ogni 3 min
-  const _nowAw=Date.now();
-  if (_nowAw-lastAutoWarm>AUTO_WARM_INTERVAL_MS) { lastAutoWarm=_nowAw; bg(()=>warm().catch(()=>{})); }
+  // v11.2: auto-warm globale RIMOSSO. Una richiesta su un canale non deve
+  // scaldare tutti gli altri canali (lavoro condiviso = cascata tra canali).
   const t0Live=Date.now();
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
@@ -2072,12 +2099,16 @@ async function live(u,P,env,legacy) {
   // quello e' l'UNICO provider provato. Niente cascade. Gli altri provider
   // per lo stesso canale vengono disattivati. Se fallisce, errore (cosi'
   // l'utente vede che daddy davvero non parte, non viene "salvato" da vavoo).
-  const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
-  // v11.1: Daddy senza sorgente (es. Sky Cinema: hdm1 non li ha).
-  // In quel caso la stanza esclusiva Daddy non deve chiudere la porta:
-  // si prova un ponte su kaizu e poi ntv, che questi canali li servono.
-  const daddyNoSrc = exclusiveMode && prefList[0] === 'daddy' && !!c.daddy &&
-    !DL_HDM1_SLUGS[String(c.daddy)];
+  // v11.2: stanza esclusiva = provider scelto, SEMPRE (anche se il canale
+  // non e' mappato su quel provider: in quel caso errore chiaro, non auto).
+  const exclusiveMode = prefList.length === 1;
+  if (exclusiveMode && !available.includes(prefList[0])) {
+    const other=available.map(p=>'/'+p+'?ch='+c.slug).join('  ');
+    return R('ERRORE: il provider '+prefList[0].toUpperCase()+' non ha il canale '+c.name+
+      ' (nessun altro provider usato al suo posto).'+
+      (other?'\nQuesto canale c\'e\' su: '+other:'')+
+      '\n/ch per la lista canali',200,TXT());
+  }
   const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
@@ -2088,33 +2119,32 @@ async function live(u,P,env,legacy) {
     activateRoom(c.slug, prov);
   }
 
+  // v11.2: UN SOLO PROVIDER per richiesta. Nessuna cascata, nessun ponte.
+  // Stanza (/daddy, /ntv, /vavoo, /kaizu): vale il provider scelto.
+  // Auto (/live?ch=): vale il provider migliore per QUESTO canale.
+  // Lo stato (CB, freeze, segFails) e' gia' per canale|provider, quindi un
+  // canale non trascina giu' un altro.
   let tryOrder;
-  if (exclusiveMode && !daddyNoSrc) {
-    // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
+  if (exclusiveMode) {
     tryOrder = [prefList[0]];
-  } else if (daddyNoSrc) {
-    // v11.1: Daddy non ha questo canale su hdm1 -> ponte kaizu, poi ntv.
-    tryOrder = ['kaizu','ntv'].filter(p=>available.includes(p));
-    if (!tryOrder.length) tryOrder = ['daddy'];
-    log('daddy ponte ' + c.slug + ': nessuno slug hdm1, provo ' + tryOrder.join(','));
   } else {
-    // Modalita' auto (/live senza ?p=): cascade come prima, ma con preferiti primi
     const ordered=[];
     for (const p of prefList) if (available.includes(p)&&!ordered.includes(p)) ordered.push(p);
-    const fallback=[];
-    for (const p of available) if (!ordered.includes(p)) fallback.push(p);
-    fallback.sort((a,b)=>provRank(c.slug,b)-provRank(c.slug,a));
-    for (const p of fallback) ordered.push(p);
+    const rest=available.filter(p=>!ordered.includes(p));
+    rest.sort((a,b)=>provRank(c.slug,b)-provRank(c.slug,a));
+    for (const p of rest) ordered.push(p);
     const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
     const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
     const finalOrder=good.concat(bad);
     const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p) && !isSkipped(c.slug,p));
     const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p));
     const hurt=k=>lagBad(k)||h265Bad(k);
-    tryOrder=cbLive.filter(p=>!hurt(c.slug+'|'+p))
+    const ranked=cbLive.filter(p=>!hurt(c.slug+'|'+p))
       .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
-    if (!tryOrder.length) tryOrder=finalOrder;
+    const pickOrder=ranked.length?ranked:finalOrder;
+    tryOrder = [pickOrder[0]];
   }
+  const chosen = tryOrder[0];
 
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
 
@@ -2231,12 +2261,10 @@ async function live(u,P,env,legacy) {
       return R(out,200,HLS_NO_CACHE());
     }
   };
-  if (lw && Date.now()-lw.t<PL_STALE_MS) {
-    for (const prov of allProvs) {
-      const ck=ckOf(prov);
-      const ent=plCache.get(ck);
-      if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
-    }
+  // v11.2: riserva solo la playlist del provider scelto per questo canale
+  if (lw && lw.prov===chosen && Date.now()-lw.t<PL_STALE_MS) {
+    const ent=plCache.get(ckOf(chosen));
+    if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
   }
 
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
@@ -2264,6 +2292,7 @@ async function live(u,P,env,legacy) {
       if (res) return res;
       lastErr=prov+': null';
       roomRecordFail(c.slug,prov);
+      if (!exclusiveMode) markNoSource(c.slug,prov,'null');
     } catch (e) {
       const msg=e&&e.message?e.message:String(e);
       lastErr=prov+': '+msg;
@@ -2273,29 +2302,33 @@ async function live(u,P,env,legacy) {
     }
   }
 
-  // v10.42: graceful retry - se tutti KO ma c'era un vincitore recente, servi
-  // l'ultima playlist buona invece di un errore (playback continua)
-  for (const prov of allProvs) {
-    const ck=ckOf(prov);
-    const ent=plCache.get(ck);
+  // v10.42/v11.2: graceful retry - solo la playlist del provider scelto.
+  // Nessun prestito dallo stesso canale su un altro provider.
+  {
+    const ent=plCache.get(ckOf(chosen));
     if (ent&&Date.now()-ent.t<CLAMP_RELEASE_MS) {
       const gk='gr:'+winKey;
       if (!gracefulRetriedMap.has(gk)) {
         gracefulRetriedMap.set(gk,Date.now());
         segStat.gracefulReset++;
-        log('graceful '+ck+' (eta '+Math.round((Date.now()-ent.t)/1000)+'s)');
+        log('graceful '+ckOf(chosen)+' (eta '+Math.round((Date.now()-ent.t)/1000)+'s)');
         return R(ent.txt,200,HLS_NO_CACHE());
       }
     }
   }
 
+  const altLinks=(exclusiveMode?'':'Prova un altro provider: ')+
+    ['kaizu','ntv','vavoo','daddy'].filter(p=>p!==chosen&&available.includes(p))
+      .map(p=>'/'+p+'?ch='+c.slug).join('  ');
   if (exclusiveMode) {
-    return R('ERRORE: provider '+prefList[0].toUpperCase()+' KO per '+c.name+
-      ' (stanza esclusiva: nessun fallback). Ultimo: '+lastErr+
-      '\nRiprova tra qualche secondo o togli ?p='+prefList[0]+' per la modalita\' auto.'+
+    return R('ERRORE: provider '+chosen.toUpperCase()+' KO per '+c.name+
+      ' (stanza esclusiva: nessun fallback, nessun ponte). Ultimo: '+lastErr+
+      '\nRiprova tra qualche secondo.'+(altLinks?'\n'+altLinks:'')+
       '\n/why?ch='+c.slug,200,TXT());
   }
-  return R('ERRORE: provider KO ('+tryOrder.join(' -> ')+') per '+c.name+'. Ultimo: '+lastErr+
+  return R('ERRORE: provider '+chosen.toUpperCase()+' KO per '+c.name+
+    ' (un solo provider per richiesta, nessuna cascata). Ultimo: '+lastErr+
+    (altLinks?'\n'+altLinks:'')+
     '\n/why?ch='+c.slug,200,TXT());
 }
 
