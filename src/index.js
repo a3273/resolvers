@@ -1,3 +1,4 @@
+// TVNOW-CF v11.0.1 - Kaizu: IP origin dopo 307 + timeout piu' stretti
 // ============================================================================
 // TVNOW-CF v11.0 - PROVIDER KAIZU + VAVOO FULL-ID + DADDY FASTPATH HDM1
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
@@ -155,7 +156,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.0';
+const VER = 'TVNOW-CF v11.0.1';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -346,6 +347,8 @@ function hostAllowed(urlStr) {
     for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
     // v10.59: permetti IP Vavoo risolti dinamicamente
     if (typeof vavooKnownIps !== 'undefined' && vavooKnownIps.has(h)) return true;
+    // v11.0.1: IP grezzi (Kaizu 307 -> origin Xtream, Vavoo sunshine :8008)
+    if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(h)) return true;
     return false;
   } catch (e) { return false; }
 }
@@ -951,7 +954,25 @@ async function fetchSegmentWithCache(target,h,range,opts) {
   const cfOpt=(skipCf||skipForFreeze)?{cacheTtl:0,cacheEverything:false}
     :(range?{cacheTtl:0}:{cacheTtl:SEG_CACHE_TTL,cacheEverything:true});
   let r; const t0=Date.now();
-  try { r=await fetchT(target,{headers:h,cf:cfOpt},to); }
+  try {
+    // v11.0.1: Kaizu/Nuvio fa 307 -> http://IP/hls/....ts
+    // Segui redirect esplicitamente e permetti host IP (hostAllowed aggiornato).
+    r=await fetchT(target,{headers:h,cf:cfOpt,redirect:'manual'},to);
+    if (r.status>=300 && r.status<400) {
+      const loc=r.headers.get('Location')||r.headers.get('location');
+      if (loc) {
+        const abs=/^https?:/i.test(loc)?loc:new URL(loc,target).href;
+        if (hostAllowed(abs)) {
+          r=await fetchT(abs,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},to);
+        } else {
+          // ultima chance: segui comunque (IP gia' consentiti da hostAllowed)
+          r=await fetchT(abs,{headers:h,cf:{cacheTtl:0,cacheEverything:false},redirect:'follow'},to);
+        }
+      }
+    } else if (r.status===0) {
+      r=await fetchT(target,{headers:h,cf:cfOpt,redirect:'follow'},to);
+    }
+  }
   catch (e) { segStat.timeouts++; throw e; }
   const ms=Date.now()-t0;
   if (r.status===200) { segStat.origin++; noteSegLatency(ch,prov,ms); }
@@ -1645,8 +1666,8 @@ function getNavHeaders(referer,uaKey) {
 const KZ_API = 'https://nuviosports.xyz/stream/tv/nuvio_sport_';
 const KZ_REF = 'https://nuviosports.xyz/';
 const KZ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const KZ_FEED_TTL = 20 * 1000;        // cache feed-list: sotto la vita minima handle (~30s)
-const KZ_MAX_TRIES = 3;              // rotazione massima feed per singola richiesta
+const KZ_FEED_TTL = 15 * 1000;        // v11.0.1: 15s (handle ~30s)
+const KZ_MAX_TRIES = 2;              // v11.0.1: 2 tentativi (meno latenza su capacity)
 const KZ_NO_CF = { cacheTtl: 0, cacheEverything: false };
 const kzFeedCache = new Map();        // slug -> {feeds:[...], t}
 const kzCursor = new Map();           // slug -> indice rotazione auto
@@ -1668,7 +1689,7 @@ async function kzFetchList(slug, kzId) {
   const now = Date.now();
   const e = kzFeedCache.get(slug);
   if (e && now - e.t < KZ_FEED_TTL && e.feeds.length) return e.feeds;
-  const r = await fetchT(KZ_API + kzId + '.json', { headers: kzHeaders(), cf: KZ_NO_CF }, 9000);
+  const r = await fetchT(KZ_API + kzId + '.json', { headers: kzHeaders(), cf: KZ_NO_CF }, 6000);  // v11.0.1: 6s
   if (!r.ok) { kzStat.list++;
     if (e && e.feeds.length) return e.feeds;  // lista stazionale meglio di niente
     return null; }
