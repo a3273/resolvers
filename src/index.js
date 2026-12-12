@@ -1,4 +1,38 @@
 // ============================================================================
+// TVNOW-CF v11.4 - STANZA /hd: QUALITA' PRIMA DI TUTTO
+//
+// v11.4 - Perche' si vedeva male e cosa cambia (12 dic 2026):
+//   1) Il fastpath Daddy (wideiptv.top -> cdn.hdm1.net) NON arriva a 1080p
+//      tranne qualche canale. Misurato sui segmenti reali:
+//      Sky Sport 24 720p, Sky Sport Uno 396p, Sky Sport Calcio 432p,
+//      Sky Sport F1 432p, MotoGP 396p, DAZN 1/Zona 396p, Tennis 720p,
+//      Arena 720p, Golf 1080p, Eurosport 1/2 720p.
+//   2) NTV (chunk.tvnow247.today) serve gli stessi canali in Full HD:
+//      Sky Sport 24 1080p, Sky Sport Uno 1080p, Calcio 720p, Arena 720p,
+//      Golf 1080p, MotoGP 1080p, Tennis 720p, Eurosport 1 720p,
+//      Sky Cinema Uno 1080p, DAZN 1 1080p.
+//   3) Nuova stanza /hd: non e' un provider, e' una SCELTA DI QUALITA'.
+//      Ordine: ntv (Full HD) -> daddy (hdm1) -> kaizu -> vavoo.
+//      L'header x-tvnow-fallback dice quale fonte ha risposto.
+//      Le stanze /ntv /daddy /vavoo /kaizu restano invariate (un provider solo).
+//   4) /debug deve dire: TVNOW-CF v11.4.
+//
+// ============================================================================
+// TVNOW-CF v11.3 - DADDY: PLAYER 3 E 7 (NON PIU' PLAYER 2)
+//
+// v11.3 - Scelta del player di thedaddy.li (12 dic 2026):
+//   1) I 7 player di thedaddy.li sono cartelle diverse sullo stesso dominio:
+//      /stream/ (P1), /cast/ (P2), /watch/ (P3), /plus/ (P4), /casting/ (P5),
+//      /player/ (P6), /hub/ (P7).
+//   2) P2 (/cast/) porta a reportswop.net: nessuno stream (player rotto).
+//      Non lo usiamo piu'.
+//   3) Usiamo P3 (/watch/) e poi P7 (/hub/): stessa sorgente (dembed.st),
+//      quindi stessi risultati, ma due porte indipendenti se una cade.
+//   4) P6 (/player/, wideiptv.top -> cdn.hdm1.net) resta il primo tentativo
+//      quando il canale ha uno slug: e' l'unico che il worker raggiunge
+//      sempre (720p, circa 4,5 Mbps).
+//
+// ============================================================================
 // TVNOW-CF v11.2 - PROVIDER INDIPENDENTI: VIA LA CASCATA
 //
 // v11.2 - Ogni provider e ogni canale ora lavora da solo (12 dic 2026):
@@ -98,7 +132,7 @@ export default { async fetch(req, env, ctx) {
     }
     if (req.method === 'HEAD') {
       if (path === '/seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
-      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/kaizu')
+      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/kaizu' || path === '/hd')
         return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
       return new Response(null, { status: 200, headers: CORS() });
     }
@@ -108,6 +142,7 @@ export default { async fetch(req, env, ctx) {
         case '/vavoo': return await live(u, P, env, 'vavoo');
         case '/daddy': return await live(u, P, env, 'daddy');
         case '/kaizu': return await live(u, P, env, 'kaizu');
+        case '/hd':    return await liveHd(u, P, env);
         case '/kzfeeds': return R(await kzFeedsReport(u), 200, TXT());
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
@@ -189,7 +224,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.2';
+const VER = 'TVNOW-CF v11.4';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -203,6 +238,12 @@ const DADDY_WATCH_BASES = [
   'https://thedaddy.pk',
   'https://thedaddy.li'
 ];
+// v11.3: player preferiti di thedaddy.li, in ordine. P3=/watch/, P7=/hub/.
+// P2 (/cast/ -> reportswop.net) e P1 (/stream/) non si usano piu'.
+const DADDY_PLAYERS = ['watch', 'hub'];
+function daddyPlayerUrls(base, id) {
+  return DADDY_PLAYERS.map(n => base + '/' + n + '/stream-' + id + '.php');
+}
 const DADDY_EDGE_IDS = ['869','461','870','576','462','875','460','577','575','574','877','878','879','871','872','873','860','861','862','859','864','865','867','868','863','880'];
 const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
@@ -291,7 +332,7 @@ const CHANNELS = [
   { slug:'dazn-1', name:'DAZN 1', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d682e20', daddy:'877', dl:'', kz:'cdn_ch_xx_dazn-1', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', kz:'cdn_ch_xx_dazn-2', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', kz:'cdn_ch_xx_dazn-3', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona', name:'DAZN Zona', ntv:'', vavoo:'', vv:'', daddy:'877', dl:'', kz:'dlv_ch_877_dazn-zona', tvnow:'', vid6:'', vid7:'' },  // v11.1: daddy 877 = ZonaDAZN su hdm1
+  { slug:'dazn-zona', name:'DAZN Zona', ntv:'877', vavoo:'', vv:'', daddy:'877', dl:'', kz:'dlv_ch_877_dazn-zona', tvnow:'', vid6:'', vid7:'' },  // v11.1: daddy 877 = ZonaDAZN su hdm1 | v11.4: ntv 877 = Full HD
   { slug:'eurosport-1', name:'Eurosport 1', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', kz:'cdn_ch_xx_eurosport-1', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   { slug:'eurosport-2', name:'Eurosport 2', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', kz:'cdn_ch_xx_eurosport-2', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', kz:'dlv_ch_871_sky-calcio-1-251', tvnow:'', vid6:'', vid7:'' },
@@ -1391,7 +1432,7 @@ async function dlhdChain(html,pageUrl,id,depth) {
   return null; }
 async function daddyResolveWatch(id, slug) {
   for (const base of DADDY_WATCH_BASES) {
-    const pages=[base+'/embed/stream-'+id+'.php', base+'/watch.php?id='+id];
+    const pages=daddyPlayerUrls(base, id);  // v11.3: player 3 (/watch/) poi 7 (/hub/)
     for (const pageUrl of pages) {
       try {
         const r=await fetchD(pageUrl,{headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}},7000);
@@ -1440,7 +1481,10 @@ async function daddyPlayersResolve(id, slug) {
         }
       } else log('daddy-players watch HTTP ' + wr.status + ' su ' + base);
     } catch (e) { log('daddy-players watch err: ' + (e && e.message)); }
-    if (!players.length) players = [base + '/embed/stream-' + id + '.php', base + '/stream/stream-' + id + '.php'];
+    // v11.3: prima i player 3 e 7, poi gli altri letti da watch.php (senza /cast/)
+    players = daddyPlayerUrls(base, id).concat(
+      players.filter(p => !DADDY_PLAYERS.some(n => p.includes('/' + n + '/stream-')) && !p.includes('/cast/'))
+    ).slice(0, 4);
     for (const pageUrl of players.slice(0, 4)) {
       try {
         const r1 = await fetchD(pageUrl, { headers: navRef(base), cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
@@ -1602,9 +1646,10 @@ async function daddyResolve(id,slug,noWatch) {
     // Strategia 2: watch.php semplice → iframe → m3u8 (max 3 fetch)
     if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 3) {
       for (const base of DADDY_WATCH_BASES) {
+        for (const pageUrl of daddyPlayerUrls(base, id)) {  // v11.3: player 3, poi 7
         if (DADDY_FETCHES >= DADDY_FETCH_MAX - 2) break;
         try {
-          const wr = await fetchD(base+'/watch.php?id='+id,
+          const wr = await fetchD(pageUrl,
             {headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}}, 7000);
           if (!wr.ok) continue;
           const html = await wr.text();
@@ -1617,7 +1662,10 @@ async function daddyResolve(id,slug,noWatch) {
             return url;
           }
           // Cerca iframe → fetch iframe → cerca m3u8
-          const ifm = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+          // v11.3: prima il player vero (id="thatframe"), poi altri iframe
+          const ifm = html.match(/<iframe[^>]+id=["']thatframe["'][^>]+src=["']([^"']+)["']/i)
+                   || html.match(/<iframe[^>]+src=["']([^"']+)["'][^>]*id=["']thatframe["']/i)
+                   || html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
           if (ifm) {
             let iframeUrl = ifm[1];
             if (iframeUrl.startsWith('//')) iframeUrl = 'https:'+iframeUrl;
@@ -1646,7 +1694,8 @@ async function daddyResolve(id,slug,noWatch) {
               }
             }
           }
-        } catch (e) { log('daddy watch '+base+' err: '+(e&&e.message)); }
+        } catch (e) { log('daddy watch '+pageUrl.replace(/^https?:\/\//,'')+' err: '+(e&&e.message)); }
+        }
       }
     }
     daddyEdgeFail.set(String(id), now);
@@ -2065,6 +2114,42 @@ async function vavooResolve(query,vid) {
 }
 
 // --- ROTTA /live -----------------------------------------------------------
+// v11.4: stanza /hd. Non e' un provider: sceglie la fonte con la qualita'
+// migliore per QUEL canale. Ordine di qualita' misurato sui segmenti:
+// ntv (Full HD 1080p quasi ovunque) -> daddy (hdm1, 396p-720p) -> kaizu -> vavoo.
+// L'header x-tvnow-fallback dice quale fonte ha risposto davvero.
+const HD_ORDER = ['ntv','daddy','kaizu','vavoo'];
+async function liveHd(u,P,env) {
+  const q=u.searchParams.get('ch')||u.searchParams.get('c')||'';
+  if (!q) return R('uso: /hd?ch=<slug>\n\n'+elencoCanali(),200,TXT());
+  const c=findCh(q);
+  if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
+  const has={kaizu:!!c.kz, ntv:!!c.ntv, vavoo:!!(c.vv||c.vavoo||c.vid6||c.vid7), daddy:!!c.daddy};
+  const order=HD_ORDER.filter(p=>has[p]);
+  if (!order.length) return R('NESSUN provider mappato per '+c.name,200,TXT());
+  const errs=[];
+  for (const p of order) {
+    let txt=''; let st=200; let hdrs=null;
+    try {
+      const uu=new URL(u.toString());
+      uu.searchParams.set('p',p);
+      const r=await live(uu,P,env,p);
+      st=r.status; hdrs=r.headers;
+      txt=await r.text();
+    } catch (e) { errs.push(p+': '+(e&&e.message)); continue; }
+    if (txt.trimStart().startsWith('#EXTM3U')) {
+      const h=new Headers(hdrs||TXT());
+      h.set('x-tvnow-fallback',p);
+      h.set('x-tvnow-room','hd');
+      h.set('cache-control','no-cache');
+      return new Response(txt,{status:st,headers:h});
+    }
+    errs.push(p+': '+txt.replace(/\s+/g,' ').slice(0,110));
+  }
+  return R('ERRORE: /hd non ha trovato una fonte per '+c.name+'\n'+errs.join('\n')+
+    '\nRiprova tra qualche secondo.\n/why?ch='+c.slug,200,TXT());
+}
+
 async function live(u,P,env,legacy) {
   countReq('live');
   // v11.2: auto-warm globale RIMOSSO. Una richiesta su un canale non deve
@@ -3020,6 +3105,7 @@ function uso(P) { return [VER,'',
     '  /kaizu?ch=<slug>&kzall=1       kaizu disattiva filtro paese',
     '  /kzfeeds?ch=<slug>             elenco feed kaizu disponibili per canale',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
+    '  /hd?ch=<slug>                  QUALITA\' MIGLIORE: ntv (Full HD) -> daddy -> kaizu -> vavoo',
     '  /live?ch=<slug>&strict264=1    forza H264',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione',
