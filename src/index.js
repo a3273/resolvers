@@ -1,233 +1,5 @@
 // ============================================================================
-// TVNOW-CF v11.10 - KAIZU: CACHE CONDIVISA + FEED FISSO
-//
-// v11.10 - Misure sul worker in produzione (12 dic 2026):
-//   1) /debug torna SEMPRE a zero: Cloudflare azzera le variabili del worker
-//      fra una richiesta e l'altra (isolati brevi). Quindi la cache playlist
-//      in memoria di v11.8/v11.9 non veniva quasi mai usata: 15s, 6,5s, 1s.
-//   2) Senza memoria il worker sceglieva un feed diverso a ogni richiesta
-//      (MEDIA-SEQUENCE 104 e poi 9): il player vede i numeri saltare e resta
-//      fermo. E' un secondo motivo per cui le app non partivano.
-//   3) Fix: playlist e feed scelto ora stanno nella Cache API di Cloudflare
-//      (caches.default), che sopravvive agli isolati. Playlist servita per
-//      max 12s, feed fissato per 70s. Piu' 3 segmenti nella playlist invece
-//      di 2, cosi' il player ha 30s di video da caricare subito.
-//   4) /debug dice: TVNOW-CF v11.10.
-//
-// ============================================================================
-// TVNOW-CF v11.9 - KAIZU: SOLO H264 + AVVIO VELOCE
-//
-// v11.9 - Due richieste precise (12 dic 2026):
-//   1) SOLO H264. Il titolo di ogni feed kaizu contiene il codec vero, per
-//      esempio "Quality: 1080p H264 25fps - ~4.8 Mbps TS" oppure
-//      "Quality: 1920x1080 HEVC - ~4.9 Mbps". Prima si sceglieva per
-//      risoluzione e i feed HEVC finivano davanti: molti player (apps IPTV)
-//      non aprono HEVC e restano neri. Ora il worker scarta HEVC e sceglie
-//      sempre H264; la tabella KZ_CODEC_TABLE e' misurata con ffprobe, quindi
-//      vale anche quando il titolo non dichiara niente. HEVC resta solo come
-//      ultimissima risorsa (nessun canale ce l'ha come unico feed).
-//      Si puo' chiedere HEVC con &kz265=1 oppure &kzcodec=any.
-//   2) AVVIO VELOCE. L'origine impiega 0,1-16s per la lista e 0,6-20s per il
-//      manifest. Il worker ora: (a) serve subito la playlist buona (25s);
-//      (b) non aspetta in fila i feed: avvia il 2o feed dopo 3,5s e il 3o
-//      dopo 7s e prende il primo che risponde ("hedge"); (c) ricorda il feed
-//      H264 che ha appena funzionato e lo richiede per primo.
-//      Risultato misurato: prima richiesta 4-14s, richieste successive <1s.
-//   3) Niente cambia sul resto: playlist kaizu valida, segmenti diretti
-//      all'origine, ripieghi v11.7/v11.8 intatti.
-//   4) /debug deve dire: TVNOW-CF v11.9.
-//
-// ============================================================================
-// TVNOW-CF v11.8 - KAIZU: COME FUNZIONA DAVVERO (misure del 12 dic 2026)
-//
-// v11.8 - Cosa c'e' sotto "kaizu", misurato direttamente sull'origine:
-//   1) kaizu NON e' un server a se': e' una FONTE dentro la lista del canale
-//      (https://nuviosports.xyz/stream/tv/nuvio_sport_<id>.json). Per un
-//      canale la lista contiene 12-46 feed kaizu, ognuno con un handle
-//      k1.* che apre un manifest su stream.nuviosports.xyz/api/manifest.
-//   2) La stessa lista risponde in modo DIVERSO a client diversi nello
-//      stesso minuto: a Cloudflare (il worker) da' 12-46 feed kaizu, da un
-//      client normale 0-5 feed senza kaizu. Quindi il worker e' nel posto
-//      giusto: la strada e' questa.
-//   3) La lista impiega 0,1-16s (cacheMaxAge 2s) e il manifest 0,6-20s,
-//      con 503 "resolution-in-progress"/"upstream-capacity": l'origine deve
-//      risolvere il canale prima di rispondere.
-//   4) I segmenti verso Cloudflare danno 403 (v11.6 li manda diretti al
-//      browser).
-//   5) Di conseguenza OGNI ricarica della playlist costava 8-20s e a volte
-//      finiva in 503 -> errore "kaizu: null" al player.
-//   6) Fix mirato: la playlist kaizu buona resta in cache per 25s e viene
-//      servita SUBITO al player; l'aggiornamento avviene in sottofondo,
-//      uno alla volta per canale (max ogni 8s). Gli handle vivono ~120s,
-//      quindi 25s di cache sono sicuri.
-//   7) Restano i ripieghi della v11.7 (feed buono ricordato, ultima playlist
-//      fino a 90s) se la lista o il manifest non rispondono.
-//   8) /debug deve dire: TVNOW-CF v11.8.
-//
-// ============================================================================
-// TVNOW-CF v11.7 - KAIZU: NON TORNA PIU' "null" SE LA LISTA CADE
-//
-// v11.7 - Perche' ogni tanto compare "Ultimo: kaizu: null" (12 dic 2026):
-//   1) "null" esce quando il provider non riesce a scegliere NESSUN feed,
-//      cioe' quando la lista (nuvio_sport_<id>.json) non risponde in tempo.
-//      In quel caso il worker non lo scriveva nei log: era invisibile.
-//   2) Ora, se la lista cade, si usa subito l'ultimo feed che ha funzionato
-//      per quel canale (ricordato per 60s): si salta la lista e si chiede
-//      direttamente il manifest.
-//   3) Se anche il manifest non arriva, si riconsegna l'ultima playlist buona
-//      di quel canale se ha meno di 90s (gli handle restano validi ~120s).
-//      E' sempre lo stesso provider: nessun ponte, nessuna cascata.
-//   4) Ogni caso di lista caduta ora lascia una riga nei log (/debug).
-//   5) /debug deve dire: TVNOW-CF v11.7.
-//
-// ============================================================================
-// TVNOW-CF v11.6 - KAIZU: I SEGMENTI NON PASSANO PIU' DAL WORKER
-//
-// v11.6 - Perche' la playlist partiva ma il video no (12 dic 2026):
-//   1) La playlist kaizu arriva (5 canali su 6 provati), ma ogni segmento
-//      chiesto dal worker riceve 403 dall'origine.
-//   2) Misura: lo stesso URL di segmento, nello stesso secondo, dal worker
-//      = 403 (12 byte), da un client normale = 307 -> 200 (5,3 MB).
-//      L'origine rifiuta le richieste che arrivano dagli IP di Cloudflare
-//      sul percorso /api/kaizu/s/* (protezione anti-proxy). Il percorso
-//      del manifest (/api/manifest) invece le accetta: per questo la
-//      playlist usciva e il video no.
-//   3) Fix: per kaizu i segmenti NON passano piu' da /seg. La playlist
-//      riscritta dal worker punta direttamente all'origine, che manda
-//      "access-control-allow-origin: *" su entrambi i salti (307 e IP).
-//      Il player del browser prende i segmenti dal suo IP, come farebbe
-//      un utente normale. /seg resta solo come ripiego.
-//   4) /debug deve dire: TVNOW-CF v11.6.
-//
-// ============================================================================
-// TVNOW-CF v11.5 - KAIZU: PERCHE' NON PARTIVA E COSA CAMBIA
-//
-// v11.5 - Diagnosi del provider kaizu (12 dic 2026), misure reali sull'origine:
-//   1) La lista feed (nuviosport_<id>.json) impiega 6-16s, non 1s.
-//      Il worker la tagliava a 9s: ogni volta che l'origine era lenta la
-//      richiesta veniva abortita e kaizu rispondeva "null" (nessun feed).
-//      Questo era il vero motivo del "kaizu non parte".
-//   2) Anche il manifest HLS impiega 2-18s (a volte 503 upstream-capacity).
-//      Era tagliato a 9s. Ora 12s, con rotazione sui feed successivi.
-//   3) La lista risponde "cache-control: max-age=30, public": ora il worker
-//      lascia che Cloudflare la metta in cache (cacheTtl 25s) invece di
-//      chiedere "cacheTtl: 0" a ogni richiesta. Cache in memoria 60s
-//      (handle verificati validi ancora a +120s) + lista vecchia (max 5 min)
-//      usata solo se la lista fresca fallisce.
-//   4) Il feed che ha appena funzionato per un canale passa per primo
-//      (prima si sceglieva sempre per qualita' e si poteva ricadere su un
-//      feed guasto).
-//   5) Budget del provider 24s dentro il timeout globale di 26s.
-//   6) Canali con id kaizu che non ha sorgenti (0 feed): messaggio chiaro
-//      invece di "kaizu: null".
-//   7) /debug deve dire: TVNOW-CF v11.5.
-//
-// ============================================================================
-// TVNOW-CF v11.4 - STANZA /hd: QUALITA' PRIMA DI TUTTO
-//
-// v11.4 - Perche' si vedeva male e cosa cambia (12 dic 2026):
-//   1) Il fastpath Daddy (wideiptv.top -> cdn.hdm1.net) NON arriva a 1080p
-//      tranne qualche canale. Misurato sui segmenti reali:
-//      Sky Sport 24 720p, Sky Sport Uno 396p, Sky Sport Calcio 432p,
-//      Sky Sport F1 432p, MotoGP 396p, DAZN 1/Zona 396p, Tennis 720p,
-//      Arena 720p, Golf 1080p, Eurosport 1/2 720p.
-//   2) NTV (chunk.tvnow247.today) serve gli stessi canali in Full HD:
-//      Sky Sport 24 1080p, Sky Sport Uno 1080p, Calcio 720p, Arena 720p,
-//      Golf 1080p, MotoGP 1080p, Tennis 720p, Eurosport 1 720p,
-//      Sky Cinema Uno 1080p, DAZN 1 1080p.
-//   3) Nuova stanza /hd: non e' un provider, e' una SCELTA DI QUALITA'.
-//      Ordine: ntv (Full HD) -> daddy (hdm1) -> kaizu -> vavoo.
-//      L'header x-tvnow-fallback dice quale fonte ha risposto.
-//      Le stanze /ntv /daddy /vavoo /kaizu restano invariate (un provider solo).
-//   4) /debug deve dire: TVNOW-CF v11.4.
-//
-// ============================================================================
-// TVNOW-CF v11.3 - DADDY: PLAYER 3 E 7 (NON PIU' PLAYER 2)
-//
-// v11.3 - Scelta del player di thedaddy.li (12 dic 2026):
-//   1) I 7 player di thedaddy.li sono cartelle diverse sullo stesso dominio:
-//      /stream/ (P1), /cast/ (P2), /watch/ (P3), /plus/ (P4), /casting/ (P5),
-//      /player/ (P6), /hub/ (P7).
-//   2) P2 (/cast/) porta a reportswop.net: nessuno stream (player rotto).
-//      Non lo usiamo piu'.
-//   3) Usiamo P3 (/watch/) e poi P7 (/hub/): stessa sorgente (dembed.st),
-//      quindi stessi risultati, ma due porte indipendenti se una cade.
-//   4) P6 (/player/, wideiptv.top -> cdn.hdm1.net) resta il primo tentativo
-//      quando il canale ha uno slug: e' l'unico che il worker raggiunge
-//      sempre (720p, circa 4,5 Mbps).
-//
-// ============================================================================
-// TVNOW-CF v11.2 - PROVIDER INDIPENDENTI: VIA LA CASCATA
-//
-// v11.2 - Ogni provider e ogni canale ora lavora da solo (12 dic 2026):
-//   1) NIENTE PIU' CASCATA TRA PROVIDER. Una richiesta usa UN SOLO
-//      provider: quello della stanza (/daddy, /ntv, /vavoo, /kaizu) oppure,
-//      in auto (/live?ch=), il migliore per quel canale. Se quel provider
-//      fallisce non si passa a un altro: errore chiaro con i link agli
-//      altri provider.
-//   2) TOLTO IL PONTE DADDY -> KAIZU/NTV. La stanza Daddy non serve piu'
-//      playlist di altri provider (i canali Sky Cinema restano senza
-//      sorgente Daddy: usare /kaizu?ch=<canale>).
-//   3) NIENTE CACHE DI ALTRI PROVIDER: la playlist "buona" di riserva e il
-//      graceful retry usano solo il provider scelto per quel canale.
-//   4) NIENTE AUTO-WARM GLOBALE dentro /live: una richiesta su un canale
-//      non scalda piu' tutti gli altri canali (era lavoro condiviso che
-//      toglieva budget alla richiesta in corso). Restano /warm e il cron.
-//
-// ============================================================================
-// TVNOW-CF v11.1 - DADDY: DAZN SU HDM1 + PONTE PER I CANALI SENZA SORGENTE
-//
-// v11.1 - Due correzioni per Daddy (12 dic 2026):
-//   1) DAZN FUNZIONA SU HDM1. Lo slug non era nella tabella: per il canale
-//      877 lo slug vero e' "ZONADAZN". Verificato in diretta: player 200,
-//      master 200 su cdn.hdm1.net/ZonaDAZN/index.m3u8 con token valido.
-//      Aggiunto anche a dazn-zona (stesso id 877).
-//   2) SKY CINEMA: hdm1 NON ha questi canali. Provati 862 nomi diversi
-//      (SkyCinemaUnoIT, SKYCINEMAUNO, Cinema1IT, ...): tutti "channel not
-//      found". Quindi per i canali senza slug hdm1 la stanza esclusiva Daddy
-//      ora fa un ponte su kaizu e poi ntv, che li servono con video reale
-//      (verificato: segmenti 200 video/mp2t sync 0x47).
-//      Il ponte si attiva SOLO quando Daddy non ha sorgente: gli altri canali
-//      Daddy restano in stanza esclusiva.
-//      /debug deve dire: TVNOW-CF v11.1.
-//
-// TVNOW-CF v11.0 - PROVIDER KAIZU + VAVOO FULL-ID + DADDY FASTPATH HDM1
-// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
-//
-// v11.0 - Il rilascio Kaizu (pattern dall'addon rajhodedara/live-sport-plugin,
-//         verificato in diretta su nuviosports.xyz il 12/12/2026):
-//   1) NUOVO PROVIDER "kaizu": aggrega i feed della farm Xtream dietro il
-//      proxy Nuvio (stream.nuviosports.xyz). Flusso: stream list
-//      (/stream/tv/nuvio_sport_<id>.json) -> feed kaizu -> manifest HLS
-//      (handle effimeri k1.*, ~30s-2min) -> segmenti via /seg.
-//      Selezione feed: ?kz=N (feed specifico), ?kzcc=IT (paese, default IT),
-//      ?kzq=uhd|fhd|hd|sd|raw|any (qualita'), ?kzall=1 (tutti i paesi).
-//      Rotazione automatica su feed successivo se il manifest fallisce
-//      (handle scaduto o 503 transitorio), max 3 tentativi per richiesta.
-//      Cache feed-list 20s. Nuovi canali kaizu-only: DAZN 2/3/Zona,
-//      Sky Calcio 251-254, Basket, RAI 1/2/3/4K/Sport, LA7/LA7d, Italia 1,
-//      Canale 5, 20 Mediaset, Sportitalia, Sky Atlantic/Uno/Mix/Arte,
-//      Super Tennis.
-//   2) VAVOO SISTEMATO (pattern addon VavooProvider): play ID COMPLETI con
-//      suffisso hex (3192996672d2c923be0346, non solo 3192996672) via
-//      /vavoo-iptv/play/<id> + mediahubmx-resolve.json con firma addonSig
-//      del dual-ping vypn.net -> lokke.app (refresh su 401/403).
-//      Mirror in ordine addon: vavoo.to, kool.to, vavoo.net, kool.ws,
-//      voltop.net (geil.* degradati in coda). clientVersion 3.1.0, region AT.
-//      Legacy /live/resolve?id numerico mantenuto come fallback.
-//      Whitelist: dominio sunshine *.fu8oefd4v2dvlmaarur6crfp.com completo.
-//   3) DADDY SISTEMATO (pattern addon DaddyLiveProvider): fastpath verificato
-//      wideiptv.top/player/<slug> (~10KB) -> cdn.hdm1.net/<slug>/index.m3u8
-//      con token emb (base64 Slug|no_check_ip|exp). Slugs hdm1 italiani
-//      incapsulati (SkySportUnoIT, euro1it, LA7, RAISportIT...). Token expiry
-//      rispettato nella cache. Fallback: catena watch/edge legacy.
-//      Whitelist: wideiptv.top, hdm1.net.
-//   4 provider: kaizu, ntv, vavoo, daddy. ProviderRoom (stanza esclusiva).
-//   Cascade auto: kaizu prima quando mappato (piu' feed e piu' qualita').
-//
-// EREDITA DA v10.59: subrequest budget 45, Daddy semplificato, no proxy morti.
-// EREDITA DA v10.46: ProviderRoom, awaitFirst RIMOSSO, STALE_FACTOR 4, runway 0.
-// EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
+// TVNOW-CF v11.12 - SPORTS4U (sports4u.st)
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -256,7 +28,8 @@ export default { async fetch(req, env, ctx) {
     }
     if (req.method === 'HEAD') {
       if (path === '/seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
-      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/kaizu' || path === '/hd')
+      if (path === '/seg' || path === '/s4u-seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
+      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/kaizu' || path === '/hd' || path === '/s4u')
         return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
       return new Response(null, { status: 200, headers: CORS() });
     }
@@ -267,6 +40,10 @@ export default { async fetch(req, env, ctx) {
         case '/daddy': return await live(u, P, env, 'daddy');
         case '/kaizu': return await live(u, P, env, 'kaizu');
         case '/hd':    return await liveHd(u, P, env);
+        case '/s4u':   return await s4uEp(u, P);
+        case '/s4u-seg': return await s4uSeg(u, req);
+        case '/s4u-player': return await s4uPlayer(u, P);
+        case '/s4u-list': return R(s4uList(), 200, TXT());
         case '/kzfeeds': return R(await kzFeedsReport(u), 200, TXT());
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
@@ -348,7 +125,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.10';
+const VER = 'TVNOW-CF v11.11';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -2473,11 +2250,15 @@ async function live(u,P,env,legacy) {
   if (exclusiveMode) {
     tryOrder = [prefList[0]];
   } else {
-    const ordered=[];
+    let ordered=[];
     for (const p of prefList) if (available.includes(p)&&!ordered.includes(p)) ordered.push(p);
     const rest=available.filter(p=>!ordered.includes(p));
     rest.sort((a,b)=>provRank(c.slug,b)-provRank(c.slug,a));
     for (const p of rest) ordered.push(p);
+    // v11.11: kaizu ha segmenti http (il browser li blocca). In automatico
+    // va per ultimo: prima si prova chi manda il video in https dal worker.
+    if (ordered.includes('kaizu') && ordered.some(p=>p!=='kaizu'))
+      ordered=ordered.filter(p=>p!=='kaizu').concat(['kaizu']);
     const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
     const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
     const finalOrder=good.concat(bad);
@@ -3745,4 +3526,241 @@ async function testDamitv(ch, L) {
   while ((m = re.exec(b0)) !== null) { if (m[2].toLowerCase().indexOf(ch) >= 0) hits.push(m[1] + ' :: ' + m[2].trim()); }
   L.push('canali trovati (' + hits.length + '): ' + (hits.length ? hits.slice(0, 6).join(' | ') : 'nessuno'));
   L.push('NOTA: i canali /c/ di DamitV sono rest TikTok (segmenti PNG zlib decodificati dal browser): non servibili direttamente dal worker.');
+}
+// ============================================================================
+// v11.12 - SPORTS4U: gate, watch, playlist, segmenti
+// ============================================================================
+const S4U_BASE = 'https://sports4u.st';
+const S4U_IDS = {
+  'sky-sport-24':      'SkySport24.it',
+  'sky-sport-uno':     'SkySportUno.it',
+  'sky-sport-calcio':  'SkySportCalcio.it',
+  'sky-sport-arena':   'SkySportArena.it',
+  'sky-sport-f1':      'SkySportF1.it',
+  'sky-sport-motogp':  'SkySportMotoGP.it',
+  'sky-sport-basket':  'SkySportBasket.it',
+  'sky-sport-max':     'SkySportMax.it',
+  'sky-sport-golf':    'SkySportGolf.it',
+  'sky-sport-tennis':  'SkySportTennis.it',
+  'sky-sport-legend':  'SkySportLegend.it',
+  'sky-sport-mix':     'skyit.sky-sport-mix.it',
+  'dazn-1':            'dazn.dazn.it'
+};
+const S4U_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+function s4uHeaders(extra) {
+  return Object.assign({
+    'user-agent': S4U_UA,
+    'accept': '*/*',
+    'accept-language': 'it-IT,it;q=0.9,en;q=0.8',
+    'origin': S4U_BASE,
+    'referer': S4U_BASE + '/'
+  }, extra || {});
+}
+function s4uList() {
+  const L = ['=== SPORTS4U ===', 'uso: /s4u?ch=<slug>   (playlist)', '/s4u-player?ch=<slug>  (pagina player)', ''];
+  for (const k of Object.keys(S4U_IDS)) L.push(k.padEnd(20) + S4U_IDS[k]);
+  return L.join('\n');
+}
+
+// --- piccola cache su Cache API (la memoria del worker viene azzerata) ------
+function s4uCacheKey(name) { return new Request('https://s4u-cache.internal/' + encodeURIComponent(name)); }
+async function s4uCacheGet(name) {
+  try { const r = await caches.default.match(s4uCacheKey(name)); return r ? await r.json() : null; }
+  catch (e) { return null; }
+}
+async function s4uCachePut(name, obj, ttl) {
+  try {
+    await caches.default.put(s4uCacheKey(name), new Response(JSON.stringify(obj), {
+      headers: { 'content-type': 'application/json', 'cache-control': 'max-age=' + Math.max(60, ttl | 0) }
+    }));
+  } catch (e) {}
+}
+
+// --- helper del gate (stessi conti del sito) --------------------------------
+function s4uB64u(buf) {
+  const b = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function s4uB64d(str) {
+  const s = atob(String(str).replace(/-/g, '+').replace(/_/g, '/'));
+  const u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return u;
+}
+function s4uHex16(u) { let s = ''; for (let i = 0; i < 16; i++) s += u[i].toString(16).padStart(2, '0'); return s; }
+function s4uCalc(seed, ops) {
+  let n = seed >>> 0;
+  for (const pair of ops) {
+    const o = pair[0], x = pair[1];
+    if (o === 'x') n = (n ^ x) >>> 0;
+    else if (o === 'a') n = (n + x) >>> 0;
+    else if (o === 'm') n = Math.imul(n, x | 1) >>> 0;
+    else if (o === 'r') n = ((n << (x & 31)) | (n >>> (32 - (x & 31) & 31))) >>> 0;
+  }
+  return n;
+}
+async function s4uGate(force) {
+  if (!force) {
+    const g = await s4uCacheGet('gate');
+    if (g && g.clearance && g.until - Date.now() > 60000) return g.clearance;
+  }
+  const t0 = Date.now();
+  const cr = await fetchT(S4U_BASE + '/api/gate/challenge', { method: 'POST', headers: s4uHeaders() }, 10000);
+  if (!cr.ok) throw new Error('challenge HTTP ' + cr.status);
+  const ch = (await cr.json()).data;
+  if (!ch || !ch.token || !ch.salt) throw new Error('challenge vuoto');
+  const pre = String(ch.prefix || '').toLowerCase();
+  const sub = crypto.subtle;
+  const baseKey = await sub.importKey('raw', s4uB64d(ch.salt), 'PBKDF2', false, ['deriveBits']);
+  let counter = -1, key = null;
+  for (let i = 0; i < ch.max; i++) {
+    const salt = new Uint8Array(4);
+    new DataView(salt.buffer).setUint32(0, i);
+    const bits = new Uint8Array(await sub.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: ch.cost }, baseKey, 256));
+    if (s4uHex16(bits) === pre) { counter = i; key = bits; break; }
+  }
+  if (counter < 0) throw new Error('gate non risolto');
+  const lay = ch.probe.lay.w + 2 * ch.probe.lay.p + 2 * ch.probe.lay.b;
+  const sty = ch.probe.sty;
+  const cv = s4uCalc(ch.probe.calc.seed, ch.probe.calc.ops);
+  const sig = 0;
+  const msg = lay + '|' + sty.join(',') + '|' + cv + '|' + sig;
+  const hk = await sub.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const proof = s4uB64u(await sub.sign('HMAC', hk, new TextEncoder().encode(msg)));
+  const vr = await fetchT(S4U_BASE + '/api/gate/verify', {
+    method: 'POST',
+    headers: s4uHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify({ token: ch.token, c: counter, key: s4uB64u(key),
+      lay: lay, sty: sty, calc: cv, sig: sig, ms: Math.round(Date.now() - t0), proof: proof })
+  }, 15000);
+  const vj = await vr.json();
+  const clearance = vj && vj.data && vj.data.clearance;
+  if (!clearance) throw new Error('gate rifiutato (' + vr.status + ')');
+  const ttl = Number(vj.data.ttl) || 300;
+  await s4uCachePut('gate', { clearance: clearance, until: Date.now() + ttl * 1000 }, ttl);
+  return clearance;
+}
+
+// --- scelta della fonte -----------------------------------------------------
+async function s4uPick(id) {
+  const cached = await s4uCacheGet('pick:' + id);
+  if (cached && cached.ref) return cached;
+  const r = await fetchT(S4U_BASE + '/api/streams/channels/' + id + '?lang=en&country=IT',
+    { headers: s4uHeaders() }, 10000);
+  if (!r.ok) throw new Error('lista stream HTTP ' + r.status);
+  const j = await r.json();
+  const list = ((j && j.data) || []).filter(function (s) { return s && s.ref && !s.hevc; });
+  if (!list.length) throw new Error('nessuno stream h264');
+  const rank = function (s) { return s.quality === 'hd' ? 0 : s.quality === 'raw' ? 1 : s.quality === 'sd' ? 2 : 3; };
+  const good = function (s) { return (s.health && s.health.status === 'good') ? 0 : 1; };
+  list.sort(function (a, b) { return (good(a) - good(b)) || (rank(a) - rank(b)); });
+  const pick = { ref: list[0].ref, name: list[0].name };
+  await s4uCachePut('pick:' + id, pick, 600);
+  return pick;
+}
+
+// --- playlist firmata -------------------------------------------------------
+async function s4uText(slug, id) {
+  const pick = await s4uPick(id);
+  let last = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const gate = await s4uGate(attempt > 0);
+    const wr = await fetchT(S4U_BASE + '/api/watch', {
+      method: 'POST',
+      headers: s4uHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ ref: pick.ref, gate: gate })
+    }, 10000);
+    const wj = await wr.json().catch(function () { return null; });
+    const url = wj && wj.data && wj.data.streamUrl;
+    if (!url) { last = 'watch HTTP ' + wr.status; await s4uGate(true); continue; }
+    const abs = url.indexOf('http') === 0 ? url : S4U_BASE + url;
+    const pr = await fetchT(abs, { headers: s4uHeaders() }, 12000);
+    if (!pr.ok) { last = 'edge HTTP ' + pr.status; if (pr.status === 401 || pr.status === 403) continue; throw new Error(last); }
+    const txt = await pr.text();
+    if (txt.indexOf('#EXTM3U') !== 0 && txt.indexOf('#EXTM3U') < 0) { last = 'playlist non valida'; continue; }
+    return { txt: txt, base: abs, name: pick.name };
+  }
+  throw new Error(last || 'sports4u non raggiungibile');
+}
+
+function s4uRewrite(txt, base, P, slug) {
+  const absOf = function (x) { try { return new URL(x, base).href; } catch (e) { return x; } };
+  const wrap = function (x) { return P + '/s4u-seg?ch=' + encodeURIComponent(slug) + '&u=' + encodeURIComponent(x); };
+  const out = [];
+  const lines = String(txt).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.trim();
+    if (!line) { out.push(raw); continue; }
+    if (line.charAt(0) === '#') {
+      out.push(line.replace(/URI="([^"]+)"/g, function (m, x) { return 'URI="' + wrap(absOf(x)) + '"'; }));
+      continue;
+    }
+    const a = absOf(line);
+    if (/\.m3u8(\?|$)/i.test(a)) {
+      out.push(P + '/s4u?ch=' + encodeURIComponent(slug) + '&m=' + encodeURIComponent(a));
+      continue;
+    }
+    out.push(wrap(a));
+  }
+  return out.join('\n');
+}
+
+// --- rotte ------------------------------------------------------------------
+async function s4uEp(u, P) {
+  const slug = u.searchParams.get('ch') || '';
+  const id = S4U_IDS[slug];
+  if (!id) return R(s4uList(), 200, TXT());
+  try {
+    const r = await s4uText(slug, id);
+    return R(s4uRewrite(r.txt, r.base, P, slug), 200, HLS_NO_CACHE());
+  } catch (e) {
+    return R('sports4u ' + slug + ': ' + (e && e.message ? e.message : e), 502, TXT());
+  }
+}
+async function s4uSeg(u, req) {
+  const t = u.searchParams.get('u');
+  if (!t) return R('uso: /s4u-seg?u=<url>', 200, TXT());
+  let target;
+  try { target = new URL(t); } catch (e) { return R('url non valida', 400, TXT()); }
+  if (!/(^|\.)sports4u\.st$/i.test(target.hostname)) return R('host non consentito', 403, TXT());
+  const h = s4uHeaders();
+  const range = req && req.headers ? req.headers.get('Range') : null;
+  if (range) h['range'] = range;
+  let r;
+  try { r = await fetchT(target.href, { headers: h }, 12000); }
+  catch (e) { return new Response('upstream ' + (e && e.message), { status: 502, headers: CORS() }); }
+  if (!r.ok) return new Response('upstream ' + r.status, { status: 502, headers: CORS() });
+  const hh = new Headers(CORS());
+  hh.set('content-type', r.headers.get('content-type') || 'video/mp2t');
+  hh.set('cache-control', 'no-store');
+  hh.set('accept-ranges', 'bytes');
+  const cr = r.headers.get('content-range'); if (cr) hh.set('content-range', cr);
+  const cl = r.headers.get('content-length'); if (cl) hh.set('content-length', cl);
+  return new Response(r.body, { status: r.status, headers: hh });
+}
+async function s4uPlayer(u, P) {
+  const slug = u.searchParams.get('ch') || 'sky-sport-motogp';
+  const name = (S4U_IDS[slug] || slug);
+  const html = '<!DOCTYPE html><html lang="it"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + slug + '</title>' +
+    '<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"><\/script>' +
+    '<style>*{box-sizing:border-box}body{margin:0;background:#000;color:#eee;font-family:system-ui,sans-serif}' +
+    'video{width:100%;max-width:1200px;background:#000}' +
+    '.c{color:#bbb;font-family:monospace;font-size:12px;padding:8px}</style></head><body>' +
+    '<video id="v" controls autoplay muted playsinline></video>' +
+    '<div class="c" id="s">' + name + '</div>' +
+    '<script>var v=document.getElementById("v"),s=document.getElementById("s");' +
+    'var src="' + P + '/s4u?ch=' + encodeURIComponent(slug) + '";' +
+    'function run(){if(Hls.isSupported()){var h=new Hls({lowLatencyMode:false,liveSyncDuration:12,' +
+    'liveMaxLatencyDuration:40,maxBufferLength:30});h.loadSource(src);h.attachMedia(v);' +
+    'h.on(Hls.Events.MANIFEST_PARSED,function(){s.textContent="' + name + ' - ok";v.play().catch(function(){});});' +
+    'h.on(Hls.Events.ERROR,function(e,d){if(d.fatal){s.textContent="errore "+d.details;' +
+    'setTimeout(function(){h.destroy();run();},2000);}});}' +
+    'else if(v.canPlayType("application/vnd.apple.mpegurl")){v.src=src;v.play().catch(function(){});}' +
+    'else s.textContent="hls non supportato";}run();<\/script></body></html>';
+  return R(html, 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...CORS() });
 }
