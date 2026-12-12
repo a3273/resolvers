@@ -1,4 +1,47 @@
 // ============================================================================
+// TVNOW-CF v11.8 - KAIZU: COME FUNZIONA DAVVERO (misure del 12 dic 2026)
+//
+// v11.8 - Cosa c'e' sotto "kaizu", misurato direttamente sull'origine:
+//   1) kaizu NON e' un server a se': e' una FONTE dentro la lista del canale
+//      (https://nuviosports.xyz/stream/tv/nuvio_sport_<id>.json). Per un
+//      canale la lista contiene 12-46 feed kaizu, ognuno con un handle
+//      k1.* che apre un manifest su stream.nuviosports.xyz/api/manifest.
+//   2) La stessa lista risponde in modo DIVERSO a client diversi nello
+//      stesso minuto: a Cloudflare (il worker) da' 12-46 feed kaizu, da un
+//      client normale 0-5 feed senza kaizu. Quindi il worker e' nel posto
+//      giusto: la strada e' questa.
+//   3) La lista impiega 0,1-16s (cacheMaxAge 2s) e il manifest 0,6-20s,
+//      con 503 "resolution-in-progress"/"upstream-capacity": l'origine deve
+//      risolvere il canale prima di rispondere.
+//   4) I segmenti verso Cloudflare danno 403 (v11.6 li manda diretti al
+//      browser).
+//   5) Di conseguenza OGNI ricarica della playlist costava 8-20s e a volte
+//      finiva in 503 -> errore "kaizu: null" al player.
+//   6) Fix mirato: la playlist kaizu buona resta in cache per 25s e viene
+//      servita SUBITO al player; l'aggiornamento avviene in sottofondo,
+//      uno alla volta per canale (max ogni 8s). Gli handle vivono ~120s,
+//      quindi 25s di cache sono sicuri.
+//   7) Restano i ripieghi della v11.7 (feed buono ricordato, ultima playlist
+//      fino a 90s) se la lista o il manifest non rispondono.
+//   8) /debug deve dire: TVNOW-CF v11.8.
+//
+// ============================================================================
+// TVNOW-CF v11.7 - KAIZU: NON TORNA PIU' "null" SE LA LISTA CADE
+//
+// v11.7 - Perche' ogni tanto compare "Ultimo: kaizu: null" (12 dic 2026):
+//   1) "null" esce quando il provider non riesce a scegliere NESSUN feed,
+//      cioe' quando la lista (nuvio_sport_<id>.json) non risponde in tempo.
+//      In quel caso il worker non lo scriveva nei log: era invisibile.
+//   2) Ora, se la lista cade, si usa subito l'ultimo feed che ha funzionato
+//      per quel canale (ricordato per 60s): si salta la lista e si chiede
+//      direttamente il manifest.
+//   3) Se anche il manifest non arriva, si riconsegna l'ultima playlist buona
+//      di quel canale se ha meno di 90s (gli handle restano validi ~120s).
+//      E' sempre lo stesso provider: nessun ponte, nessuna cascata.
+//   4) Ogni caso di lista caduta ora lascia una riga nei log (/debug).
+//   5) /debug deve dire: TVNOW-CF v11.7.
+//
+// ============================================================================
 // TVNOW-CF v11.6 - KAIZU: I SEGMENTI NON PASSANO PIU' DAL WORKER
 //
 // v11.6 - Perche' la playlist partiva ma il video no (12 dic 2026):
@@ -266,7 +309,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.6';
+const VER = 'TVNOW-CF v11.8';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1793,10 +1836,15 @@ const KZ_BUDGET_MS = 25000;          // v11.5: budget totale kaizu (timeout prov
 // v11.5: l'origine dichiara 'cache-control: max-age=30, public' sulla lista:
 // si lascia cacheare a Cloudflare invece di forzare cacheTtl 0.
 const KZ_CF = { cacheTtl: 25, cacheEverything: true };
+const KZ_PL_KEEP_MS = 90 * 1000;      // v11.7: ultima playlist buona riusabile
+const KZ_PL_FAST_MS = 25 * 1000;      // v11.8: playlist servita subito senza attendere
+const KZ_REFRESH_MS = 8000;           // v11.8: un solo refresh in sottofondo per canale
+const kzRefresh = new Map();          // v11.8: slug -> ultimo refresh avviato
 const kzFeedCache = new Map();        // slug -> {feeds:[...], t}
+const kzLastPl = new Map();           // v11.7: slug -> {txt,base,t} ultima playlist buona
 const kzGood = new Map();             // v11.5: slug -> {url,t} ultimo feed che ha funzionato
 const kzCursor = new Map();           // slug -> indice rotazione auto
-const kzStat = { list: 0, listStale: 0, manifest: 0, failManifest: 0, pick: 0, noFeed: 0 };
+const kzStat = { list: 0, listStale: 0, manifest: 0, failManifest: 0, pick: 0, noFeed: 0, plStale: 0, listFail: 0, plFast: 0 };
 function kzHeaders(extra) { return Object.assign({
   'User-Agent': KZ_UA, 'Accept': 'application/json',
   'Referer': KZ_REF, 'Origin': 'https://nuviosports.xyz' }, extra||{}); }
@@ -2318,6 +2366,20 @@ async function live(u,P,env,legacy) {
     // invalida la lista e ruota sul feed successivo (max KZ_MAX_TRIES).
     kaizu: async (ctxIn) => {
       if (!c.kz) return null;
+      // v11.8: playlist kaizu recente -> risposta immediata al player e
+      // aggiornamento in sottofondo (uno solo per canale ogni 8s).
+      if (!(ctxIn && ctxIn.warm)) {
+        const epl=plCache.get(ckOf('kaizu'));
+        if (epl && Date.now()-epl.t < KZ_PL_FAST_MS) {
+          kzStat.plFast++;
+          const lastR=kzRefresh.get(c.slug)||0;
+          if (Date.now()-lastR > KZ_REFRESH_MS) {
+            kzRefresh.set(c.slug,Date.now());
+            try { bg(() => { provs.kaizu({warm:true}).catch(()=>{}); }); } catch (e) {}
+          }
+          return R(epl.txt,200,HLS_NO_CACHE());
+        }
+      }
       const kzSel=kzSelFrom(u);
       const kzEnd=Date.now()+KZ_BUDGET_MS;   // v11.5: budget del provider
       // v11.5: candidati (feed buono per primo, poi per qualita'), fino a 3
@@ -2328,6 +2390,15 @@ async function live(u,P,env,legacy) {
         try { pick=await kzPick(c.slug,c.kz,kzSel,attempt,kzEnd); }
         catch (e) { break; }
         if (!pick) {
+          // v11.7: lista caduta/lenta. Se conosciamo gia' un feed buono per
+          // questo canale (ultimi 60s) si salta la lista e si va al manifest.
+          const gb = kzGood.get(c.slug);
+          if (gb && Date.now() - gb.t < KZ_FEED_TTL) {
+            kzStat.listFail++;
+            log('kaizu ' + c.slug + ' lista KO: uso il feed buono (' + Math.round((Date.now()-gb.t)/1000) + 's fa)');
+            cands.push({ url: gb.url, cc: 'IT', quality: '', title: 'feed buono', feedN: 0 });
+            break;
+          }
           // v11.5: la lista risponde ma senza sorgenti kaizu per questo id:
           // dirlo chiaramente invece di un "null" generico.
           if (exclusiveMode)
@@ -2338,7 +2409,23 @@ async function live(u,P,env,legacy) {
         }
         if (!cands.some(x=>x.url===pick.url)) cands.push(pick);
       }
-      if (!cands.length) { cbRecordFail(c.slug,'kaizu'); return null; }
+      if (!cands.length) {
+        // v11.7: nessun feed scelto (di solito lista giu'). Non lo lasciamo
+        // silenzioso: prima si prova l'ultima playlist buona del canale.
+        kzStat.listFail++;
+        log('kaizu ' + c.slug + ' nessun feed (lista KO)');
+        const keep0 = kzLastPl.get(c.slug);
+        if (keep0 && Date.now() - keep0.t < KZ_PL_KEEP_MS) {
+          try {
+            kzStat.plStale++;
+            log('kaizu ' + c.slug + ' playlist in cache (' + Math.round((Date.now()-keep0.t)/1000) + 's fa)');
+            return await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',keep0.txt,keep0.base,
+              Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz'}));
+          } catch (e) {}
+        }
+        if (!(ctxIn && ctxIn.warm)) cbRecordFail(c.slug,'kaizu');
+        return null;
+      }
       // v11.5: il manifest e' lento (misurato 0.6-20s) e a volte risponde 503
       // "resolution-in-progress". I feed si provano UNO ALLA VOLTA: chiedendoli
       // in parallelo l'origine rallenta ancora (stessa IP, misurato).
@@ -2364,13 +2451,25 @@ async function live(u,P,env,legacy) {
           if (!txt || !txt.trimStart().startsWith('#EXTM3U')) { kzStat.failManifest++; continue; }
           kzStat.manifest++;
           kzGood.set(c.slug,{url:cd.url,t:Date.now()});   // v11.5: feed buono ricordato
+          kzLastPl.set(c.slug,{txt,base:cd.url,t:Date.now()}); // v11.7: playlist buona
           log('kaizu '+c.slug+' feed#'+cd.feedN+' '+cd.cc+' '+cd.quality+' OK');
           return await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',txt,cd.url,
             Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz'}));
         }
         if (kzEnd-Date.now()<4000) break;
       }
-      kzInvalidate(c.slug); kzGood.delete(c.slug); cbRecordFail(c.slug,'kaizu');
+      kzInvalidate(c.slug); kzGood.delete(c.slug);
+      if (!(ctxIn && ctxIn.warm)) cbRecordFail(c.slug,'kaizu');
+      // v11.7: ultimo tentativo con l'ultima playlist buona (max 90s).
+      const keep = kzLastPl.get(c.slug);
+      if (keep && Date.now() - keep.t < KZ_PL_KEEP_MS) {
+        try {
+          kzStat.plStale++;
+          log('kaizu ' + c.slug + ' playlist in cache (' + Math.round((Date.now()-keep.t)/1000) + 's fa)');
+          return await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',keep.txt,keep.base,
+            Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz'}));
+        } catch (e) {}
+      }
       return null;
     },
     vavoo: async (ctxIn) => {
@@ -3209,7 +3308,7 @@ function debug() {
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
-    'KAIZU: lista='+kzStat.list+' stale='+kzStat.listStale+' manifest='+kzStat.manifest+' fail='+kzStat.failManifest+' pick='+kzStat.pick+' noFeed='+kzStat.noFeed+' feedCache='+kzFeedCache.size+' good='+kzGood.size,
+    'KAIZU: lista='+kzStat.list+' stale='+kzStat.listStale+' listFail='+kzStat.listFail+' plStale='+kzStat.plStale+' manifest='+kzStat.manifest+' fail='+kzStat.failManifest+' pick='+kzStat.pick+' noFeed='+kzStat.noFeed+' plFast='+kzStat.plFast+' feedCache='+kzFeedCache.size+' good='+kzGood.size,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
