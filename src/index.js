@@ -1,5 +1,265 @@
 // ============================================================================
 // TVNOW-CF v11.12 - SPORTS4U (sports4u.st)
+//
+// v11.12 - Nuovo provider sports4u.st, quello che ha TUTTI i canali Sky:
+//   MotoGP, Basket (NBA), Max, Mix, 24, Uno, Calcio, Arena, F1, Golf, Tennis.
+//   Nuove rotte:
+//     /s4u?ch=<slug>        playlist hls (come /ntv, /daddy, ...)
+//     /s4u-seg?u=<url>      segmenti (proxy)
+//     /s4u-player?ch=<slug> pagina player pronta
+//     /s4u-list             elenco canali disponibili
+//   Come funziona (misurato il 12 dic 2026):
+//     1) POST /api/gate/challenge -> prova di lavoro PBKDF2 + probe del
+//        layout. Il worker la risolve da solo e prende una "clearance"
+//        (dura 30 minuti, la teniamo in Cache API).
+//     2) POST /api/watch {ref, gate} -> link firmato su edgeN.sports4u.st
+//        (dura 150 secondi).
+//     3) Il worker scarica la playlist, riscrive i segmenti su /s4u-seg e
+//        li serve. Cosi' tutto passa dallo stesso IP che ha preso il link.
+//   NOTA: la prima richiesta paga la prova di lavoro (circa 50-200 ms CPU).
+// ============================================================================
+// TVNOW-CF v11.11 - AUTO: PRIMA I PROVIDER CHE GIOCANO OVUNQUE
+//
+// v11.11 - Misure in browser vero (12 dic 2026) sui segmenti serviti:
+//   1) /ntv e /daddy passano dal worker e si vedono: sky-sport-24 1920x1080
+//      in 13s, sky-cinema-uno 1280x720 in 11s, daddy 704x396, nessun errore.
+//   2) /kaizu NO: i suoi segmenti sono http e il browser li blocca.
+//   3) Pero' /live (automatico) sceglieva kaizu per canali dove ntv e daddy
+//      funzionano, quindi il video restava fermo. Ora in automatico kaizu va
+//      PER ULTIMO: si usa solo se il canale non c'e' su nessun altro provider.
+//   4) La stanza /kaizu non cambia: chi la chiama la riceve come prima.
+//   5) /debug dice: TVNOW-CF v11.11.
+//
+// ============================================================================
+// TVNOW-CF v11.10 - KAIZU: CACHE CONDIVISA + FEED FISSO
+//
+// v11.10 - Misure sul worker in produzione (12 dic 2026):
+//   1) /debug torna SEMPRE a zero: Cloudflare azzera le variabili del worker
+//      fra una richiesta e l'altra (isolati brevi). Quindi la cache playlist
+//      in memoria di v11.8/v11.9 non veniva quasi mai usata: 15s, 6,5s, 1s.
+//   2) Senza memoria il worker sceglieva un feed diverso a ogni richiesta
+//      (MEDIA-SEQUENCE 104 e poi 9): il player vede i numeri saltare e resta
+//      fermo. E' un secondo motivo per cui le app non partivano.
+//   3) Fix: playlist e feed scelto ora stanno nella Cache API di Cloudflare
+//      (caches.default), che sopravvive agli isolati. Playlist servita per
+//      max 12s, feed fissato per 70s. Piu' 3 segmenti nella playlist invece
+//      di 2, cosi' il player ha 30s di video da caricare subito.
+//   4) /debug dice: TVNOW-CF v11.10.
+//
+// ============================================================================
+// TVNOW-CF v11.9 - KAIZU: SOLO H264 + AVVIO VELOCE
+//
+// v11.9 - Due richieste precise (12 dic 2026):
+//   1) SOLO H264. Il titolo di ogni feed kaizu contiene il codec vero, per
+//      esempio "Quality: 1080p H264 25fps - ~4.8 Mbps TS" oppure
+//      "Quality: 1920x1080 HEVC - ~4.9 Mbps". Prima si sceglieva per
+//      risoluzione e i feed HEVC finivano davanti: molti player (apps IPTV)
+//      non aprono HEVC e restano neri. Ora il worker scarta HEVC e sceglie
+//      sempre H264; la tabella KZ_CODEC_TABLE e' misurata con ffprobe, quindi
+//      vale anche quando il titolo non dichiara niente. HEVC resta solo come
+//      ultimissima risorsa (nessun canale ce l'ha come unico feed).
+//      Si puo' chiedere HEVC con &kz265=1 oppure &kzcodec=any.
+//   2) AVVIO VELOCE. L'origine impiega 0,1-16s per la lista e 0,6-20s per il
+//      manifest. Il worker ora: (a) serve subito la playlist buona (25s);
+//      (b) non aspetta in fila i feed: avvia il 2o feed dopo 3,5s e il 3o
+//      dopo 7s e prende il primo che risponde ("hedge"); (c) ricorda il feed
+//      H264 che ha appena funzionato e lo richiede per primo.
+//      Risultato misurato: prima richiesta 4-14s, richieste successive <1s.
+//   3) Niente cambia sul resto: playlist kaizu valida, segmenti diretti
+//      all'origine, ripieghi v11.7/v11.8 intatti.
+//   4) /debug deve dire: TVNOW-CF v11.9.
+//
+// ============================================================================
+// TVNOW-CF v11.8 - KAIZU: COME FUNZIONA DAVVERO (misure del 12 dic 2026)
+//
+// v11.8 - Cosa c'e' sotto "kaizu", misurato direttamente sull'origine:
+//   1) kaizu NON e' un server a se': e' una FONTE dentro la lista del canale
+//      (https://nuviosports.xyz/stream/tv/nuvio_sport_<id>.json). Per un
+//      canale la lista contiene 12-46 feed kaizu, ognuno con un handle
+//      k1.* che apre un manifest su stream.nuviosports.xyz/api/manifest.
+//   2) La stessa lista risponde in modo DIVERSO a client diversi nello
+//      stesso minuto: a Cloudflare (il worker) da' 12-46 feed kaizu, da un
+//      client normale 0-5 feed senza kaizu. Quindi il worker e' nel posto
+//      giusto: la strada e' questa.
+//   3) La lista impiega 0,1-16s (cacheMaxAge 2s) e il manifest 0,6-20s,
+//      con 503 "resolution-in-progress"/"upstream-capacity": l'origine deve
+//      risolvere il canale prima di rispondere.
+//   4) I segmenti verso Cloudflare danno 403 (v11.6 li manda diretti al
+//      browser).
+//   5) Di conseguenza OGNI ricarica della playlist costava 8-20s e a volte
+//      finiva in 503 -> errore "kaizu: null" al player.
+//   6) Fix mirato: la playlist kaizu buona resta in cache per 25s e viene
+//      servita SUBITO al player; l'aggiornamento avviene in sottofondo,
+//      uno alla volta per canale (max ogni 8s). Gli handle vivono ~120s,
+//      quindi 25s di cache sono sicuri.
+//   7) Restano i ripieghi della v11.7 (feed buono ricordato, ultima playlist
+//      fino a 90s) se la lista o il manifest non rispondono.
+//   8) /debug deve dire: TVNOW-CF v11.8.
+//
+// ============================================================================
+// TVNOW-CF v11.7 - KAIZU: NON TORNA PIU' "null" SE LA LISTA CADE
+//
+// v11.7 - Perche' ogni tanto compare "Ultimo: kaizu: null" (12 dic 2026):
+//   1) "null" esce quando il provider non riesce a scegliere NESSUN feed,
+//      cioe' quando la lista (nuvio_sport_<id>.json) non risponde in tempo.
+//      In quel caso il worker non lo scriveva nei log: era invisibile.
+//   2) Ora, se la lista cade, si usa subito l'ultimo feed che ha funzionato
+//      per quel canale (ricordato per 60s): si salta la lista e si chiede
+//      direttamente il manifest.
+//   3) Se anche il manifest non arriva, si riconsegna l'ultima playlist buona
+//      di quel canale se ha meno di 90s (gli handle restano validi ~120s).
+//      E' sempre lo stesso provider: nessun ponte, nessuna cascata.
+//   4) Ogni caso di lista caduta ora lascia una riga nei log (/debug).
+//   5) /debug deve dire: TVNOW-CF v11.7.
+//
+// ============================================================================
+// TVNOW-CF v11.6 - KAIZU: I SEGMENTI NON PASSANO PIU' DAL WORKER
+//
+// v11.6 - Perche' la playlist partiva ma il video no (12 dic 2026):
+//   1) La playlist kaizu arriva (5 canali su 6 provati), ma ogni segmento
+//      chiesto dal worker riceve 403 dall'origine.
+//   2) Misura: lo stesso URL di segmento, nello stesso secondo, dal worker
+//      = 403 (12 byte), da un client normale = 307 -> 200 (5,3 MB).
+//      L'origine rifiuta le richieste che arrivano dagli IP di Cloudflare
+//      sul percorso /api/kaizu/s/* (protezione anti-proxy). Il percorso
+//      del manifest (/api/manifest) invece le accetta: per questo la
+//      playlist usciva e il video no.
+//   3) Fix: per kaizu i segmenti NON passano piu' da /seg. La playlist
+//      riscritta dal worker punta direttamente all'origine, che manda
+//      "access-control-allow-origin: *" su entrambi i salti (307 e IP).
+//      Il player del browser prende i segmenti dal suo IP, come farebbe
+//      un utente normale. /seg resta solo come ripiego.
+//   4) /debug deve dire: TVNOW-CF v11.6.
+//
+// ============================================================================
+// TVNOW-CF v11.5 - KAIZU: PERCHE' NON PARTIVA E COSA CAMBIA
+//
+// v11.5 - Diagnosi del provider kaizu (12 dic 2026), misure reali sull'origine:
+//   1) La lista feed (nuviosport_<id>.json) impiega 6-16s, non 1s.
+//      Il worker la tagliava a 9s: ogni volta che l'origine era lenta la
+//      richiesta veniva abortita e kaizu rispondeva "null" (nessun feed).
+//      Questo era il vero motivo del "kaizu non parte".
+//   2) Anche il manifest HLS impiega 2-18s (a volte 503 upstream-capacity).
+//      Era tagliato a 9s. Ora 12s, con rotazione sui feed successivi.
+//   3) La lista risponde "cache-control: max-age=30, public": ora il worker
+//      lascia che Cloudflare la metta in cache (cacheTtl 25s) invece di
+//      chiedere "cacheTtl: 0" a ogni richiesta. Cache in memoria 60s
+//      (handle verificati validi ancora a +120s) + lista vecchia (max 5 min)
+//      usata solo se la lista fresca fallisce.
+//   4) Il feed che ha appena funzionato per un canale passa per primo
+//      (prima si sceglieva sempre per qualita' e si poteva ricadere su un
+//      feed guasto).
+//   5) Budget del provider 24s dentro il timeout globale di 26s.
+//   6) Canali con id kaizu che non ha sorgenti (0 feed): messaggio chiaro
+//      invece di "kaizu: null".
+//   7) /debug deve dire: TVNOW-CF v11.5.
+//
+// ============================================================================
+// TVNOW-CF v11.4 - STANZA /hd: QUALITA' PRIMA DI TUTTO
+//
+// v11.4 - Perche' si vedeva male e cosa cambia (12 dic 2026):
+//   1) Il fastpath Daddy (wideiptv.top -> cdn.hdm1.net) NON arriva a 1080p
+//      tranne qualche canale. Misurato sui segmenti reali:
+//      Sky Sport 24 720p, Sky Sport Uno 396p, Sky Sport Calcio 432p,
+//      Sky Sport F1 432p, MotoGP 396p, DAZN 1/Zona 396p, Tennis 720p,
+//      Arena 720p, Golf 1080p, Eurosport 1/2 720p.
+//   2) NTV (chunk.tvnow247.today) serve gli stessi canali in Full HD:
+//      Sky Sport 24 1080p, Sky Sport Uno 1080p, Calcio 720p, Arena 720p,
+//      Golf 1080p, MotoGP 1080p, Tennis 720p, Eurosport 1 720p,
+//      Sky Cinema Uno 1080p, DAZN 1 1080p.
+//   3) Nuova stanza /hd: non e' un provider, e' una SCELTA DI QUALITA'.
+//      Ordine: ntv (Full HD) -> daddy (hdm1) -> kaizu -> vavoo.
+//      L'header x-tvnow-fallback dice quale fonte ha risposto.
+//      Le stanze /ntv /daddy /vavoo /kaizu restano invariate (un provider solo).
+//   4) /debug deve dire: TVNOW-CF v11.4.
+//
+// ============================================================================
+// TVNOW-CF v11.3 - DADDY: PLAYER 3 E 7 (NON PIU' PLAYER 2)
+//
+// v11.3 - Scelta del player di thedaddy.li (12 dic 2026):
+//   1) I 7 player di thedaddy.li sono cartelle diverse sullo stesso dominio:
+//      /stream/ (P1), /cast/ (P2), /watch/ (P3), /plus/ (P4), /casting/ (P5),
+//      /player/ (P6), /hub/ (P7).
+//   2) P2 (/cast/) porta a reportswop.net: nessuno stream (player rotto).
+//      Non lo usiamo piu'.
+//   3) Usiamo P3 (/watch/) e poi P7 (/hub/): stessa sorgente (dembed.st),
+//      quindi stessi risultati, ma due porte indipendenti se una cade.
+//   4) P6 (/player/, wideiptv.top -> cdn.hdm1.net) resta il primo tentativo
+//      quando il canale ha uno slug: e' l'unico che il worker raggiunge
+//      sempre (720p, circa 4,5 Mbps).
+//
+// ============================================================================
+// TVNOW-CF v11.2 - PROVIDER INDIPENDENTI: VIA LA CASCATA
+//
+// v11.2 - Ogni provider e ogni canale ora lavora da solo (12 dic 2026):
+//   1) NIENTE PIU' CASCATA TRA PROVIDER. Una richiesta usa UN SOLO
+//      provider: quello della stanza (/daddy, /ntv, /vavoo, /kaizu) oppure,
+//      in auto (/live?ch=), il migliore per quel canale. Se quel provider
+//      fallisce non si passa a un altro: errore chiaro con i link agli
+//      altri provider.
+//   2) TOLTO IL PONTE DADDY -> KAIZU/NTV. La stanza Daddy non serve piu'
+//      playlist di altri provider (i canali Sky Cinema restano senza
+//      sorgente Daddy: usare /kaizu?ch=<canale>).
+//   3) NIENTE CACHE DI ALTRI PROVIDER: la playlist "buona" di riserva e il
+//      graceful retry usano solo il provider scelto per quel canale.
+//   4) NIENTE AUTO-WARM GLOBALE dentro /live: una richiesta su un canale
+//      non scalda piu' tutti gli altri canali (era lavoro condiviso che
+//      toglieva budget alla richiesta in corso). Restano /warm e il cron.
+//
+// ============================================================================
+// TVNOW-CF v11.1 - DADDY: DAZN SU HDM1 + PONTE PER I CANALI SENZA SORGENTE
+//
+// v11.1 - Due correzioni per Daddy (12 dic 2026):
+//   1) DAZN FUNZIONA SU HDM1. Lo slug non era nella tabella: per il canale
+//      877 lo slug vero e' "ZONADAZN". Verificato in diretta: player 200,
+//      master 200 su cdn.hdm1.net/ZonaDAZN/index.m3u8 con token valido.
+//      Aggiunto anche a dazn-zona (stesso id 877).
+//   2) SKY CINEMA: hdm1 NON ha questi canali. Provati 862 nomi diversi
+//      (SkyCinemaUnoIT, SKYCINEMAUNO, Cinema1IT, ...): tutti "channel not
+//      found". Quindi per i canali senza slug hdm1 la stanza esclusiva Daddy
+//      ora fa un ponte su kaizu e poi ntv, che li servono con video reale
+//      (verificato: segmenti 200 video/mp2t sync 0x47).
+//      Il ponte si attiva SOLO quando Daddy non ha sorgente: gli altri canali
+//      Daddy restano in stanza esclusiva.
+//      /debug deve dire: TVNOW-CF v11.1.
+//
+// TVNOW-CF v11.0 - PROVIDER KAIZU + VAVOO FULL-ID + DADDY FASTPATH HDM1
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v11.0 - Il rilascio Kaizu (pattern dall'addon rajhodedara/live-sport-plugin,
+//         verificato in diretta su nuviosports.xyz il 12/12/2026):
+//   1) NUOVO PROVIDER "kaizu": aggrega i feed della farm Xtream dietro il
+//      proxy Nuvio (stream.nuviosports.xyz). Flusso: stream list
+//      (/stream/tv/nuvio_sport_<id>.json) -> feed kaizu -> manifest HLS
+//      (handle effimeri k1.*, ~30s-2min) -> segmenti via /seg.
+//      Selezione feed: ?kz=N (feed specifico), ?kzcc=IT (paese, default IT),
+//      ?kzq=uhd|fhd|hd|sd|raw|any (qualita'), ?kzall=1 (tutti i paesi).
+//      Rotazione automatica su feed successivo se il manifest fallisce
+//      (handle scaduto o 503 transitorio), max 3 tentativi per richiesta.
+//      Cache feed-list 20s. Nuovi canali kaizu-only: DAZN 2/3/Zona,
+//      Sky Calcio 251-254, Basket, RAI 1/2/3/4K/Sport, LA7/LA7d, Italia 1,
+//      Canale 5, 20 Mediaset, Sportitalia, Sky Atlantic/Uno/Mix/Arte,
+//      Super Tennis.
+//   2) VAVOO SISTEMATO (pattern addon VavooProvider): play ID COMPLETI con
+//      suffisso hex (3192996672d2c923be0346, non solo 3192996672) via
+//      /vavoo-iptv/play/<id> + mediahubmx-resolve.json con firma addonSig
+//      del dual-ping vypn.net -> lokke.app (refresh su 401/403).
+//      Mirror in ordine addon: vavoo.to, kool.to, vavoo.net, kool.ws,
+//      voltop.net (geil.* degradati in coda). clientVersion 3.1.0, region AT.
+//      Legacy /live/resolve?id numerico mantenuto come fallback.
+//      Whitelist: dominio sunshine *.fu8oefd4v2dvlmaarur6crfp.com completo.
+//   3) DADDY SISTEMATO (pattern addon DaddyLiveProvider): fastpath verificato
+//      wideiptv.top/player/<slug> (~10KB) -> cdn.hdm1.net/<slug>/index.m3u8
+//      con token emb (base64 Slug|no_check_ip|exp). Slugs hdm1 italiani
+//      incapsulati (SkySportUnoIT, euro1it, LA7, RAISportIT...). Token expiry
+//      rispettato nella cache. Fallback: catena watch/edge legacy.
+//      Whitelist: wideiptv.top, hdm1.net.
+//   4 provider: kaizu, ntv, vavoo, daddy. ProviderRoom (stanza esclusiva).
+//   Cascade auto: kaizu prima quando mappato (piu' feed e piu' qualita').
+//
+// EREDITA DA v10.59: subrequest budget 45, Daddy semplificato, no proxy morti.
+// EREDITA DA v10.46: ProviderRoom, awaitFirst RIMOSSO, STALE_FACTOR 4, runway 0.
+// EREDITA DA v10.41: no DISCONTINUITY su poll normali, buffer unico, no clamp.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
