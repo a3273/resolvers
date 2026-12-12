@@ -1,4 +1,20 @@
 // ============================================================================
+// TVNOW-CF v11.1 - DADDY: DAZN SU HDM1 + PONTE PER I CANALI SENZA SORGENTE
+//
+// v11.1 - Due correzioni per Daddy (12 dic 2026):
+//   1) DAZN FUNZIONA SU HDM1. Lo slug non era nella tabella: per il canale
+//      877 lo slug vero e' "ZONADAZN". Verificato in diretta: player 200,
+//      master 200 su cdn.hdm1.net/ZonaDAZN/index.m3u8 con token valido.
+//      Aggiunto anche a dazn-zona (stesso id 877).
+//   2) SKY CINEMA: hdm1 NON ha questi canali. Provati 862 nomi diversi
+//      (SkyCinemaUnoIT, SKYCINEMAUNO, Cinema1IT, ...): tutti "channel not
+//      found". Quindi per i canali senza slug hdm1 la stanza esclusiva Daddy
+//      ora fa un ponte su kaizu e poi ntv, che li servono con video reale
+//      (verificato: segmenti 200 video/mp2t sync 0x47).
+//      Il ponte si attiva SOLO quando Daddy non ha sorgente: gli altri canali
+//      Daddy restano in stanza esclusiva.
+//      /debug deve dire: TVNOW-CF v11.1.
+//
 // TVNOW-CF v11.0 - PROVIDER KAIZU + VAVOO FULL-ID + DADDY FASTPATH HDM1
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
@@ -155,7 +171,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.0';
+const VER = 'TVNOW-CF v11.1';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -190,7 +206,8 @@ const DADDY_FAST_TTL = 30 * 60 * 1000;  // token hdm1: ~1-2h; 30' con margine
 const DL_HDM1_SLUGS = {
   '855':'LA7','869':'SkySport24IT','870':'SkySportCalcioIT','878':'euro1it','879':'euro2it',
   '882':'RAISportIT','461':'SkySportUnoIT','462':'SkySportArenaIT','574':'SkySportGolfIT',
-  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT'
+  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT',
+  '877':'ZonaDAZN'  // v11.1: DAZN Zona (master cdn.hdm1.net/ZonaDAZN/index.m3u8)
 };
 const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
@@ -256,7 +273,7 @@ const CHANNELS = [
   { slug:'dazn-1', name:'DAZN 1', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d682e20', daddy:'877', dl:'', kz:'cdn_ch_xx_dazn-1', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', kz:'cdn_ch_xx_dazn-2', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', kz:'cdn_ch_xx_dazn-3', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona', name:'DAZN Zona', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', kz:'dlv_ch_877_dazn-zona', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-zona', name:'DAZN Zona', ntv:'', vavoo:'', vv:'', daddy:'877', dl:'', kz:'dlv_ch_877_dazn-zona', tvnow:'', vid6:'', vid7:'' },  // v11.1: daddy 877 = ZonaDAZN su hdm1
   { slug:'eurosport-1', name:'Eurosport 1', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', kz:'cdn_ch_xx_eurosport-1', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   { slug:'eurosport-2', name:'Eurosport 2', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', kz:'cdn_ch_xx_eurosport-2', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', kz:'dlv_ch_871_sky-calcio-1-251', tvnow:'', vid6:'', vid7:'' },
@@ -2056,6 +2073,11 @@ async function live(u,P,env,legacy) {
   // per lo stesso canale vengono disattivati. Se fallisce, errore (cosi'
   // l'utente vede che daddy davvero non parte, non viene "salvato" da vavoo).
   const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
+  // v11.1: Daddy senza sorgente (es. Sky Cinema: hdm1 non li ha).
+  // In quel caso la stanza esclusiva Daddy non deve chiudere la porta:
+  // si prova un ponte su kaizu e poi ntv, che questi canali li servono.
+  const daddyNoSrc = exclusiveMode && prefList[0] === 'daddy' && !!c.daddy &&
+    !DL_HDM1_SLUGS[String(c.daddy)];
   const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
@@ -2067,9 +2089,14 @@ async function live(u,P,env,legacy) {
   }
 
   let tryOrder;
-  if (exclusiveMode) {
+  if (exclusiveMode && !daddyNoSrc) {
     // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
     tryOrder = [prefList[0]];
+  } else if (daddyNoSrc) {
+    // v11.1: Daddy non ha questo canale su hdm1 -> ponte kaizu, poi ntv.
+    tryOrder = ['kaizu','ntv'].filter(p=>available.includes(p));
+    if (!tryOrder.length) tryOrder = ['daddy'];
+    log('daddy ponte ' + c.slug + ': nessuno slug hdm1, provo ' + tryOrder.join(','));
   } else {
     // Modalita' auto (/live senza ?p=): cascade come prima, ma con preferiti primi
     const ordered=[];
