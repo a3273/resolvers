@@ -1,4 +1,5 @@
 // ============================================================================
+// TVNOW-CF v11.1 - DADDY cascade-friendly + HDM1 streamUrl + edge dead skip
 // TVNOW-CF v11.0 - PROVIDER KAIZU + VAVOO FULL-ID + DADDY FASTPATH HDM1
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
@@ -155,7 +156,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.0';
+const VER = 'TVNOW-CF v11.1';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -174,7 +175,8 @@ const DADDY_EDGE_FAIL_TTL = 15 * 1000;
 const DADDY_WATCH_TTL = 3 * 60 * 1000;  // v10.49: URL catena watch expire rapidi
 const IOSPLAYER_REF = 'https://ilovetoplay.xyz/';
 // v10.50: flusso DIRETTO DLHD (JWT -> server_lookup -> mono), da flyx dlhd-backend (mag 2026)
-const DADDY_FETCH_MAX = 8;  // v10.59: era 30. Daddy semplificato: max 8 fetch totali
+const DADDY_FETCH_MAX = 8;
+let DADDY_EDGE_DEAD = false;  // v11.1: edge 403 globale  // v10.59: era 30. Daddy semplificato: max 8 fetch totali
 const DADDY_JWT_URL = 'https://www.newkso.ru/premiumtv/daddyhd.php';
 const DADDY_JWT_REF = 'https://dlstreams.top/';
 const DADDY_LOOKUP_URL = 'https://chevy.newkso.ru/server_lookup';
@@ -190,7 +192,9 @@ const DADDY_FAST_TTL = 30 * 60 * 1000;  // token hdm1: ~1-2h; 30' con margine
 const DL_HDM1_SLUGS = {
   '855':'LA7','869':'SkySport24IT','870':'SkySportCalcioIT','878':'euro1it','879':'euro2it',
   '882':'RAISportIT','461':'SkySportUnoIT','462':'SkySportArenaIT','574':'SkySportGolfIT',
-  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT'
+  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT',
+  // v11.1: slug aggiuntivi wideiptv (se master 404 il cascade copre)
+  '875':'SkySportNBAIT','460':'SkySportMaxIT'
 };
 const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
@@ -1508,7 +1512,9 @@ async function daddyResolve(id,slug,noWatch) {
       DADDY_FETCHES++;
       if (r.ok) {
         const html = await r.text();
-        let mu = html.match(/(https?:\\\/\\\/[^\"'\s<>]+?\.m3u8[^\"'\s<>]*)/);
+        // v11.1: preferisci streamUrl esplicito (player wideiptv)
+        let mu = html.match(/streamUrl:\s*"([^"]+)"/);
+        if (!mu) mu = html.match(/(https?:\\\/\\\/[^\"'\s<>]+?\.m3u8[^\"'\s<>]*)/);
         if (!mu) mu = html.match(/(https?:\/\/[^\"'\s<>]+?\.m3u8[^\"'\s<>]*)/);
         if (mu) {
           const url = mu[1].replace(/\\\//g, '/');
@@ -1532,7 +1538,9 @@ async function daddyResolve(id,slug,noWatch) {
       }
     } catch (e) { log('daddy fast ' + id + ' err: ' + (e && e.message)); }
   }
-  if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
+  // v11.1: se edge e' morto (403 globale) salta
+  if (DADDY_EDGE_DEAD) { /* skip edge */ }
+  else if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
     const failedAt=daddyEdgeFail.get(String(id))||0;
     if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
     // Strategia 1: edge relay (max 2 fetch, le 2 basi più promettenti)
@@ -1542,6 +1550,7 @@ async function daddyResolve(id,slug,noWatch) {
       const eu = base + '/premium' + id + '/index.m3u8';
       try {
         const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
+        if (r.status === 403 || r.status === 401) { DADDY_EDGE_DEAD = true; }
         if (r.status === 200) {
           const ct = r.headers.get('content-type')||'';
           if (/mpegurl|mp2t|octet-stream|video\//.test(ct)) {
