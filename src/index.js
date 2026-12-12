@@ -1,4 +1,23 @@
 // ============================================================================
+// TVNOW-CF v11.6 - KAIZU: I SEGMENTI NON PASSANO PIU' DAL WORKER
+//
+// v11.6 - Perche' la playlist partiva ma il video no (12 dic 2026):
+//   1) La playlist kaizu arriva (5 canali su 6 provati), ma ogni segmento
+//      chiesto dal worker riceve 403 dall'origine.
+//   2) Misura: lo stesso URL di segmento, nello stesso secondo, dal worker
+//      = 403 (12 byte), da un client normale = 307 -> 200 (5,3 MB).
+//      L'origine rifiuta le richieste che arrivano dagli IP di Cloudflare
+//      sul percorso /api/kaizu/s/* (protezione anti-proxy). Il percorso
+//      del manifest (/api/manifest) invece le accetta: per questo la
+//      playlist usciva e il video no.
+//   3) Fix: per kaizu i segmenti NON passano piu' da /seg. La playlist
+//      riscritta dal worker punta direttamente all'origine, che manda
+//      "access-control-allow-origin: *" su entrambi i salti (307 e IP).
+//      Il player del browser prende i segmenti dal suo IP, come farebbe
+//      un utente normale. /seg resta solo come ripiego.
+//   4) /debug deve dire: TVNOW-CF v11.6.
+//
+// ============================================================================
 // TVNOW-CF v11.5 - KAIZU: PERCHE' NON PARTIVA E COSA CAMBIA
 //
 // v11.5 - Diagnosi del provider kaizu (12 dic 2026), misure reali sull'origine:
@@ -247,7 +266,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.5';
+const VER = 'TVNOW-CF v11.6';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1105,7 +1124,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   }
   if (!p.isMaster) noteSrcLag(slug+'|'+prov,srcLagOf(p));
   const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
-  if (published.length) {
+  // v11.6: con kaizu i segmenti vanno dritti all'origine (il worker prende
+  // 403), quindi non ha senso scaldarli ne' sonda il codec dal worker.
+  const kzDirect=!!(ctx&&ctx.prov==='kaizu');
+  if (published.length&&!kzDirect) {
     const first=published[0];
     const rest=published.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
@@ -2569,6 +2591,10 @@ function absSegUrl(url,baseUrl) {
   return abs.replace(/([^:])\/{2,}/g,'$1/');
 }
 function proxUrl(abs,ctx) {
+  // v11.6: kaizu - i segmenti vanno dritti all'origine. Il worker su
+  // Cloudflare riceve 403 sul percorso /api/kaizu/s/*, il browser no.
+  // L'origine manda 'access-control-allow-origin: *' (307 compreso).
+  if (ctx.prov==='kaizu' && /^https?:\/\/([a-z0-9-]+\.)*nuviosports\.xyz\//i.test(abs)) return abs;
   let u=ctx.P+'/seg?u='+encodeURIComponent(abs);
   if (ctx.ref) u+='&ref='+encodeURIComponent(ctx.ref);
   if (ctx.origin) u+='&o='+encodeURIComponent(ctx.origin);
