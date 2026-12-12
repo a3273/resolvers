@@ -1,4 +1,20 @@
 // ============================================================================
+// TVNOW-CF v11.10 - KAIZU: CACHE CONDIVISA + FEED FISSO
+//
+// v11.10 - Misure sul worker in produzione (12 dic 2026):
+//   1) /debug torna SEMPRE a zero: Cloudflare azzera le variabili del worker
+//      fra una richiesta e l'altra (isolati brevi). Quindi la cache playlist
+//      in memoria di v11.8/v11.9 non veniva quasi mai usata: 15s, 6,5s, 1s.
+//   2) Senza memoria il worker sceglieva un feed diverso a ogni richiesta
+//      (MEDIA-SEQUENCE 104 e poi 9): il player vede i numeri saltare e resta
+//      fermo. E' un secondo motivo per cui le app non partivano.
+//   3) Fix: playlist e feed scelto ora stanno nella Cache API di Cloudflare
+//      (caches.default), che sopravvive agli isolati. Playlist servita per
+//      max 12s, feed fissato per 70s. Piu' 3 segmenti nella playlist invece
+//      di 2, cosi' il player ha 30s di video da caricare subito.
+//   4) /debug dice: TVNOW-CF v11.10.
+//
+// ============================================================================
 // TVNOW-CF v11.9 - KAIZU: SOLO H264 + AVVIO VELOCE
 //
 // v11.9 - Due richieste precise (12 dic 2026):
@@ -332,7 +348,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.9';
+const VER = 'TVNOW-CF v11.10';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1867,7 +1883,29 @@ const kzFeedCache = new Map();        // slug -> {feeds:[...], t}
 const kzLastPl = new Map();           // v11.7: slug -> {txt,base,t} ultima playlist buona
 const kzGood = new Map();             // v11.5: slug -> {url,t} ultimo feed che ha funzionato
 const kzCursor = new Map();           // slug -> indice rotazione auto
-const kzStat = { list: 0, listStale: 0, manifest: 0, failManifest: 0, pick: 0, noFeed: 0, plStale: 0, listFail: 0, plFast: 0 };
+const kzStat = { list: 0, listStale: 0, manifest: 0, failManifest: 0, pick: 0, noFeed: 0, plStale: 0, listFail: 0, plFast: 0, shHit: 0, shPut: 0, shErr: 0 };
+// v11.10: cache CONDIVISA fra isolate (Cache API). Le Map qui sopra durano
+// una sola richiesta, quindi non bastano.
+const KZ_SH_PL_TTL = 12;      // secondi: playlist servita subito, senza attesa
+const KZ_SH_FEED_TTL = 70;    // secondi: feed fissato (sequence stabili)
+const KZ_SEGS = 3;            // v11.10: 3 segmenti = 30s di video pronti
+function kzShKey(slug, kind) { return 'https://kzcache.tvnow.internal/' + kind + '/' + slug; }
+async function kzShGet(slug, kind) {
+  try {
+    if (typeof caches === 'undefined' || !caches.default) return null;
+    const r = await caches.default.match(new Request(kzShKey(slug, kind)), { ignoreMethod: false });
+    return r ? await r.text() : null;
+  } catch (e) { kzStat.shErr++; return null; }
+}
+async function kzShPut(slug, kind, txt, ttl) {
+  try {
+    if (typeof caches === 'undefined' || !caches.default) return;
+    await caches.default.put(new Request(kzShKey(slug, kind)),
+      new Response(txt, { headers: { 'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'max-age=' + ttl } }));
+    kzStat.shPut++;
+  } catch (e) { kzStat.shErr++; }
+}
 function kzHeaders(extra) { return Object.assign({
   'User-Agent': KZ_UA, 'Accept': 'application/json',
   'Referer': KZ_REF, 'Origin': 'https://nuviosports.xyz' }, extra||{}); }
@@ -2463,6 +2501,19 @@ async function live(u,P,env,legacy) {
       if (!c.kz) return null;
       // v11.8: playlist kaizu recente -> risposta immediata al player e
       // aggiornamento in sottofondo (uno solo per canale ogni 8s).
+      // v11.10: playlist condivisa (sopravvive agli isolati) -> subito al player
+      if (!(ctxIn && ctxIn.warm)) {
+        const shPl=await kzShGet(c.slug,'pl');
+        if (shPl && shPl.startsWith('#EXTM3U')) {
+          kzStat.shHit++;
+          const lastR=kzRefresh.get(c.slug)||0;
+          if (Date.now()-lastR > KZ_REFRESH_MS) {
+            kzRefresh.set(c.slug,Date.now());
+            try { bg(() => { provs.kaizu({warm:true}).catch(()=>{}); }); } catch (e) {}
+          }
+          return R(shPl,200,HLS_NO_CACHE());
+        }
+      }
       if (!(ctxIn && ctxIn.warm)) {
         const epl=plCache.get(ckOf('kaizu'));
         if (epl && Date.now()-epl.t < KZ_PL_FAST_MS) {
@@ -2477,6 +2528,9 @@ async function live(u,P,env,legacy) {
       }
       const kzSel=kzSelFrom(u);
       const kzEnd=Date.now()+KZ_BUDGET_MS;   // v11.5: budget del provider
+      // v11.10: stesso feed per tutto il minuto (evita i salti di sequenza)
+      let kzPin=null;
+      if (!kzSel.feedN) { try { kzPin=await kzShGet(c.slug,'feed'); } catch (e) {} }
       // v11.5: candidati (feed buono per primo, poi per qualita'), fino a 3
       const cands=[];
       for (let attempt=0; attempt<KZ_MAX_TRIES; attempt++) {
@@ -2504,6 +2558,8 @@ async function live(u,P,env,legacy) {
         }
         if (!cands.some(x=>x.url===pick.url)) cands.push(pick);
       }
+      if (kzPin && /^https?:\/\//.test(kzPin) && !cands.some(x=>x.url===kzPin))
+        cands.unshift({url:kzPin,cc:'IT',quality:'',title:'feed fissato',feedN:0,codec:'h264',pinned:true});
       if (!cands.length) {
         // v11.7: nessun feed scelto (di solito lista giu'). Non lo lasciamo
         // silenzioso: prima si prova l'ultima playlist buona del canale.
@@ -2558,8 +2614,15 @@ async function live(u,P,env,legacy) {
         kzGood.set(c.slug,{url:cd.url,t:Date.now()});   // v11.5: feed buono ricordato
         kzLastPl.set(c.slug,{txt,base:cd.url,t:Date.now()}); // v11.7: playlist buona
         log('kaizu '+c.slug+' feed#'+cd.feedN+' '+cd.cc+' '+(cd.codec||'?')+' '+cd.quality+' OK');
-        return await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',txt,cd.url,
-          Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz'}));
+        const kzResp=await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',txt,cd.url,
+          Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz',
+            forceSegs:KZ_SEGS}));
+        try {
+          const body=await kzResp.clone().text();
+          bg(async()=>{ await kzShPut(c.slug,'pl',body,KZ_SH_PL_TTL);
+            if (!cd.pinned) await kzShPut(c.slug,'feed',cd.url,KZ_SH_FEED_TTL); });
+        } catch (e) {}
+        return kzResp;
       }
       kzStat.failManifest++;
       log('kaizu '+c.slug+' nessun manifest ('+cands.length+' feed provati)');
@@ -3413,7 +3476,7 @@ function debug() {
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
-    'KAIZU: lista='+kzStat.list+' stale='+kzStat.listStale+' listFail='+kzStat.listFail+' plStale='+kzStat.plStale+' manifest='+kzStat.manifest+' fail='+kzStat.failManifest+' pick='+kzStat.pick+' noFeed='+kzStat.noFeed+' plFast='+kzStat.plFast+' feedCache='+kzFeedCache.size+' good='+kzGood.size,
+    'KAIZU: lista='+kzStat.list+' stale='+kzStat.listStale+' listFail='+kzStat.listFail+' plStale='+kzStat.plStale+' manifest='+kzStat.manifest+' fail='+kzStat.failManifest+' pick='+kzStat.pick+' noFeed='+kzStat.noFeed+' plFast='+kzStat.plFast+' feedCache='+kzFeedCache.size+' good='+kzGood.size+' | cache condivisa: hit='+kzStat.shHit+' put='+kzStat.shPut+' err='+kzStat.shErr,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
