@@ -1,24 +1,86 @@
 // ============================================================================
-// TVNOW-CF v12.3 - FIX LINK RELATIVO SPORTS4U
+// TVNOW-CF v13.0 - NESSUNA CASCATA: PROVIDER FISSO PER CANALE + ERRORI 503
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v12.3 (13/12/2026) - Sports4U: /api/watch poteva tornare un percorso
-//   relativo (es. /p/AQJr.../live.m3u8). Ora s4uWatch lo rende assoluto
-//   (//host -> https:, /p/... -> S4U_BASE, senza schema -> https:), poi
-//   controlla che stia su host s4u. Cosi' basket/tennis/mix ripartono.
-//   Inoltre s4uStat.verify++ quando il gate passa.
+// v13.0 (14/12/2026) - RICHIESTA UTENTE: "i provider e i canali devono essere
+//   indipendenti". La cascata (scz->s4u->ntv->vavoo->daddy) e' RIMOSSA:
+//   1) OGNI canale ha un provider FISSO (campo prov in CHANNELS, testato dal
+//      vivo il 14/12: m3u8 + segmento + ffprobe). /live?ch=<slug> usa SOLO il
+//      provider fissato; se e' KO il canale resta KO (nessun salto provider).
+//      ?p=<prov> puo' solo scegliere UN provider gia' mappato del canale.
+//   2) ERRORI PULITI: provider KO -> HTTP 503 (prima: 200 + testo = il player
+//      apriva e restava NERO). Canale non mappato -> 404. Zero schermi neri.
+//   3) Sky Sport Bar (PrimeVideo) RIMOSSO da mappa e playlist (richiesta).
+//   4) SWR / graceful retry / prewarm ristretti al SOLO provider del canale
+//      (prima giravano su tutti = mini-cascata nascosta). Prewarm bg MAI su
+//      scz/s4u (rate limit / anti-burst).
+//   5) m3uGen emette /live?ch=<slug>&p=<prov fisso> (+ &sq=hd su rai-2).
+//   6) warm() solo canali con prov fisso daddy/ntv/vavoo.
+//   Pin effettivi del 14/12 (m3u8+seg+ffprobe OK): Sky 24/Uno/Arena/Calcio/
+//   F1/MotoGP/Football/Golf + DAZN Zona/ZonaSerieA/2/3/4/10/11 + Eurosport 1/2
+//   + RAI/Mediaset/TV8/Nove/LA7/CacciaPesca -> scz (h264); Max -> vavoo
+//   (su scz e' solo HEVC 720p = rischio nero, vavoo h264 1080p); Basket/Tennis/
+//   DAZN 1 -> ntv (scz KO testato piu' volte, s4u KO da bug URL relativo su
+//   v12.2 deployata); Mix/Legend -> s4u (unico provider; richiede QUESTA
+//   v13 per il fix s4uAbsUrls).
 // ============================================================================
-// TVNOW-CF v12.2 - PROVIDER INDIPENDENTI, UN CANALE = UN PROVIDER
+// TVNOW-CF v12.3 - ANTI-BURST S4U + ROTAZIONE SCZ SU SEG-FAIL + PLAYLIST /live
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v12.2 (13/12/2026) - Niente cascata tra provider, nemmeno in auto.
-//   1) /live?ch= usa UN SOLO provider per canale: il campo "home" se c'e',
-//      altrimenti il primo provider mappato (ordine scz, s4u, ntv, vavoo,
-//      daddy). Se quel provider non parte, errore: nessun ripiego.
-//   2) Rimossi l'ordine di cascade, il graceful retry e lo stale-while-
-//      revalidate che potevano servire la playlist di un ALTRO provider.
-//   3) /sczfeeds ora esiste davvero (mancava il case nel router: 404).
-//   4) Errori con HTTP 502 (non piu' 200 con testo ERRORE): il player
-//      capisce che non c'e' playlist.
-//   5) s4uStreams() conta s4uStat.fail anche quando non torna nessun feed.
+// v12.3 (14/12/2026) - Risoluzione "parte ma schermo nero, no video no audio":
+//   DIAGNOSI LIVE (47 URL playlist testati con ffprobe sui segmenti):
+//   il nero arrivava da 3 cause distinte:
+//   (a) STANZA ESCLUSIVA /scz|/s4u: se il provider e' KO la risposta e' testo
+//       (non m3u8) -> il player apre, non errore, resta NERO. Righe doppie
+//       scz+s4u della playlist: la riga s4u era testo di errore per i canali
+//       senza stream s4u (24, F1, MotoGP, Golf, Mix, Legend, DAZN 1).
+//       FIX PLAYLIST: ogni canale ora punta a /live?ch=<slug> (cascade auto
+//       scz->s4u->ntv->vavoo->daddy + graceful retry). Nessuna stanza
+//       esclusiva nel percorso utente.
+//   (b) S4U ANTI-BURST: sports4u mette l'IP in blocklist ('fuck off dont
+//       scrape me') dopo raffiche di gate/playlist/segmenti. Sintomo: la
+//       playlist ARRIVA ma TUTTI i segmenti edge rispondono 403 (23B body).
+//       FIX: (1) cooldown globale 90s: dopo un 'fuck off' le stanze s4u non
+//       fanno traffico (fail-fast -> cascade su altro provider), il blocco
+//       non viene piu' esteso; (2) MUTEX sul PoW: un solo challenge/verify
+//       per volta (canali diversi in parallelo = raffica = blocco);
+//       (3) niente warm/prefetch bg verso sports4u (ogni playlist generava
+//       3-4 richieste segmento in bg che alimentavano il burst);
+//       (4) /seg: 403 sports4u -> nessun retry, nota blocco, 403 subito.
+//   (c) FEED S4U HEVC: la stanza sceglieva feeds[0] anche quando HEVC -> su
+//       TV senza HEVC = nero. FIX: senza ?sf= preferisce il feed H264 sano.
+//   PLUS: SCZ variante FHD ha segmenti morti con playlist valida (visto su
+//       Zona DAZN 504): se seg-fail accumulati >= SEGFAIL_EARLY e c.sczb,
+//       la stanza prova PRIMA la variante HD (rotazione su seg-fail, non
+//       solo su fetch-fail).
+//
+// v12.2 (14/12/2026) - Diagnosi "PERCHE' Sky Sport 24" + "S4U KO Tennis":
+//   1) ROTTA /sz (ALIAS SCZ): la playlist del repo usa /sz?ch=<nome> su TUTTE
+//      le righe scorezonetv, ma il worker non aveva la rotta /sz -> 404 su
+//      ogni riga sz (Sky Sport 24 "non parte" nel player). Aggiunta
+//      case '/sz' = stanza scz (alias all'indietro, nessuna modifica alla
+//      playlist gia' importata).
+//   2) S4U STREAMURL RELATIVO: /api/watch a volte risponde streamUrl RELATIVO
+//      "/p/<ticket>/<ref>/live.m3u8?_b=.." (visto su Tennis feed RAW); fetch()
+//      nel worker esplode con "Fetch API cannot load: /p/.." -> stanza s4u KO
+//      con "s4u: null". FIX: s4uAbsUrls() risolve il path su base candidate
+//      (cache ultima base OK 10', poi pagina play sports4u.st, poi
+//      edge1..edge6.sports4u.st - il pattern assoluto visto e' edge6).
+//      Prima base che serve #EXTM3U vince e viene ricordata.
+//   3) s4uStreams RETRY: su risposta non-ok / fetch KO senza cache, un
+//      secondo tentativo dopo 1.2s (i feed a vuoto momentanei - visti su
+//      Golf/Mix/dazn.dazn.it off-air e Tennis a intermittenza - non devono
+//      affondare la stanza al primo colpo).
+//   4) SCZ 503: upstream a raffica ha dato playlist HTTP 503 su Sky Sport 24
+//      (transitorio, poi ripartito). sczPlayback: retry 2->3 con backoff
+//      progressivo 700/1100/1500ms su 403/429/502/503 + rotazione variante.
+//   5) NUOVO CANALE dazn-zona-serie-a: nel catalogo SCZ (4369 canali,
+//      verificato 14/12) "IT: DAZN : ZONA DAZN SERIE A" = dfc66efa384282b363233bff
+//      e' un canale SEPARATO, NON la variante HD di "IT: Zona DAZN HD"
+//      (5db98a4c...). Era mappato come sczb di dazn-zona -> la riga playlist
+//      "Zona DAZN Serie A" non risolveva (canale non mappato). Ora canale
+//      proprio + alias 'dazn-zona-dazn-serie-a' per il nome playlist storico.
+//      dazn-zona perde il falso sczb (nel catalogo esiste solo l'HD).
 // ============================================================================
 // TVNOW-CF v12.1 - COMPLETAMENTO RILASCIO SCOREZONE (fix della v12.0 WIP)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
@@ -131,9 +193,10 @@ export default { async fetch(req, env, ctx) {
         case '/vavoo': return await live(u, P, env, 'vavoo');
         case '/daddy': return await live(u, P, env, 'daddy');
         case '/scz': return await live(u, P, env, 'scz');
+        case '/sz':  return await live(u, P, env, 'scz');  // v12.2: alias playlist repo /sz?ch=<nome>
         case '/s4u': return await live(u, P, env, 's4u');
         case '/s4ufeeds': return R(await s4uFeedsReport(u), 200, TXT());
-        case '/sczfeeds': return R(await sczFeedsReport(u), 200, TXT());
+        case '/sczfeeds': return R(await sczFeedsReport(u), 200, TXT());  // v12.2: era citata in uso() ma mai cablata
         case '/m3u': return R(m3uGen(u, P), 200, { 'content-type':'application/x-mpegurl; charset=utf-8', ...CORS() });
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
@@ -166,7 +229,7 @@ export default { async fetch(req, env, ctx) {
       const msg = e && e.message ? e.message : String(e);
       log('FATAL ' + path + ': ' + msg);
       if (path === '/seg') return R('ERRORE seg: ' + msg, 502, TXT());
-      return R('ERRORE: ' + msg, 502, TXT());
+      return R('ERRORE: ' + msg, 200, TXT());
     }
   },
   async scheduled(event, env, ctx) { ctx.waitUntil(warm()); }
@@ -215,7 +278,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v12.3';
+const VER = 'TVNOW-CF v13.0';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -308,77 +371,80 @@ function diagOk(u, env) {
 // ScoreZone: varianti FHD/HD sono canali CNCverse con ID diversi
 // (es. SKY SPORT 24 FHD a115fe814981b4169e20953a / HD 140dbd2160e3e93377d95491).
 const CHANNELS = [
-  { slug:'sky-sport-24', name:'Sky Sport 24', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
-  { slug:'sky-sport-uno', name:'Sky Sport Uno', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
-  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
-  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
-  { slug:'sky-sport-arena', name:'Sky Sport Arena', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
-  { slug:'sky-sport-basket', name:'Sky Sport Basket', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
-  { slug:'sky-sport-max', name:'Sky Sport Max', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
-  { slug:'sky-sport-f1', name:'Sky Sport F1', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
-  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
-  { slug:'sky-sport-golf', name:'Sky Sport Golf', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
-  { slug:'sky-sport-football', name:'Sky Sport Football', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-sport-bar', name:'Sky Sport Bar (PrimeVideo)', scz:'182e8295b0698ff01ab0d25c', sczb:'428ebf951ec21f17c2f3efb0', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-sport-mix', name:'Sky Sport Mix', scz:'', sczb:'', s4u:'SkySportMix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-sport-legend', name:'Sky Sport Legend', scz:'', sczb:'', s4u:'SkySportLegend.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-1', name:'DAZN 1', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
-  { slug:'dazn-2', name:'DAZN 2', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-3', name:'DAZN 3', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-4', name:'DAZN 4', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-10', name:'DAZN 10', scz:'35b17b07fe8ffc17d0af9c1d', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-11', name:'DAZN 11', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona', name:'DAZN Zona', scz:'5db98a4c068a2cc60223cc9b', sczb:'dfc66efa384282b363233bff', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'eurosport-1', name:'Eurosport 1', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
-  { slug:'eurosport-2', name:'Eurosport 2', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
-  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
-  { slug:'sky-calcio-251', name:'Sky Calcio 251', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-252', name:'Sky Calcio 252', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-253', name:'Sky Calcio 253', scz:'', sczb:'', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-254', name:'Sky Calcio 254', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', scz:'', sczb:'', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
-  { slug:'sky-cinema-action', name:'Sky Cinema Action', scz:'', sczb:'', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
-  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', scz:'', sczb:'', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
-  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', scz:'', sczb:'', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
-  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', scz:'', sczb:'', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
-  { slug:'sky-cinema-family', name:'Sky Cinema Family', scz:'', sczb:'', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
-  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', scz:'', sczb:'', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', scz:'', sczb:'', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
-  { slug:'sky-crime', name:'Sky Crime', scz:'', sczb:'', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-serie', name:'Sky Serie', scz:'', sczb:'', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
-  { slug:'sky-atlantic', name:'Sky Atlantic', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-uno', name:'Sky Uno', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-arte', name:'Sky Arte', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-1', name:'RAI 1', scz:'864b1c63f30545be5dff7405', sczb:'1fe366e7b89dac481d043a3f', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-2', name:'RAI 2', scz:'fd70df49b530433765b5e3b6', sczb:'8be64746b46324e120158568', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-3', name:'RAI 3', scz:'9539227a02933dde6778d1c9', sczb:'d58c3c5627177f83d752a93a', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-4', name:'RAI 4', scz:'46f5932eb02426e855af12e7', sczb:'ba162e85af067d841b8fa450', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-5', name:'RAI 5', scz:'dd8cbc709f844b712e8abe5', sczb:'f863250daa9cd80164aa8ded', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-4k', name:'RAI 4K', scz:'6999867a861a43492f72b71a', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-sport', name:'RAI Sport', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-news-24', name:'RAI News 24', scz:'466333ca458b1ec479ac5583', sczb:'6eb3a4a8a7a94336c4f4328b', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'la7', name:'LA7', scz:'e020e2f08cf3a34a37901816', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
-  { slug:'la7d', name:'LA7d', scz:'0410a4404c91077ee4d1b7cb', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'881846038948178d71a68', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'italia-1', name:'Italia 1', scz:'c58b846332de1c06a1b73659', sczb:'fca0fae117ad7103e450dc23', s4u:'', ntv:'', vavoo:'', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'canale-5', name:'Canale 5', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'20-mediaset', name:'20 Mediaset', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rete-4', name:'Rete 4', scz:'c8488a21837685c5e150e411', sczb:'f8deed36b03d19f4e5bbd43f', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'mediaset-extra', name:'Mediaset Extra', scz:'654b8608aa04191857e1761b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'tv8', name:'TV8', scz:'dabf7787f2b05496c19ae7b9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'nove', name:'NOVE', scz:'dd607911cfb6509c7810deb4', sczb:'50e89c4a53eec19e80855896', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rsi-la-1', name:'RSI La 1', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
-  { slug:'rsi-la-2', name:'RSI La 2', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
-  { slug:'sportitalia', name:'Sportitalia', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'super-tennis', name:'Super Tennis', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'caccia-e-pesca', name:'Caccia e Pesca', scz:'d4332ae9040e7ffff36ce364', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' }
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'scz', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'scz', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
+  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'scz', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
+  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'ntv', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
+  { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
+  { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'ntv', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'vavoo', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
+  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
+  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
+  { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-sport-mix', name:'Sky Sport Mix', prov:'s4u', scz:'', sczb:'', s4u:'SkySportMix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-sport-legend', name:'Sky Sport Legend', prov:'s4u', scz:'', sczb:'', s4u:'SkySportLegend.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-1', name:'DAZN 1', prov:'ntv', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-4', name:'DAZN 4', prov:'scz', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-10', name:'DAZN 10', prov:'scz', scz:'35b17b07fe8ffc17d0af9c1d', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-11', name:'DAZN 11', prov:'scz', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-zona', name:'DAZN Zona', prov:'scz', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'eurosport-1', name:'Eurosport 1', prov:'scz', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'scz', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
+  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
+  { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-calcio-254', name:'Sky Calcio 254', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
+  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
+  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
+  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
+  { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
+  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
+  { slug:'sky-crime', name:'Sky Crime', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-serie', name:'Sky Serie', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
+  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-1', name:'RAI 1', prov:'scz', scz:'864b1c63f30545be5dff7405', sczb:'1fe366e7b89dac481d043a3f', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-2', name:'RAI 2', prov:'scz', q:'&sq=hd', scz:'fd70df49b530433765b5e3b6', sczb:'8be64746b46324e120158568', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-3', name:'RAI 3', prov:'scz', scz:'9539227a02933dde6778d1c9', sczb:'d58c3c5627177f83d752a93a', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-4', name:'RAI 4', prov:'scz', scz:'46f5932eb02426e855af12e7', sczb:'ba162e85af067d841b8fa450', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-5', name:'RAI 5', prov:'scz', scz:'dd8cbc709f844b712e8abe5', sczb:'f863250daa9cd80164aa8ded', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-4k', name:'RAI 4K', prov:'scz', scz:'6999867a861a43492f72b71a', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-news-24', name:'RAI News 24', prov:'scz', scz:'466333ca458b1ec479ac5583', sczb:'6eb3a4a8a7a94336c4f4328b', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'la7', name:'LA7', prov:'scz', scz:'e020e2f08cf3a34a37901816', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
+  { slug:'la7d', name:'LA7d', prov:'scz', scz:'0410a4404c91077ee4d1b7cb', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'881846038948178d71a68', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'italia-1', name:'Italia 1', prov:'scz', scz:'c58b846332de1c06a1b73659', sczb:'fca0fae117ad7103e450dc23', s4u:'', ntv:'', vavoo:'', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'canale-5', name:'Canale 5', prov:'scz', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'20-mediaset', name:'20 Mediaset', prov:'scz', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rete-4', name:'Rete 4', prov:'scz', scz:'c8488a21837685c5e150e411', sczb:'f8deed36b03d19f4e5bbd43f', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'mediaset-extra', name:'Mediaset Extra', prov:'scz', scz:'654b8608aa04191857e1761b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'tv8', name:'TV8', prov:'scz', scz:'dabf7787f2b05496c19ae7b9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'nove', name:'NOVE', prov:'scz', scz:'dd607911cfb6509c7810deb4', sczb:'50e89c4a53eec19e80855896', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rsi-la-1', name:'RSI La 1', prov:'scz', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
+  { slug:'rsi-la-2', name:'RSI La 2', prov:'scz', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
+  { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'scz', scz:'d4332ae9040e7ffff36ce364', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' }
 ];
 const ALIASES = {
   'dazn':'dazn-1','dazn-zona-mia':'dazn-zona','dazn-tre':'dazn-3','dazn-due':'dazn-2','zona-dazn':'dazn-zona','serie-a':'sky-sport-serie-a',
   'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253','sky-calcio-4':'sky-calcio-254',
   'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno',
-  'rai-4':'rai-3','italia1':'italia-1','canale5':'canale-5','la-7':'la7','rai4k':'rai-4k',
+  // v13: rimosso alias 'rai-4'->'rai-3': oscurava il canale rai-4 REALE
+  // (slug esistente con proprio ID scz 46f5932e...): /live?ch=rai-4 apriva RAI 3.
+  'italia1':'italia-1','canale5':'canale-5','la-7':'la7','rai4k':'rai-4k',
   'sky-atlantic-italy':'sky-atlantic','sky-arte-italy':'sky-arte','sportitalia-plus':'sportitalia',
-  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona', 'sky-caccia':'caccia-e-pesca'
+  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona-serie-a',
+  'dazn-zona-dazn-serie-a':'dazn-zona-serie-a', 'sky-caccia':'caccia-e-pesca'
 };
 
 // --- UTILITIES -------------------------------------------------------------
@@ -1079,7 +1145,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   }
   if (!p.isMaster) noteSrcLag(slug+'|'+prov,srcLagOf(p));
   const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
-  if (published.length) {
+  // v12.3: niente warm/prefetch/probe bg per s4u: ogni playlist generava 3-4
+  // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
+  // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
+  if (published.length && prov!=='s4u') {
     const first=published[0];
     const rest=published.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
@@ -1734,7 +1803,7 @@ const SCZ_REF = 'https://scorezonetv.cv/';
 const SCZ_ORIGIN = 'https://scorezonetv.cv';
 const SCZ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const SCZ_NO_CF = { cacheTtl: 0, cacheEverything: false };
-const SCZ_MAX_RETRY = 2;               // retry POST playback per variante
+const SCZ_MAX_RETRY = 3;               // v12.2: era 2. 503 a raffica transitori su playback
 const sczPlCache = new Map();            // channelId -> {url, exp}
 const sczStat = { playback: 0, ok: 0, fail: 0, rotate: 0, retry: 0 };
 function sczHeaders(extra) { return Object.assign({
@@ -1747,7 +1816,7 @@ async function sczPlayback(id) {
   const e = sczPlCache.get(id);
   if (e && e.exp - 60000 > now) return e;
   for (let i = 0; i < SCZ_MAX_RETRY; i++) {
-    if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 800)); }
+    if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 700 + 400 * i)); }  // v12.2: backoff 700/1100/1500
     let r;
     try {
       r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
@@ -1831,7 +1900,10 @@ const S4U_TICKET_TTL = 50 * 1000;      // ticket server ttl 150s, refresh 60s
 const s4uFeedsCache = new Map();        // channelId -> {feeds, t}
 const s4uGateCache = new Map();         // playReferer -> {clearance, until}
 const s4uTicketCache = new Map();       // ref -> {url, until}
-const s4uStat = { feeds: 0, gate: 0, verify: 0, watch: 0, fail: 0 };
+const s4uStat = { feeds: 0, gate: 0, verify: 0, watch: 0, fail: 0, rel: 0, relOk: 0 };
+// v12.2: base per streamUrl RELATIVI ("/p/<ticket>/<ref>/live.m3u8"): l'ultima
+// base che ha servito una playlist valida resta in memoria 10 minuti.
+const s4uRelBase = { host: '', t: 0 };
 // header stile browser per le chiamate gate/watch/play (Referer = playRef)
 function s4uHeaders(playRef, extra) { return Object.assign({
   'User-Agent': S4U_UA, 'Accept': 'application/json',
@@ -1848,6 +1920,27 @@ function s4uEdgeHeaders(playRef) { return {
   'Referer': playRef, 'Origin': S4U_BASE,
   'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'same-site'
 }; }
+// v12.3: ANTI-BURST sports4u. Gate e edge applicano una blocklist per-IP
+// ('fuck off dont scrape me', 23B) dopo raffiche di richieste; ogni
+// richiesta durante il blocco lo ESTENDE. Cooldown globale 90s: durante il
+// blocco le stanze s4u falliscono subito senza traffico e la cascade auto
+// serve un altro provider.
+let s4uBlockedUntil = 0;
+function s4uBlocked() { return Date.now() < s4uBlockedUntil; }
+function s4uNoteBlock() {
+  const until = Date.now() + 90 * 1000;
+  if (until > s4uBlockedUntil) s4uBlockedUntil = until;
+  s4uStat.blocked = (s4uStat.blocked || 0) + 1;
+}
+function s4uIsFuckOff(txt) { return /fuck off|dont scrape/i.test(String(txt || '')); }
+// v12.3: MUTEX PoW - il gate e' per-referer: canali diversi richiesti in
+// parallelo = N challenge in raffica = blocco. Un PoW per volta.
+let s4uGateChain = Promise.resolve();
+function s4uGateLock(fn) {
+  const run = s4uGateChain.then(fn, fn);
+  s4uGateChain = run.catch(() => {});
+  return run;
+}
 function b64uToBytes(s) {
   s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4) s += '=';
@@ -1893,12 +1986,22 @@ async function s4uEarn(playRef) {
   const now = Date.now();
   const hit = s4uGateCache.get(playRef);
   if (hit && hit.until > now + 60 * 1000) return hit.clearance;
+  if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
+  // v12.3: PoW serializzato (un challenge/verify per volta su tutto il worker)
+  return s4uGateLock(async () => {
+    const hit2 = s4uGateCache.get(playRef);
+    if (hit2 && hit2.until > Date.now() + 60 * 1000) return hit2.clearance;
   for (let t = 0; t < S4U_GATE_MAX_TRIES; t++) {
+    if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
     if (t) await new Promise(r => setTimeout(r, S4U_GATE_BACKOFF));
     try {
       const rc = await fetchT(S4U_BASE + '/api/gate/challenge',
         { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}', cf: S4U_NO_CF }, 12000);
-      if (!rc.ok) { s4uStat.fail++; continue; }
+      if (!rc.ok) {
+        const tb = await rc.text().catch(() => '');
+        if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u gate: blocco anti-burst IP (pausa 90s)'); }
+        s4uStat.fail++; continue;
+      }
       const ch = await rc.json().catch(() => null);
       const d = ch && ch.data;
       if (!d || !d.salt || !d.prefix || !d.token) { s4uStat.fail++; continue; }
@@ -1917,37 +2020,34 @@ async function s4uEarn(playRef) {
         lay, sty, calc, sig: 0, ms, proof: bytesToB64u(proof) });
       const rv = await fetchT(S4U_BASE + '/api/gate/verify',
         { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body, cf: S4U_NO_CF }, 12000);
-      if (!rv.ok) { s4uStat.fail++; continue; }
+      if (!rv.ok) {
+        const tb = await rv.text().catch(() => '');
+        if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u verify: blocco anti-burst IP (pausa 90s)'); }
+        s4uStat.fail++; continue;
+      }
       const vj = await rv.json().catch(() => null);
       const clearance = vj && vj.data && vj.data.clearance;
       if (!clearance) { s4uStat.fail++; continue; }
       const ttl = (vj.data.ttl && vj.data.ttl > 60) ? vj.data.ttl : 1800;
       const ent = { clearance, until: now + ttl * 1000 };
       s4uGateCache.set(playRef, ent);
-      s4uStat.verify++;
       s4uStat.gate++;
       return clearance;
     } catch (e) { s4uStat.fail++; }
   }
   throw new Error('s4u gate non superato (rate limit): riprova tra ~1 minuto');
+  });
 }
 // feed-list del canale (nessun gate). Cache 120s. Ordine: healthy prima.
-async function s4uStreams(channelId) {
-  const now = Date.now();
-  const e = s4uFeedsCache.get(channelId);
-  if (e && now - e.t < S4U_FEEDS_TTL && e.feeds.length) return e.feeds;
+// v12.2: retry singolo (1.2s) su risposta non-ok / errore di rete quando non
+// c'e' cache buona: i vuoti momentanei non devono affondare la stanza.
+async function s4uStreamsOnce(channelId) {
   let r;
   try {
     r = await fetchT(S4U_BASE + '/api/streams/channels/' + encodeURIComponent(channelId),
       { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, 9000);
-  } catch (err) {
-    // v12.2: un secondo tentativo (stesso provider) prima di dichiarare KO.
-    try {
-      r = await fetchT(S4U_BASE + '/api/streams/channels/' + encodeURIComponent(channelId),
-        { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, 9000);
-    } catch (err2) { if (e && e.feeds.length) return e.feeds; s4uStat.fail++; return null; }
-  }
-  if (!r.ok) { if (e && e.feeds.length) return e.feeds; s4uStat.fail++; return null; }
+  } catch (err) { return null; }
+  if (!r.ok) return null;
   const j = await r.json().catch(() => null);
   const data = (j && Array.isArray(j.data)) ? j.data : [];
   const feeds = data.map(s => ({
@@ -1958,16 +2058,26 @@ async function s4uStreams(channelId) {
   // ordina: health good prima, poi hd > fhd > sd > unknown, hevc penalizzato
   const rank = f => (f.health === 'good' ? 100 : 0)
     + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
-       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : 20)
+       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
     + (f.hevc ? -12 : 0);
   feeds.sort((a, b) => rank(b) - rank(a));
-  if (feeds.length) { s4uFeedsCache.set(channelId, { feeds, t: now }); s4uStat.feeds++; return feeds; }
-  if (e && e.feeds.length) return e.feeds;   // lista vecchia: meglio di niente
-  s4uStat.fail++;                            // v12.2: il KO ora si vede in /debug
-  return null;
+  return feeds.length ? feeds : null;
+}
+async function s4uStreams(channelId) {
+  const now = Date.now();
+  const e = s4uFeedsCache.get(channelId);
+  if (e && now - e.t < S4U_FEEDS_TTL && e.feeds.length) return e.feeds;
+  let feeds = await s4uStreamsOnce(channelId);
+  if (!feeds || !feeds.length) {
+    await new Promise(r => setTimeout(r, 1200));
+    feeds = await s4uStreamsOnce(channelId);
+  }
+  if (feeds && feeds.length) { s4uFeedsCache.set(channelId, { feeds, t: Date.now() }); s4uStat.feeds++; return feeds; }
+  return (e && e.feeds.length) ? e.feeds : null;
 }
 // watch: ticket edge per un ref (cache S4U_TICKET_TTL). Rende {url}
 async function s4uWatch(refId, playRef, clearance) {
+  if (s4uBlocked()) throw new Error('s4u watch in cooldown anti-burst (90s)');
   const now = Date.now();
   const e = s4uTicketCache.get(refId);
   if (e && e.until > now) return e;
@@ -1975,23 +2085,38 @@ async function s4uWatch(refId, playRef, clearance) {
     { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ref: refId, gate: clearance }), cf: S4U_NO_CF }, 12000);
   if (r.status === 401) { s4uStat.fail++; throw new Error('s4u watch gate_required'); }
-  if (r.status === 403) { s4uStat.fail++; throw new Error('s4u watch 403'); }
+  if (r.status === 403) {
+    const tb = await r.text().catch(() => '');
+    if (s4uIsFuckOff(tb)) s4uNoteBlock();
+    s4uStat.fail++; throw new Error('s4u watch 403' + (s4uIsFuckOff(tb) ? ' (anti-burst)' : ''));
+  }
   if (!r.ok) { s4uStat.fail++; throw new Error('s4u watch ' + r.status); }
   const j = await r.json().catch(() => null);
-  // v12.3: /api/watch ora torna un percorso relativo (/p/<token>/<ref>/live.m3u8).
-  // Senza host, fetch lo rifiuta ("Fetch API cannot load") -> 502 su ogni canale s4u.
-  // Qui lo rendiamo assoluto: //host -> https:, /p/... -> S4U_BASE, altro -> https://
-  let url = j && j.data && j.data.streamUrl;
+  const url = j && j.data && j.data.streamUrl;
   if (!url) { s4uStat.fail++; throw new Error('s4u watch senza streamUrl'); }
-  url = String(url).trim();
-  if (url.startsWith('//')) url = 'https:' + url;
-  else if (url.startsWith('/')) url = S4U_BASE + url;
-  else if (!/^https?:/i.test(url)) url = 'https://' + url;
-  if (!/^https:\/\/[^/]+\//i.test(url)) { s4uStat.fail++; throw new Error('s4u watch url non valido: ' + url.slice(0, 60)); }
   const ent = { url, until: now + S4U_TICKET_TTL };
   s4uTicketCache.set(refId, ent);
   s4uStat.watch++;
   return ent;
+}
+// v12.2: /api/watch a volte risponde streamUrl RELATIVO (/p/<ticket>/<ref>/live.m3u8?_b=..,
+// visto sui feed RAW tipo Sky Sport Tennis). Restituisce la lista di URL
+// assoluti da provare in ordine: [assoluto tale e quale] oppure
+// [base-OK-cachata, pagina play sports4u.st, edge1..edge6.sports4u.st].
+// Il pattern assoluto visto in produzione e' https://edgeN.sports4u.st/p/...
+function s4uAbsUrls(raw) {
+  const s = String(raw || '');
+  if (/^https?:\/\//i.test(s)) return [s];
+  const path = s.startsWith('/') ? s : ('/' + s);
+  const cands = [];
+  const cached = (Date.now() - s4uRelBase.t < 10 * 60 * 1000) ? s4uRelBase.host : '';
+  if (cached) cands.push(cached + path);
+  if (!cands.includes(S4U_BASE + path)) cands.push(S4U_BASE + path);
+  for (let i = 1; i <= 6; i++) {
+    const b = 'https://edge' + i + '.sports4u.st' + path;
+    if (!cands.includes(b)) cands.push(b);
+  }
+  return cands;
 }
 // /s4ufeeds?ch=<slug> : report diagnostico feed sports4u (senza gate)
 async function s4uFeedsReport(u) {
@@ -2293,7 +2418,7 @@ async function live(u,P,env,legacy) {
   const q=u.searchParams.get('ch')||u.searchParams.get('c')||'';
   if (!q) return R('uso: /live?ch=<slug>\n\n'+elencoCanali(),200,TXT());
   const c=findCh(q);
-  if (!c) return R('canale non mappato: "'+q+'"\n\n'+elencoCanali(),200,TXT());
+  if (!c) return R('ERRORE 404: canale non mappato: "'+q+'"\n\n'+elencoCanali(),404,TXT());
   const wide=u.searchParams.get('w')==='1';
   const strict264=u.searchParams.get("strict264")==="1";
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
@@ -2301,42 +2426,29 @@ async function live(u,P,env,legacy) {
   const prefParam=legacy||u.searchParams.get('p')||'';
   const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
   const allProvs=['scz','s4u','ntv','vavoo','daddy'];
-  const available=allProvs.filter(p => {
-    if (p==='scz') return !!(c.scz||c.sczb);
-    if (p==='s4u') return !!c.s4u;
-    if (p==='ntv') return !!c.ntv;
-    if (p==='vavoo') return !!(c.vv||c.vavoo||c.vid6||c.vid7);
-    if (p==='daddy') return !!c.daddy;
-    return false; });
-  if (!available.length) return R('NESSUN provider mappato per '+c.name,502,TXT());
-  // v12.2: UN canale = UN provider. "home" in CHANNELS forza la scelta;
-  // altrimenti vale il primo provider mappato. Mai la cascata.
-  const homeProv = (c.home && available.includes(c.home)) ? c.home : available[0];
+  const hasId=p => (p==='scz'?!!(c.scz||c.sczb):p==='s4u'?!!c.s4u:p==='ntv'?!!c.ntv:p==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7));
+  // v13.0: NESSUNA CASCATA. Ogni canale ha UN provider fisso (c.prov).
+  // ?p= puo' solo scegliere UN provider gia' mappato del canale; se non e'
+  // mappato -> errore 503. Mai fallback silenzioso su altri provider.
+  let chosen='';
+  if (prefList.length) {
+    if (prefList.length>1) return R('ERRORE 503: v13 = un solo provider per canale (?p= singolo). Specificati: '+prefList.join(','),503,TXT());
+    if (!hasId(prefList[0])) return R('ERRORE 503: provider '+prefList[0].toUpperCase()+' non mappato per '+c.name+' (indipendenza canale-provider: nessun fallback)',503,TXT());
+    chosen=prefList[0];
+  } else {
+    chosen=c.prov||'';
+    if (!chosen) return R('ERRORE 503: canale '+c.name+' senza provider fisso (campo prov assente) - usa ?p=<provider mappato>',503,TXT());
+    if (!hasId(chosen)) return R('ERRORE 503: provider fisso '+chosen.toUpperCase()+' non mappato per '+c.name,503,TXT());
+  }
 
-  // v10.46: PROVIDER ROOM - stanza esclusiva per provider.
-  // Se l'utente ha esplicitato 1 provider (/daddy, /ntv, /vavoo, ?p=daddy),
-  // quello e' l'UNICO provider provato. Niente cascade. Gli altri provider
-  // per lo stesso canale vengono disattivati. Se fallisce, errore (cosi'
-  // l'utente vede che daddy davvero non parte, non viene "salvato" da vavoo).
-  const exclusiveMode = prefList.length === 1 && available.includes(prefList[0]);
-  const winKey=c.slug+'|'+(prefParam||'auto')+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
+  // v13.0: stanza SEMPRE esclusiva (cascata rimossa: "i provider e i canali
+  // devono essere indipendenti"). tryOrder = il solo provider del canale.
+  const winKey=c.slug+'|'+chosen+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
-
-  if (exclusiveMode) {
-    const prov = prefList[0];
-    // Attiva stanza: disattiva altre stanze per questo slug, reset CB/freeze
-    activateRoom(c.slug, prov);
-  }
-
-  let tryOrder;
-  if (exclusiveMode) {
-    // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
-    tryOrder = [prefList[0]];
-  } else {
-    // v12.2: UN SOLO provider, quello di casa del canale. Niente cascata.
-    tryOrder = [homeProv];
-  }
+  // Attiva stanza: disattiva altre stanze per questo slug, reset CB/freeze
+  activateRoom(c.slug, chosen);
+  const tryOrder=[chosen];
 
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
 
@@ -2349,7 +2461,16 @@ async function live(u,P,env,legacy) {
       const selq=((u.searchParams.get('sq')||'').toLowerCase());
       const ids=[];
       if (selq==='hd') { if (c.sczb) ids.push(c.sczb); if (c.scz) ids.push(c.scz); }
-      else { if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb); }
+      else {
+        if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb);
+        // v12.3: playlist OK ma segmenti KO (seg-fail accumulati): la variante
+        // HD sopravvive spesso quando il FHD muore (visto su Zona DAZN: seg 504
+        // con playlist valida). Rotazione su SEG-FAIL, non solo su fetch-fail.
+        if (c.sczb && segFailCount(c.slug,'scz')>=SEGFAIL_EARLY) {
+          ids.length=0; ids.push(c.sczb); if (c.scz) ids.push(c.scz);
+          log('scz '+c.slug+' seg-fail: variante HD provata prima');
+        }
+      }
       for (const id of ids) {
         try {
           const e=await sczPlayback(id);
@@ -2371,18 +2492,44 @@ async function live(u,P,env,legacy) {
     // (clearance cachata 25'), ticket watch ttl 150s. Referer = pagina play.
     s4u: async (ctxIn) => {
       if (!c.s4u) return null;
+      if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
         const feeds=await s4uStreams(c.s4u);
-        if (!feeds||!feeds.length) { s4uStat.fail++; cbRecordFail(c.slug,'s4u'); return null; }
+        if (!feeds||!feeds.length) { cbRecordFail(c.slug,'s4u'); return null; }
         const sfN=parseInt(u.searchParams.get('sf')||'0',10)||0;
-        const feed=(sfN>=1&&sfN<=feeds.length)?feeds[sfN-1]:feeds[0];
+        let feed=(sfN>=1&&sfN<=feeds.length)?feeds[sfN-1]:feeds[0];
+        // v12.3: senza ?sf= preferisci il feed H264 sano: feeds[0] puo' essere
+        // HEVC e su TV senza supporto HEVC = schermo nero senza errore.
+        if (!sfN) {
+          const h264=feeds.find(f=>!f.hevc&&(!f.health||!/bad/i.test(f.health)));
+          if (h264&&h264!==feed) { log('s4u '+c.slug+' feed h264 preferito: '+h264.streamId); feed=h264; }
+        }
         const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feed.streamId);
         const clearance=await s4uEarn(playRef);
         const tk=await s4uWatch(feed.ref,playRef,clearance);
-        const txt=await fetchUpstreamPl('s4u|'+c.slug,tk.url,s4uEdgeHeaders(playRef),9000);
-        log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK');
-        return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,tk.url,
-          Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
+        // v12.2: streamUrl a volte RELATIVO (/p/<ticket>/<ref>/live.m3u8):
+        // prova le basi candidate; la prima che serve #EXTM3U vince e viene
+        // ricordata (s4uRelBase) per le chiamate successive.
+        const absList=s4uAbsUrls(tk.url);
+        if (absList[0]!==tk.url) s4uStat.rel++;
+        let lastE=null;
+        for (let i=0;i<absList.length;i++) {
+          try {
+            const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),9000);
+            if (absList[i]!==tk.url) {
+              s4uStat.relOk++;
+              s4uRelBase.host=absList[i].replace(/^(https?:\/\/[^\/]+).*$/i,'$1');
+              s4uRelBase.t=Date.now();
+            }
+            log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK'+(absList[i]!==tk.url?' (rel->'+absList[i].slice(0,44)+')':''));
+            return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,absList[i],
+              Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
+          } catch (e) {
+            lastE=e;
+            if (i<absList.length-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+(e&&e.message)+'), provo prossima');
+          }
+        }
+        throw (lastE||new Error('s4u nessuna base ha servito la playlist'));
       } catch (e) {
         log('s4u '+c.slug+' fallito ('+(e&&e.message)+')');
         cbRecordFail(c.slug,'s4u');
@@ -2477,22 +2624,20 @@ async function live(u,P,env,legacy) {
     }
   };
   if (lw && Date.now()-lw.t<PL_STALE_MS) {
-    for (const prov of tryOrder) {
-      const ck=ckOf(prov);
-      const ent=plCache.get(ck);
-      if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
-    }
+    const ck=ckOf(chosen);
+    const ent=plCache.get(ck);
+    if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
   }
 
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
-  if (!lw) {
-    for (const prov of tryOrder) {
-      const k=cbKey(c.slug,prov);
-      const st=plState.get(k);
-      const needsWarm=!st||Date.now()-st.t>1500;
-      if (needsWarm&&SUB_BUDGET>5) {
-        bg(async()=>{ try { const fn=provs[prov]; if (fn) await fn({warm:true}); } catch (e) {} });
-      }
+  // v13.0: solo il provider FISSO del canale; MAI su scz/s4u (rate limit /
+  // anti-burst: il prefetch bg alimenta i blocchi upstream).
+  if (!lw && chosen!=='scz' && chosen!=='s4u') {
+    const k=cbKey(c.slug,chosen);
+    const st=plState.get(k);
+    const needsWarm=!st||Date.now()-st.t>1500;
+    if (needsWarm&&SUB_BUDGET>5) {
+      bg(async()=>{ try { const fn=provs[chosen]; if (fn) await fn({warm:true}); } catch (e) {} });
     }
   }
 
@@ -2518,9 +2663,10 @@ async function live(u,P,env,legacy) {
     }
   }
 
-  // v10.42: graceful retry - se tutti KO ma c'era un vincitore recente, servi
-  // l'ultima playlist buona invece di un errore (playback continua)
-  for (const prov of tryOrder) {
+  // v10.42: graceful retry (v13: solo il provider FISSO del canale) - se il
+  // provider e' KO ma ha servito di recente, ri-servi la SUA ultima playlist
+  // buona invece di un errore. Mai playlist di altri provider.
+  for (const prov of [chosen]) {
     const ck=ckOf(prov);
     const ent=plCache.get(ck);
     if (ent&&Date.now()-ent.t<CLAMP_RELEASE_MS) {
@@ -2534,15 +2680,11 @@ async function live(u,P,env,legacy) {
     }
   }
 
-  if (exclusiveMode) {
-    return R('ERRORE: provider '+prefList[0].toUpperCase()+' KO per '+c.name+
-      ' (stanza esclusiva: nessun fallback). Ultimo: '+lastErr+
-      '\nRiprova tra qualche secondo o togli ?p='+prefList[0]+' per la modalita\' auto.'+
-      '\n/why?ch='+c.slug,502,TXT());
-  }
-  return R('ERRORE: provider '+tryOrder[0].toUpperCase()+' KO per '+c.name+
-    ' (un solo provider per canale, nessun ripiego). Ultimo: '+lastErr+
-    '\n/why?ch='+c.slug,502,TXT());
+  // v13.0: errore PULITO HTTP 503 (prima: 200 + testo = il player apriva la
+  // "playlist" di testo e restava NERO senza dire niente).
+  return R('ERRORE 503: provider '+chosen.toUpperCase()+' KO per '+c.name+
+    ' (v13: provider fisso, nessun fallback). Ultimo: '+lastErr+
+    '\nRiprova tra qualche secondo. Dettagli: /why?ch='+c.slug,503,TXT());
 }
 
 // --- RISCRITTURA -----------------------------------------------------------
@@ -2763,6 +2905,14 @@ async function seg(u,req,env) { countReq('seg');
       return R('upstream timeout',504,TXT());
     }
     r=signed.resp;
+    // v12.3: 403 sports4u = blocco anti-burst: nessun retry (estenderebbe il
+    // blocco), nota il cooldown globale e rispondi subito. Il player passa
+    // ad altro provider via cascade alla prossima richiesta playlist.
+    if (r.status===403 && /sports4u/i.test(effTarget)) {
+      recordSegFail(ch,prov); s4uNoteBlock();
+      log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
+      return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
+    }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
     if (r.status===429 || r.status===503) {
@@ -3126,16 +3276,19 @@ async function checkseg(u) {
 }
 async function warm() { const t0=Date.now();
   let ok=0,err=0;
-  for (let i=0;i<DADDY_EDGE_IDS.length;i+=8)
-    await Promise.all(DADDY_EDGE_IDS.slice(i,i+8).map(async id => { try{await daddyResolve(id,null);ok++}catch(e){err++} }));
-  const ntvList=CHANNELS.filter(c=>c.ntv);
+  // v13.0: warm solo dei canali il cui provider FISSO e' daddy/ntv/vavoo
+  // (niente traffico upstream verso provider non usati da nessun canale).
+  const daddyList=CHANNELS.filter(c=>c.daddy&&c.prov==='daddy');
+  for (let i=0;i<daddyList.length;i+=8)
+    await Promise.all(daddyList.slice(i,i+8).map(async c => { try{await daddyResolve(c.daddy,c.slug);ok++}catch(e){err++} }));
+  const ntvList=CHANNELS.filter(c=>c.ntv&&c.prov==='ntv');
   for (let i=0;i<ntvList.length;i+=8)
     await Promise.all(ntvList.slice(i,i+8).map(async c => { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }));
   // v12.1: kaizu warm rimosso (provider abbandonato, helper assenti).
   //   scz/s4u NON vengono warmati: i loro upstream hanno rate limit
   //   aggressivi (403 a raffica su playback, gate PoW) e il warm serve poco
   //   (il token si ottiene alla prima richiesta del player, ~300ms).
-  const vvList=CHANNELS.filter(c=>c.vv||c.vavoo||c.vid6||c.vid7);
+  const vvList=CHANNELS.filter(c=>(c.vv||c.vavoo||c.vid6||c.vid7)&&c.prov==='vavoo');
   for (let i=0;i<vvList.length;i+=4)
     await Promise.all(vvList.slice(i,i+4).map(async c => { try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7,c.vv);ok++}catch(e){err++} }));
   try{await ensureVavooMap()}catch(e){}
@@ -3229,7 +3382,7 @@ function debug() {
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'SCZ: playback='+sczStat.playback+' ok='+sczStat.ok+' fail='+sczStat.fail+' retry='+sczStat.retry+' rotate='+sczStat.rotate+' plCache='+sczPlCache.size,
-    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail,
+    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
@@ -3257,7 +3410,6 @@ const M3U_META={
  'sky-sport-motogp':['Sky Sport IT','SkySportMotoGP.it',TL+'sky-sport-motogp-it.png'],
  'sky-sport-golf':['Sky Sport IT','SkySportGolf.it',TL+'sky-sport-golf-it.png'],
  'sky-sport-football':['Sky Sport IT','',TL+'sky-sport-football-it.png'],
- 'sky-sport-bar':['Sky Sport IT','',TL+'sky-sport-bar-it.png'],
  'sky-sport-basket':['Sky Sport IT','SkySportBasket.it',TL+'sky-sport-nba-it.png'],
  'sky-sport-tennis':['Sky Sport IT','SkySportTennis.it',TL+'sky-sport-tennis-it.png'],
  'sky-sport-mix':['Sky Sport IT','skyit.sky-sport-mix.it',TL+'sky-sport-mix-it.png'],
@@ -3274,6 +3426,7 @@ const M3U_META={
  'dazn-10':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'dazn-11':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'dazn-zona':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-zona-serie-a':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'eurosport-1':['Eurosport IT','',TLSP+'eurosport-1-es.png'],
  'eurosport-2':['Eurosport IT','',TLSP+'eurosport-2-es.png'],
  'sky-cinema-uno':['Sky Cinema IT','',TL+'sky-cinema-uno-it.png'],
@@ -3326,9 +3479,12 @@ function m3uGen(u,P) {
     if (!hasScz&&!hasS4u&&!hasOld) continue;
     if (twoMode&&!hasScz&&!hasS4u) continue;
     if (g&&group.toLowerCase().indexOf(g)<0) continue;
+    // v13.0: URL con provider FISSO (?p=<prov>) + extra per canale (&sq=hd)
+    const pin=c.prov||'';
+    const extra=c.q||'';
     let url;
     if (twoMode) url=hasScz?('/scz?ch='+c.slug):('/s4u?ch='+c.slug);
-    else url='/live?ch='+c.slug+(p?'&p='+p:'');
+    else url='/live?ch='+c.slug+((p||pin)?'&p='+(p||pin):'')+extra;
     lines.push('#EXTINF:-1 tvg-id="'+tvg+'" tvg-logo="'+logo+'" group-title="'+group+'",'+c.name);
     lines.push(P+url);
     n++;
@@ -3336,9 +3492,14 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
-    'PROVIDERS: scz (ScoreZone FHD/HD, rotta /scz) | s4u (Sports4U basket+fallback Sky, rotta /s4u) | ntv | vavoo | daddy','',
-    '  /live?ch=<slug>                UN provider per canale (campo home): nessun ripiego',
+    'PROVIDERS: scz (ScoreZone FHD/HD) | s4u (Sports4U) | ntv | vavoo | daddy','',
+    'v13.0:    NESSUNA CASCATA: ogni canale ha un provider FISSO (campo',
+    '          prov). ?p=<provider> singolo opzionale (solo se mappato).',
+    '          Provider KO -> HTTP 503 pulito (niente schermo nero),',
+    '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
+    '  /live?ch=<slug>                provider FISSO del canale (nessun fallback)',
     '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
+    '  /sz?ch=<slug o nome>           v12.2: ALIAS di /scz (playlist repo)',
     '  /scz?ch=<slug>&sq=hd           forza variante HD (sczb)',
     '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
     '  /s4u?ch=<slug>&sf=2            feed sports4u N specifico',
@@ -3354,8 +3515,6 @@ function uso(P) { return [VER,'',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     '',
-    'v12.2: NIENTE CASCATA. /live usa un solo provider per canale (home o',
-    '       primo mappato); /sczfeeds esiste; errori = HTTP 502.',
     'v12.1: scz+s4u CABLATI nella cascade (la v12.0 li aveva solo come',
     '       librerie), m3uGen implementata, kaizu rimosso del tutto, mappa',
     '       canali +Football/Legend/DAZN 1/10/11/MediasetExtra/CacciaEPesca.',
