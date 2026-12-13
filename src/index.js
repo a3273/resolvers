@@ -1,9 +1,31 @@
 // ============================================================================
-// TVNOW-CF v13.0 - NESSUNA CASCATA: PROVIDER FISSO PER CANALE + ERRORI 503
+// TVNOW-CF v13.1 - S4U GATE GLOBALE + RETRY WATCH 401 + TIMEOUT REALI SCZ
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
-// v13.0 (14/12/2026) - RICHIESTA UTENTE: "i provider e i canali devono essere
-//   indipendenti". La cascata (scz->s4u->ntv->vavoo->daddy) e' RIMOSSA:
+// v13.1 (14/12/2026) - FIX SPORTS4U (era: "s4u: null" / abort sul deploy v13.0)
+//   1) GATE GLOBALE: il browser tiene UNA clearance in sessionStorage
+//      ('floodlit:gate', testato dal bundle Player-Dv_oUHnR.js del sito) e la
+//      riusa per TUTTI i canali; v13.0 invece guadagnava UN gate per ogni
+//      playRef -> raffica di challenge/verify -> blocklist 'fuck off dont
+//      scrape me' -> canali s4u KO. Ora: UNA clearance per isolate, ttl server
+//      (default 1800s), riusata per ogni canale/watch.
+//   2) WATCH 401 gate_required -> drop gate + re-earn + retry UNA volta
+//      (identico al browser: He() fa drop/earn/retry su 401).
+//   3) TIMEOUT REALI: sports4u oggi risponde in 8-20s; v13.0 usava 9-12s =
+//      'The operation was aborted' (log worker). Ora: feeds 18s, gate 22s,
+//      watch 20s, playlist edge 12s. Deadline /live: s4u 70s, altri 30s.
+//   4) BASE EDGE RELATIVE: streamUrl relativi (/p/..) risolti provando edge1..
+//      edge6.sports4u.st con ordine round-robin (la base vincente resta
+//      memorizzata 10'); sports4u.st/p/ provata per ULTIMA (risponde 410
+//      'the provider ended this channel' in 18s = trappola lenta).
+//   5) SCZ: playlist fetch 9->14s, playback POST 9->12s (CDN testata lenta:
+//      3.7-13.7s); su fallimento dell'ULTIMA variante rinnova il token
+//      playback e riprova UNA volta (stesso provider, NON e' cascata).
+//   6) VERIFICATO: dazn-2/3/4/10/11 + dazn-zona SONO KO A MONTE su scorezone
+//      (CDN /hls risponde 502 - 14/12); ID canale tutti corretti nel catalogo;
+//      restituiscono 503 pulito finche' upstream non li ripristina.
+//
+// v13.0 (14/12/2026) - NESSUNA CASCATA: provider fisso per canale + errori 503
 //   1) OGNI canale ha un provider FISSO (campo prov in CHANNELS, testato dal
 //      vivo il 14/12: m3u8 + segmento + ffprobe). /live?ch=<slug> usa SOLO il
 //      provider fissato; se e' KO il canale resta KO (nessun salto provider).
@@ -242,6 +264,13 @@ const BACKOFF_FAIL_MIN = 1;
 const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 10000;  // v10.43: era 6s
+// v13.1: deadline per provider. s4u a freddo: feeds 18s + gate 22s + watch
+// 20s + playlist 12s > 22s del v13.0 (che uccideva la stanza a meta' con
+// 'The operation was aborted' - log del 14/12). Altri provider: 30s.
+const PROV_TIMEOUT_MS = 28000;    // scz/ntv/vavoo/daddy (era 20s)
+const PROV_TIMEOUT_S4U = 65000;    // v13.1: solo s4u
+const LIVE_DEADLINE_MS = 30000;   // v10.46: era 30s. v13.1: 30s per tutti
+const LIVE_DEADLINE_S4U = 70000;   // v13.1: solo s4u
 const SEG_BUFFER_MAX = 8 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
@@ -275,10 +304,10 @@ const ZOMBIE_TIMEOUT_MS = 90*1000;
 const GRACEFUL_RETRY_COOLDOWN_MS = 60*1000;
 const AUTO_WARM_INTERVAL_MS = 3*60*1000;  // v10.42: auto-warm
 let lastAutoWarm = 0;
-const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
-const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
+// v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
+// v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.0';
+const VER = 'TVNOW-CF v13.1';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1820,7 +1849,7 @@ async function sczPlayback(id) {
     let r;
     try {
       r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
-        { method: 'POST', headers: sczHeaders(), cf: SCZ_NO_CF }, 9000);
+        { method: 'POST', headers: sczHeaders(), cf: SCZ_NO_CF }, 12000);
     } catch (err) { sczStat.fail++; throw new Error('scz playback fetch: ' + (err && err.message)); }
     if (r.ok) {
       const j = await r.json().catch(() => null);
@@ -1897,9 +1926,18 @@ const S4U_GATE_TTL = 1500 * 1000;      // rinnovo clearance a 25' (ttl server 18
 const S4U_GATE_MAX_TRIES = 3;          // tentativi PoW per earn
 const S4U_GATE_BACKOFF = 3000;
 const S4U_TICKET_TTL = 50 * 1000;      // ticket server ttl 150s, refresh 60s
+// v13.1: timeout allineati ai tempi REALI di sports4u (oggi 8-20s a freddo)
+const S4U_T_FEEDS = 18000;             // era 9000 -> abort
+const S4U_T_GATE = 22000;               // era 12000 -> abort
+const S4U_T_WATCH = 20000;              // era 12000 -> abort
+const S4U_T_PL = 12000;                  // playlist edge per base
+const S4U_PL_MAX_BASES = 6;             // max basi provate per ticket
 const s4uFeedsCache = new Map();        // channelId -> {feeds, t}
-const s4uGateCache = new Map();         // playReferer -> {clearance, until}
 const s4uTicketCache = new Map();       // ref -> {url, until}
+// v13.1: GATE GLOBALE (il browser usa UNA clearance per sessione:
+// sessionStorage['floodlit:gate'] - NON per canale). Un earn ogni ~25 min.
+const s4uGateGlobal = { clearance: '', until: 0 };
+function s4uGateDrop() { s4uGateGlobal.clearance = ''; s4uGateGlobal.until = 0; s4uStat.gateDrop = (s4uStat.gateDrop || 0) + 1; }
 const s4uStat = { feeds: 0, gate: 0, verify: 0, watch: 0, fail: 0, rel: 0, relOk: 0 };
 // v12.2: base per streamUrl RELATIVI ("/p/<ticket>/<ref>/live.m3u8"): l'ultima
 // base che ha servito una playlist valida resta in memoria 10 minuti.
@@ -1981,22 +2019,23 @@ function s4uCalc(seed, ops) {
   }
   return n;
 }
-// earn clearance per il referer della pagina play (cache S4U_GATE_TTL)
+// earn clearance GLOBALE (v13.1: una per isolate, ttl server; il referer usato
+// per challenge/verify e' la pagina play del canale corrente - il server NON
+// lega la clearance al referer, come dimostra il riuso cross-channel del
+// browser). Mutex PoW globale anti-raffica.
 async function s4uEarn(playRef) {
   const now = Date.now();
-  const hit = s4uGateCache.get(playRef);
-  if (hit && hit.until > now + 60 * 1000) return hit.clearance;
+  if (s4uGateGlobal.clearance && s4uGateGlobal.until > now + 60 * 1000) return s4uGateGlobal.clearance;
   if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
   // v12.3: PoW serializzato (un challenge/verify per volta su tutto il worker)
   return s4uGateLock(async () => {
-    const hit2 = s4uGateCache.get(playRef);
-    if (hit2 && hit2.until > Date.now() + 60 * 1000) return hit2.clearance;
+    if (s4uGateGlobal.clearance && s4uGateGlobal.until > Date.now() + 60 * 1000) return s4uGateGlobal.clearance;
   for (let t = 0; t < S4U_GATE_MAX_TRIES; t++) {
     if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
     if (t) await new Promise(r => setTimeout(r, S4U_GATE_BACKOFF));
     try {
       const rc = await fetchT(S4U_BASE + '/api/gate/challenge',
-        { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}', cf: S4U_NO_CF }, 12000);
+        { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}', cf: S4U_NO_CF }, S4U_T_GATE);
       if (!rc.ok) {
         const tb = await rc.text().catch(() => '');
         if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u gate: blocco anti-burst IP (pausa 90s)'); }
@@ -2019,7 +2058,7 @@ async function s4uEarn(playRef) {
       const body = JSON.stringify({ token: d.token, c: sol.c, key: bytesToB64u(sol.key),
         lay, sty, calc, sig: 0, ms, proof: bytesToB64u(proof) });
       const rv = await fetchT(S4U_BASE + '/api/gate/verify',
-        { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body, cf: S4U_NO_CF }, 12000);
+        { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body, cf: S4U_NO_CF }, S4U_T_GATE);
       if (!rv.ok) {
         const tb = await rv.text().catch(() => '');
         if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u verify: blocco anti-burst IP (pausa 90s)'); }
@@ -2028,9 +2067,11 @@ async function s4uEarn(playRef) {
       const vj = await rv.json().catch(() => null);
       const clearance = vj && vj.data && vj.data.clearance;
       if (!clearance) { s4uStat.fail++; continue; }
+      s4uStat.verify++;
       const ttl = (vj.data.ttl && vj.data.ttl > 60) ? vj.data.ttl : 1800;
-      const ent = { clearance, until: now + ttl * 1000 };
-      s4uGateCache.set(playRef, ent);
+      // v13.1: clearance GLOBALE (non per playRef) - riusata da ogni canale
+      s4uGateGlobal.clearance = clearance;
+      s4uGateGlobal.until = now + ttl * 1000;
       s4uStat.gate++;
       return clearance;
     } catch (e) { s4uStat.fail++; }
@@ -2045,7 +2086,7 @@ async function s4uStreamsOnce(channelId) {
   let r;
   try {
     r = await fetchT(S4U_BASE + '/api/streams/channels/' + encodeURIComponent(channelId),
-      { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, 9000);
+      { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, S4U_T_FEEDS);
   } catch (err) { return null; }
   if (!r.ok) return null;
   const j = await r.json().catch(() => null);
@@ -2083,7 +2124,7 @@ async function s4uWatch(refId, playRef, clearance) {
   if (e && e.until > now) return e;
   const r = await fetchT(S4U_BASE + '/api/watch',
     { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ ref: refId, gate: clearance }), cf: S4U_NO_CF }, 12000);
+      body: JSON.stringify({ ref: refId, gate: clearance }), cf: S4U_NO_CF }, S4U_T_WATCH);
   if (r.status === 401) { s4uStat.fail++; throw new Error('s4u watch gate_required'); }
   if (r.status === 403) {
     const tb = await r.text().catch(() => '');
@@ -2099,11 +2140,32 @@ async function s4uWatch(refId, playRef, clearance) {
   s4uStat.watch++;
   return ent;
 }
+// v13.1: watch con retry su 401 gate_required IDENTICO al browser
+// (He(): drop gate -> re-earn -> retry UNA volta). Il 401 arriva quando la
+// clearance cached e' stata rifiutata/scaduta lato server: scartarla e
+// riguadagnarla e' l'unica cura (testato dal vivo 14/12).
+async function s4uWatchGate(refId, playRef) {
+  const clearance = await s4uEarn(playRef);
+  try {
+    return await s4uWatch(refId, playRef, clearance);
+  } catch (e) {
+    if (/gate_required/.test(String(e && e.message))) {
+      s4uGateDrop();
+      log('s4u watch 401: gate scartato e riguadagnato (browser drop/earn/retry)');
+      const fresh = await s4uEarn(playRef);
+      return await s4uWatch(refId, playRef, fresh);
+    }
+    throw e;
+  }
+}
 // v12.2: /api/watch a volte risponde streamUrl RELATIVO (/p/<ticket>/<ref>/live.m3u8?_b=..,
 // visto sui feed RAW tipo Sky Sport Tennis). Restituisce la lista di URL
 // assoluti da provare in ordine: [assoluto tale e quale] oppure
-// [base-OK-cachata, pagina play sports4u.st, edge1..edge6.sports4u.st].
+// [base-OK-cachata, edgeN.. (round-robin), sports4u.st per ULTIMA].
+// v13.1: sports4u.st/p/ risponde 410 'the provider ended this channel' in
+// ~18s (trappola lenta, visto dal vivo): mai provarla per prima.
 // Il pattern assoluto visto in produzione e' https://edgeN.sports4u.st/p/...
+let s4uEdgeRR = 0;  // round-robin: ogni ticket fallito riparte dall'edge successivo
 function s4uAbsUrls(raw) {
   const s = String(raw || '');
   if (/^https?:\/\//i.test(s)) return [s];
@@ -2111,11 +2173,13 @@ function s4uAbsUrls(raw) {
   const cands = [];
   const cached = (Date.now() - s4uRelBase.t < 10 * 60 * 1000) ? s4uRelBase.host : '';
   if (cached) cands.push(cached + path);
-  if (!cands.includes(S4U_BASE + path)) cands.push(S4U_BASE + path);
-  for (let i = 1; i <= 6; i++) {
+  for (let k = 0; k < 6; k++) {
+    const i = ((s4uEdgeRR + k) % 6) + 1;
     const b = 'https://edge' + i + '.sports4u.st' + path;
     if (!cands.includes(b)) cands.push(b);
   }
+  if (!cands.includes(S4U_BASE + path)) cands.push(S4U_BASE + path);
+  s4uEdgeRR = (s4uEdgeRR + 1) % 6;
   return cands;
 }
 // /s4ufeeds?ch=<slug> : report diagnostico feed sports4u (senza gate)
@@ -2134,7 +2198,7 @@ async function s4uFeedsReport(u) {
       String(f.quality || '--').padEnd(6) + (f.hevc ? 'HEVC ' : '     ') + f.name.slice(0, 55) +
       '  streamId=' + f.streamId);
   });
-  L.push('', 'stat: feeds=' + s4uStat.feeds + ' gate=' + s4uStat.gate +
+  L.push('', 'stat: feeds=' + s4uStat.feeds + ' gate=' + s4uStat.gate + ' gateDrop=' + (s4uStat.gateDrop || 0) +
     ' verify=' + s4uStat.verify + ' watch=' + s4uStat.watch + ' fail=' + s4uStat.fail);
   return L.join('\n');
 }
@@ -2471,10 +2535,11 @@ async function live(u,P,env,legacy) {
           log('scz '+c.slug+' seg-fail: variante HD provata prima');
         }
       }
+      const idsAll=ids.slice();
       for (const id of ids) {
         try {
           const e=await sczPlayback(id);
-          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),9000);
+          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),14000);
           sczStat.ok++;
           log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' OK');
           return await emitPlaylist(ckOf('scz'),c.slug,'scz',txt,e.url,
@@ -2486,10 +2551,32 @@ async function live(u,P,env,legacy) {
           cbRecordFail(c.slug,'scz');
         }
       }
+      // v13.1: ULTIMO tentativo stesso provider: token playback RINNOVATO e
+      // nuova fetch. I 502/403/abort della CDN scz sono spesso transitori e il
+      // token rinnovato atterra su un backend diverso (visto dal vivo: rsi-la-1,
+      // mediaset-extra falliti a nord e OK al secondo giro). NON e' cascata:
+      // resta il provider fisso scz del canale.
+      if (idsAll.length) {
+        const id=idsAll[0];
+        try {
+          sczInvalidate(id);
+          const e=await sczPlayback(id);
+          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),14000);
+          sczStat.ok++;
+          log('scz '+c.slug+' retry token nuovo OK (stesso provider)');
+          return await emitPlaylist(ckOf('scz'),c.slug,'scz',txt,e.url,
+            Object.assign({},baseCtx,ctxIn||{},{prov:'scz',ref:SCZ_REF,origin:SCZ_ORIGIN}));
+        } catch (e2) {
+          sczInvalidate(id);
+          log('scz '+c.slug+' retry token nuovo fallito ('+(e2&&e2.message)+')');
+          cbRecordFail(c.slug,'scz');
+        }
+      }
       return null;
     },
     // v12.1: PROVIDER S4U (Sports4U). Feed ?sf=N, gate PoW via s4uEarn
-    // (clearance cachata 25'), ticket watch ttl 150s. Referer = pagina play.
+    // (v13.1: clearance GLOBALE per isolate), ticket watch ttl 150s.
+    // Referer = pagina play.
     s4u: async (ctxIn) => {
       if (!c.s4u) return null;
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
@@ -2505,17 +2592,20 @@ async function live(u,P,env,legacy) {
           if (h264&&h264!==feed) { log('s4u '+c.slug+' feed h264 preferito: '+h264.streamId); feed=h264; }
         }
         const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feed.streamId);
-        const clearance=await s4uEarn(playRef);
-        const tk=await s4uWatch(feed.ref,playRef,clearance);
+        // v13.1: watch con retry 401 (drop+re-earn+retry, come il browser)
+        const tk=await s4uWatchGate(feed.ref,playRef);
         // v12.2: streamUrl a volte RELATIVO (/p/<ticket>/<ref>/live.m3u8):
         // prova le basi candidate; la prima che serve #EXTM3U vince e viene
         // ricordata (s4uRelBase) per le chiamate successive.
+        // v13.1: max S4U_PL_MAX_BASES tentativi, timeout 12s per base,
+        // ordine [cached, edge round-robin, sports4u.st per ultima].
         const absList=s4uAbsUrls(tk.url);
         if (absList[0]!==tk.url) s4uStat.rel++;
         let lastE=null;
-        for (let i=0;i<absList.length;i++) {
+        const maxTry=Math.min(absList.length,S4U_PL_MAX_BASES);
+        for (let i=0;i<maxTry;i++) {
           try {
-            const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),9000);
+            const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),S4U_T_PL);
             if (absList[i]!==tk.url) {
               s4uStat.relOk++;
               s4uRelBase.host=absList[i].replace(/^(https?:\/\/[^\/]+).*$/i,'$1');
@@ -2526,7 +2616,14 @@ async function live(u,P,env,legacy) {
               Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
           } catch (e) {
             lastE=e;
-            if (i<absList.length-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+(e&&e.message)+'), provo prossima');
+            // v13.1: 403/429 dal edge = anti-burst: ogni richiesta estende il
+            // blocco -> stop immediato, niente altre basi (v12.3 insegna)
+            if (/upstream 403|upstream 429/.test(String(e && e.message))) {
+              s4uNoteBlock();
+              log('s4u '+c.slug+' base '+absList[i].slice(0,40)+' 403/429 anti-burst: pausa 90s, nessun altra base');
+              break;
+            }
+            if (i<maxTry-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+(e&&e.message)+'), provo prossima');
           }
         }
         throw (lastE||new Error('s4u nessuna base ha servito la playlist'));
@@ -2647,10 +2744,14 @@ async function live(u,P,env,legacy) {
   let lastErr='nessun provider provato';
   let firstErrObj=null;
   for (const prov of tryOrder) {
-    const remaining=LIVE_DEADLINE_MS-(Date.now()-t0Live);
+    // v13.1: budget/deadline per provider (s4u: 65/70s, altri: 28/30s)
+    const isS4U=(prov==='s4u');
+    const provDeadline=isS4U?LIVE_DEADLINE_S4U:LIVE_DEADLINE_MS;
+    const provTimeout=isS4U?PROV_TIMEOUT_S4U:PROV_TIMEOUT_MS;
+    const remaining=provDeadline-(Date.now()-t0Live);
     if (remaining<3000) break;
     try {
-      const res=await withTimeout(provs[prov]({}),Math.min(PROV_TIMEOUT_MS,remaining),prov+' timeout');
+      const res=await withTimeout(provs[prov]({}),Math.min(provTimeout,remaining),prov+' timeout');
       if (res) return res;
       lastErr=prov+': null';
       roomRecordFail(c.slug,prov);
@@ -2977,8 +3078,7 @@ async function resolveForDiag(prov,c) {
       const feeds=await s4uStreams(c.s4u);
       if (!feeds||!feeds.length) return null;
       const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feeds[0].streamId);
-      const clearance=await s4uEarn(playRef);
-      const tk=await s4uWatch(feeds[0].ref,playRef,clearance);
+      const tk=await s4uWatchGate(feeds[0].ref,playRef);
       return {url:tk.url,headers:s4uEdgeHeaders(playRef),label:'S4U'};
     } catch (err) { return null; }
   }
@@ -3326,7 +3426,7 @@ async function diag(u) {
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
     'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
-    'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s',
+    'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s)',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
     try {
@@ -3373,7 +3473,7 @@ function debug() {
   }
   const dch=Array.from(daddyCache.entries()).filter(([,e])=>Date.now()<e.exp).map(([k,e])=>k);
   return [VER,
-    'prov '+(PROV_TIMEOUT_MS/1000)+'s | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s) | cache '+SEG_CACHE_TTL+'s',
     'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
@@ -3382,7 +3482,7 @@ function debug() {
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'SCZ: playback='+sczStat.playback+' ok='+sczStat.ok+' fail='+sczStat.fail+' retry='+sczStat.retry+' rotate='+sczStat.rotate+' plCache='+sczPlCache.size,
-    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
+    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
