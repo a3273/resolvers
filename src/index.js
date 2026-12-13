@@ -1,61 +1,16 @@
 // ============================================================================
-// TVNOW-CF v12.3 - ANTI-BURST S4U + ROTAZIONE SCZ SU SEG-FAIL + PLAYLIST /live
-// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+// TVNOW-CF v12.2 - PROVIDER INDIPENDENTI, UN CANALE = UN PROVIDER
 //
-// v12.3 (14/12/2026) - Risoluzione "parte ma schermo nero, no video no audio":
-//   DIAGNOSI LIVE (47 URL playlist testati con ffprobe sui segmenti):
-//   il nero arrivava da 3 cause distinte:
-//   (a) STANZA ESCLUSIVA /scz|/s4u: se il provider e' KO la risposta e' testo
-//       (non m3u8) -> il player apre, non errore, resta NERO. Righe doppie
-//       scz+s4u della playlist: la riga s4u era testo di errore per i canali
-//       senza stream s4u (24, F1, MotoGP, Golf, Mix, Legend, DAZN 1).
-//       FIX PLAYLIST: ogni canale ora punta a /live?ch=<slug> (cascade auto
-//       scz->s4u->ntv->vavoo->daddy + graceful retry). Nessuna stanza
-//       esclusiva nel percorso utente.
-//   (b) S4U ANTI-BURST: sports4u mette l'IP in blocklist ('fuck off dont
-//       scrape me') dopo raffiche di gate/playlist/segmenti. Sintomo: la
-//       playlist ARRIVA ma TUTTI i segmenti edge rispondono 403 (23B body).
-//       FIX: (1) cooldown globale 90s: dopo un 'fuck off' le stanze s4u non
-//       fanno traffico (fail-fast -> cascade su altro provider), il blocco
-//       non viene piu' esteso; (2) MUTEX sul PoW: un solo challenge/verify
-//       per volta (canali diversi in parallelo = raffica = blocco);
-//       (3) niente warm/prefetch bg verso sports4u (ogni playlist generava
-//       3-4 richieste segmento in bg che alimentavano il burst);
-//       (4) /seg: 403 sports4u -> nessun retry, nota blocco, 403 subito.
-//   (c) FEED S4U HEVC: la stanza sceglieva feeds[0] anche quando HEVC -> su
-//       TV senza HEVC = nero. FIX: senza ?sf= preferisce il feed H264 sano.
-//   PLUS: SCZ variante FHD ha segmenti morti con playlist valida (visto su
-//       Zona DAZN 504): se seg-fail accumulati >= SEGFAIL_EARLY e c.sczb,
-//       la stanza prova PRIMA la variante HD (rotazione su seg-fail, non
-//       solo su fetch-fail).
-//
-// v12.2 (14/12/2026) - Diagnosi "PERCHE' Sky Sport 24" + "S4U KO Tennis":
-//   1) ROTTA /sz (ALIAS SCZ): la playlist del repo usa /sz?ch=<nome> su TUTTE
-//      le righe scorezonetv, ma il worker non aveva la rotta /sz -> 404 su
-//      ogni riga sz (Sky Sport 24 "non parte" nel player). Aggiunta
-//      case '/sz' = stanza scz (alias all'indietro, nessuna modifica alla
-//      playlist gia' importata).
-//   2) S4U STREAMURL RELATIVO: /api/watch a volte risponde streamUrl RELATIVO
-//      "/p/<ticket>/<ref>/live.m3u8?_b=.." (visto su Tennis feed RAW); fetch()
-//      nel worker esplode con "Fetch API cannot load: /p/.." -> stanza s4u KO
-//      con "s4u: null". FIX: s4uAbsUrls() risolve il path su base candidate
-//      (cache ultima base OK 10', poi pagina play sports4u.st, poi
-//      edge1..edge6.sports4u.st - il pattern assoluto visto e' edge6).
-//      Prima base che serve #EXTM3U vince e viene ricordata.
-//   3) s4uStreams RETRY: su risposta non-ok / fetch KO senza cache, un
-//      secondo tentativo dopo 1.2s (i feed a vuoto momentanei - visti su
-//      Golf/Mix/dazn.dazn.it off-air e Tennis a intermittenza - non devono
-//      affondare la stanza al primo colpo).
-//   4) SCZ 503: upstream a raffica ha dato playlist HTTP 503 su Sky Sport 24
-//      (transitorio, poi ripartito). sczPlayback: retry 2->3 con backoff
-//      progressivo 700/1100/1500ms su 403/429/502/503 + rotazione variante.
-//   5) NUOVO CANALE dazn-zona-serie-a: nel catalogo SCZ (4369 canali,
-//      verificato 14/12) "IT: DAZN : ZONA DAZN SERIE A" = dfc66efa384282b363233bff
-//      e' un canale SEPARATO, NON la variante HD di "IT: Zona DAZN HD"
-//      (5db98a4c...). Era mappato come sczb di dazn-zona -> la riga playlist
-//      "Zona DAZN Serie A" non risolveva (canale non mappato). Ora canale
-//      proprio + alias 'dazn-zona-dazn-serie-a' per il nome playlist storico.
-//      dazn-zona perde il falso sczb (nel catalogo esiste solo l'HD).
+// v12.2 (13/12/2026) - Niente cascata tra provider, nemmeno in auto.
+//   1) /live?ch= usa UN SOLO provider per canale: il campo "home" se c'e',
+//      altrimenti il primo provider mappato (ordine scz, s4u, ntv, vavoo,
+//      daddy). Se quel provider non parte, errore: nessun ripiego.
+//   2) Rimossi l'ordine di cascade, il graceful retry e lo stale-while-
+//      revalidate che potevano servire la playlist di un ALTRO provider.
+//   3) /sczfeeds ora esiste davvero (mancava il case nel router: 404).
+//   4) Errori con HTTP 502 (non piu' 200 con testo ERRORE): il player
+//      capisce che non c'e' playlist.
+//   5) s4uStreams() conta s4uStat.fail anche quando non torna nessun feed.
 // ============================================================================
 // TVNOW-CF v12.1 - COMPLETAMENTO RILASCIO SCOREZONE (fix della v12.0 WIP)
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
@@ -168,10 +123,9 @@ export default { async fetch(req, env, ctx) {
         case '/vavoo': return await live(u, P, env, 'vavoo');
         case '/daddy': return await live(u, P, env, 'daddy');
         case '/scz': return await live(u, P, env, 'scz');
-        case '/sz':  return await live(u, P, env, 'scz');  // v12.2: alias playlist repo /sz?ch=<nome>
         case '/s4u': return await live(u, P, env, 's4u');
         case '/s4ufeeds': return R(await s4uFeedsReport(u), 200, TXT());
-        case '/sczfeeds': return R(await sczFeedsReport(u), 200, TXT());  // v12.2: era citata in uso() ma mai cablata
+        case '/sczfeeds': return R(await sczFeedsReport(u), 200, TXT());
         case '/m3u': return R(m3uGen(u, P), 200, { 'content-type':'application/x-mpegurl; charset=utf-8', ...CORS() });
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
@@ -204,7 +158,7 @@ export default { async fetch(req, env, ctx) {
       const msg = e && e.message ? e.message : String(e);
       log('FATAL ' + path + ': ' + msg);
       if (path === '/seg') return R('ERRORE seg: ' + msg, 502, TXT());
-      return R('ERRORE: ' + msg, 200, TXT());
+      return R('ERRORE: ' + msg, 502, TXT());
     }
   },
   async scheduled(event, env, ctx) { ctx.waitUntil(warm()); }
@@ -253,7 +207,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v12.3';
+const VER = 'TVNOW-CF v12.2';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -366,8 +320,7 @@ const CHANNELS = [
   { slug:'dazn-4', name:'DAZN 4', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-10', name:'DAZN 10', scz:'35b17b07fe8ffc17d0af9c1d', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-11', name:'DAZN 11', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona', name:'DAZN Zona', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-zona', name:'DAZN Zona', scz:'5db98a4c068a2cc60223cc9b', sczb:'dfc66efa384282b363233bff', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   { slug:'eurosport-2', name:'Eurosport 2', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
   { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
@@ -417,8 +370,7 @@ const ALIASES = {
   'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno',
   'rai-4':'rai-3','italia1':'italia-1','canale5':'canale-5','la-7':'la7','rai4k':'rai-4k',
   'sky-atlantic-italy':'sky-atlantic','sky-arte-italy':'sky-arte','sportitalia-plus':'sportitalia',
-  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona-serie-a',
-  'dazn-zona-dazn-serie-a':'dazn-zona-serie-a', 'sky-caccia':'caccia-e-pesca'
+  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona', 'sky-caccia':'caccia-e-pesca'
 };
 
 // --- UTILITIES -------------------------------------------------------------
@@ -1119,10 +1071,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   }
   if (!p.isMaster) noteSrcLag(slug+'|'+prov,srcLagOf(p));
   const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
-  // v12.3: niente warm/prefetch/probe bg per s4u: ogni playlist generava 3-4
-  // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
-  // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
-  if (published.length && prov!=='s4u') {
+  if (published.length) {
     const first=published[0];
     const rest=published.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
@@ -1777,7 +1726,7 @@ const SCZ_REF = 'https://scorezonetv.cv/';
 const SCZ_ORIGIN = 'https://scorezonetv.cv';
 const SCZ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const SCZ_NO_CF = { cacheTtl: 0, cacheEverything: false };
-const SCZ_MAX_RETRY = 3;               // v12.2: era 2. 503 a raffica transitori su playback
+const SCZ_MAX_RETRY = 2;               // retry POST playback per variante
 const sczPlCache = new Map();            // channelId -> {url, exp}
 const sczStat = { playback: 0, ok: 0, fail: 0, rotate: 0, retry: 0 };
 function sczHeaders(extra) { return Object.assign({
@@ -1790,7 +1739,7 @@ async function sczPlayback(id) {
   const e = sczPlCache.get(id);
   if (e && e.exp - 60000 > now) return e;
   for (let i = 0; i < SCZ_MAX_RETRY; i++) {
-    if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 700 + 400 * i)); }  // v12.2: backoff 700/1100/1500
+    if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 800)); }
     let r;
     try {
       r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
@@ -1874,10 +1823,7 @@ const S4U_TICKET_TTL = 50 * 1000;      // ticket server ttl 150s, refresh 60s
 const s4uFeedsCache = new Map();        // channelId -> {feeds, t}
 const s4uGateCache = new Map();         // playReferer -> {clearance, until}
 const s4uTicketCache = new Map();       // ref -> {url, until}
-const s4uStat = { feeds: 0, gate: 0, verify: 0, watch: 0, fail: 0, rel: 0, relOk: 0 };
-// v12.2: base per streamUrl RELATIVI ("/p/<ticket>/<ref>/live.m3u8"): l'ultima
-// base che ha servito una playlist valida resta in memoria 10 minuti.
-const s4uRelBase = { host: '', t: 0 };
+const s4uStat = { feeds: 0, gate: 0, verify: 0, watch: 0, fail: 0 };
 // header stile browser per le chiamate gate/watch/play (Referer = playRef)
 function s4uHeaders(playRef, extra) { return Object.assign({
   'User-Agent': S4U_UA, 'Accept': 'application/json',
@@ -1894,27 +1840,6 @@ function s4uEdgeHeaders(playRef) { return {
   'Referer': playRef, 'Origin': S4U_BASE,
   'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'same-site'
 }; }
-// v12.3: ANTI-BURST sports4u. Gate e edge applicano una blocklist per-IP
-// ('fuck off dont scrape me', 23B) dopo raffiche di richieste; ogni
-// richiesta durante il blocco lo ESTENDE. Cooldown globale 90s: durante il
-// blocco le stanze s4u falliscono subito senza traffico e la cascade auto
-// serve un altro provider.
-let s4uBlockedUntil = 0;
-function s4uBlocked() { return Date.now() < s4uBlockedUntil; }
-function s4uNoteBlock() {
-  const until = Date.now() + 90 * 1000;
-  if (until > s4uBlockedUntil) s4uBlockedUntil = until;
-  s4uStat.blocked = (s4uStat.blocked || 0) + 1;
-}
-function s4uIsFuckOff(txt) { return /fuck off|dont scrape/i.test(String(txt || '')); }
-// v12.3: MUTEX PoW - il gate e' per-referer: canali diversi richiesti in
-// parallelo = N challenge in raffica = blocco. Un PoW per volta.
-let s4uGateChain = Promise.resolve();
-function s4uGateLock(fn) {
-  const run = s4uGateChain.then(fn, fn);
-  s4uGateChain = run.catch(() => {});
-  return run;
-}
 function b64uToBytes(s) {
   s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4) s += '=';
@@ -1960,22 +1885,12 @@ async function s4uEarn(playRef) {
   const now = Date.now();
   const hit = s4uGateCache.get(playRef);
   if (hit && hit.until > now + 60 * 1000) return hit.clearance;
-  if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
-  // v12.3: PoW serializzato (un challenge/verify per volta su tutto il worker)
-  return s4uGateLock(async () => {
-    const hit2 = s4uGateCache.get(playRef);
-    if (hit2 && hit2.until > Date.now() + 60 * 1000) return hit2.clearance;
   for (let t = 0; t < S4U_GATE_MAX_TRIES; t++) {
-    if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
     if (t) await new Promise(r => setTimeout(r, S4U_GATE_BACKOFF));
     try {
       const rc = await fetchT(S4U_BASE + '/api/gate/challenge',
         { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body: '{}', cf: S4U_NO_CF }, 12000);
-      if (!rc.ok) {
-        const tb = await rc.text().catch(() => '');
-        if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u gate: blocco anti-burst IP (pausa 90s)'); }
-        s4uStat.fail++; continue;
-      }
+      if (!rc.ok) { s4uStat.fail++; continue; }
       const ch = await rc.json().catch(() => null);
       const d = ch && ch.data;
       if (!d || !d.salt || !d.prefix || !d.token) { s4uStat.fail++; continue; }
@@ -1994,11 +1909,7 @@ async function s4uEarn(playRef) {
         lay, sty, calc, sig: 0, ms, proof: bytesToB64u(proof) });
       const rv = await fetchT(S4U_BASE + '/api/gate/verify',
         { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }), body, cf: S4U_NO_CF }, 12000);
-      if (!rv.ok) {
-        const tb = await rv.text().catch(() => '');
-        if (s4uIsFuckOff(tb)) { s4uNoteBlock(); throw new Error('s4u verify: blocco anti-burst IP (pausa 90s)'); }
-        s4uStat.fail++; continue;
-      }
+      if (!rv.ok) { s4uStat.fail++; continue; }
       const vj = await rv.json().catch(() => null);
       const clearance = vj && vj.data && vj.data.clearance;
       if (!clearance) { s4uStat.fail++; continue; }
@@ -2010,18 +1921,24 @@ async function s4uEarn(playRef) {
     } catch (e) { s4uStat.fail++; }
   }
   throw new Error('s4u gate non superato (rate limit): riprova tra ~1 minuto');
-  });
 }
 // feed-list del canale (nessun gate). Cache 120s. Ordine: healthy prima.
-// v12.2: retry singolo (1.2s) su risposta non-ok / errore di rete quando non
-// c'e' cache buona: i vuoti momentanei non devono affondare la stanza.
-async function s4uStreamsOnce(channelId) {
+async function s4uStreams(channelId) {
+  const now = Date.now();
+  const e = s4uFeedsCache.get(channelId);
+  if (e && now - e.t < S4U_FEEDS_TTL && e.feeds.length) return e.feeds;
   let r;
   try {
     r = await fetchT(S4U_BASE + '/api/streams/channels/' + encodeURIComponent(channelId),
       { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, 9000);
-  } catch (err) { return null; }
-  if (!r.ok) return null;
+  } catch (err) {
+    // v12.2: un secondo tentativo (stesso provider) prima di dichiarare KO.
+    try {
+      r = await fetchT(S4U_BASE + '/api/streams/channels/' + encodeURIComponent(channelId),
+        { headers: { 'User-Agent': S4U_UA, 'Accept': 'application/json', 'Referer': S4U_BASE + '/', 'Origin': S4U_BASE }, cf: S4U_NO_CF }, 9000);
+    } catch (err2) { if (e && e.feeds.length) return e.feeds; s4uStat.fail++; return null; }
+  }
+  if (!r.ok) { if (e && e.feeds.length) return e.feeds; s4uStat.fail++; return null; }
   const j = await r.json().catch(() => null);
   const data = (j && Array.isArray(j.data)) ? j.data : [];
   const feeds = data.map(s => ({
@@ -2032,26 +1949,16 @@ async function s4uStreamsOnce(channelId) {
   // ordina: health good prima, poi hd > fhd > sd > unknown, hevc penalizzato
   const rank = f => (f.health === 'good' ? 100 : 0)
     + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
-       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
+       /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : 20)
     + (f.hevc ? -12 : 0);
   feeds.sort((a, b) => rank(b) - rank(a));
-  return feeds.length ? feeds : null;
-}
-async function s4uStreams(channelId) {
-  const now = Date.now();
-  const e = s4uFeedsCache.get(channelId);
-  if (e && now - e.t < S4U_FEEDS_TTL && e.feeds.length) return e.feeds;
-  let feeds = await s4uStreamsOnce(channelId);
-  if (!feeds || !feeds.length) {
-    await new Promise(r => setTimeout(r, 1200));
-    feeds = await s4uStreamsOnce(channelId);
-  }
-  if (feeds && feeds.length) { s4uFeedsCache.set(channelId, { feeds, t: Date.now() }); s4uStat.feeds++; return feeds; }
-  return (e && e.feeds.length) ? e.feeds : null;
+  if (feeds.length) { s4uFeedsCache.set(channelId, { feeds, t: now }); s4uStat.feeds++; return feeds; }
+  if (e && e.feeds.length) return e.feeds;   // lista vecchia: meglio di niente
+  s4uStat.fail++;                            // v12.2: il KO ora si vede in /debug
+  return null;
 }
 // watch: ticket edge per un ref (cache S4U_TICKET_TTL). Rende {url}
 async function s4uWatch(refId, playRef, clearance) {
-  if (s4uBlocked()) throw new Error('s4u watch in cooldown anti-burst (90s)');
   const now = Date.now();
   const e = s4uTicketCache.get(refId);
   if (e && e.until > now) return e;
@@ -2059,11 +1966,7 @@ async function s4uWatch(refId, playRef, clearance) {
     { method: 'POST', headers: s4uHeaders(playRef, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ref: refId, gate: clearance }), cf: S4U_NO_CF }, 12000);
   if (r.status === 401) { s4uStat.fail++; throw new Error('s4u watch gate_required'); }
-  if (r.status === 403) {
-    const tb = await r.text().catch(() => '');
-    if (s4uIsFuckOff(tb)) s4uNoteBlock();
-    s4uStat.fail++; throw new Error('s4u watch 403' + (s4uIsFuckOff(tb) ? ' (anti-burst)' : ''));
-  }
+  if (r.status === 403) { s4uStat.fail++; throw new Error('s4u watch 403'); }
   if (!r.ok) { s4uStat.fail++; throw new Error('s4u watch ' + r.status); }
   const j = await r.json().catch(() => null);
   const url = j && j.data && j.data.streamUrl;
@@ -2072,25 +1975,6 @@ async function s4uWatch(refId, playRef, clearance) {
   s4uTicketCache.set(refId, ent);
   s4uStat.watch++;
   return ent;
-}
-// v12.2: /api/watch a volte risponde streamUrl RELATIVO (/p/<ticket>/<ref>/live.m3u8?_b=..,
-// visto sui feed RAW tipo Sky Sport Tennis). Restituisce la lista di URL
-// assoluti da provare in ordine: [assoluto tale e quale] oppure
-// [base-OK-cachata, pagina play sports4u.st, edge1..edge6.sports4u.st].
-// Il pattern assoluto visto in produzione e' https://edgeN.sports4u.st/p/...
-function s4uAbsUrls(raw) {
-  const s = String(raw || '');
-  if (/^https?:\/\//i.test(s)) return [s];
-  const path = s.startsWith('/') ? s : ('/' + s);
-  const cands = [];
-  const cached = (Date.now() - s4uRelBase.t < 10 * 60 * 1000) ? s4uRelBase.host : '';
-  if (cached) cands.push(cached + path);
-  if (!cands.includes(S4U_BASE + path)) cands.push(S4U_BASE + path);
-  for (let i = 1; i <= 6; i++) {
-    const b = 'https://edge' + i + '.sports4u.st' + path;
-    if (!cands.includes(b)) cands.push(b);
-  }
-  return cands;
 }
 // /s4ufeeds?ch=<slug> : report diagnostico feed sports4u (senza gate)
 async function s4uFeedsReport(u) {
@@ -2407,7 +2291,10 @@ async function live(u,P,env,legacy) {
     if (p==='vavoo') return !!(c.vv||c.vavoo||c.vid6||c.vid7);
     if (p==='daddy') return !!c.daddy;
     return false; });
-  if (!available.length) return R('NESSUN provider mappato per '+c.name,200,TXT());
+  if (!available.length) return R('NESSUN provider mappato per '+c.name,502,TXT());
+  // v12.2: UN canale = UN provider. "home" in CHANNELS forza la scelta;
+  // altrimenti vale il primo provider mappato. Mai la cascata.
+  const homeProv = (c.home && available.includes(c.home)) ? c.home : available[0];
 
   // v10.46: PROVIDER ROOM - stanza esclusiva per provider.
   // Se l'utente ha esplicitato 1 provider (/daddy, /ntv, /vavoo, ?p=daddy),
@@ -2430,22 +2317,8 @@ async function live(u,P,env,legacy) {
     // Stanza esclusiva: SOLO il provider scelto. Nessun fallback.
     tryOrder = [prefList[0]];
   } else {
-    // Modalita' auto (/live senza ?p=): cascade come prima, ma con preferiti primi
-    const ordered=[];
-    for (const p of prefList) if (available.includes(p)&&!ordered.includes(p)) ordered.push(p);
-    const fallback=[];
-    for (const p of available) if (!ordered.includes(p)) fallback.push(p);
-    fallback.sort((a,b)=>provRank(c.slug,b)-provRank(c.slug,a));
-    for (const p of fallback) ordered.push(p);
-    const good=ordered.filter(p=>segFailCount(c.slug,p)<SEGFAIL_MAX);
-    const bad=ordered.filter(p=>segFailCount(c.slug,p)>=SEGFAIL_MAX);
-    const finalOrder=good.concat(bad);
-    const cbLive=finalOrder.filter(p=>!cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p) && !isSkipped(c.slug,p));
-    const cbFrozen=finalOrder.filter(p=>cbInCooldown(c.slug,p) && !cbInHardBlock(c.slug,p) && !cbInPermBlock(c.slug,p));
-    const hurt=k=>lagBad(k)||h265Bad(k);
-    tryOrder=cbLive.filter(p=>!hurt(c.slug+'|'+p))
-      .concat(cbLive.filter(p=>hurt(c.slug+'|'+p)),cbFrozen);
-    if (!tryOrder.length) tryOrder=finalOrder;
+    // v12.2: UN SOLO provider, quello di casa del canale. Niente cascata.
+    tryOrder = [homeProv];
   }
 
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
@@ -2459,16 +2332,7 @@ async function live(u,P,env,legacy) {
       const selq=((u.searchParams.get('sq')||'').toLowerCase());
       const ids=[];
       if (selq==='hd') { if (c.sczb) ids.push(c.sczb); if (c.scz) ids.push(c.scz); }
-      else {
-        if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb);
-        // v12.3: playlist OK ma segmenti KO (seg-fail accumulati): la variante
-        // HD sopravvive spesso quando il FHD muore (visto su Zona DAZN: seg 504
-        // con playlist valida). Rotazione su SEG-FAIL, non solo su fetch-fail.
-        if (c.sczb && segFailCount(c.slug,'scz')>=SEGFAIL_EARLY) {
-          ids.length=0; ids.push(c.sczb); if (c.scz) ids.push(c.scz);
-          log('scz '+c.slug+' seg-fail: variante HD provata prima');
-        }
-      }
+      else { if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb); }
       for (const id of ids) {
         try {
           const e=await sczPlayback(id);
@@ -2490,44 +2354,18 @@ async function live(u,P,env,legacy) {
     // (clearance cachata 25'), ticket watch ttl 150s. Referer = pagina play.
     s4u: async (ctxIn) => {
       if (!c.s4u) return null;
-      if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
         const feeds=await s4uStreams(c.s4u);
-        if (!feeds||!feeds.length) { cbRecordFail(c.slug,'s4u'); return null; }
+        if (!feeds||!feeds.length) { s4uStat.fail++; cbRecordFail(c.slug,'s4u'); return null; }
         const sfN=parseInt(u.searchParams.get('sf')||'0',10)||0;
-        let feed=(sfN>=1&&sfN<=feeds.length)?feeds[sfN-1]:feeds[0];
-        // v12.3: senza ?sf= preferisci il feed H264 sano: feeds[0] puo' essere
-        // HEVC e su TV senza supporto HEVC = schermo nero senza errore.
-        if (!sfN) {
-          const h264=feeds.find(f=>!f.hevc&&(!f.health||!/bad/i.test(f.health)));
-          if (h264&&h264!==feed) { log('s4u '+c.slug+' feed h264 preferito: '+h264.streamId); feed=h264; }
-        }
+        const feed=(sfN>=1&&sfN<=feeds.length)?feeds[sfN-1]:feeds[0];
         const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feed.streamId);
         const clearance=await s4uEarn(playRef);
         const tk=await s4uWatch(feed.ref,playRef,clearance);
-        // v12.2: streamUrl a volte RELATIVO (/p/<ticket>/<ref>/live.m3u8):
-        // prova le basi candidate; la prima che serve #EXTM3U vince e viene
-        // ricordata (s4uRelBase) per le chiamate successive.
-        const absList=s4uAbsUrls(tk.url);
-        if (absList[0]!==tk.url) s4uStat.rel++;
-        let lastE=null;
-        for (let i=0;i<absList.length;i++) {
-          try {
-            const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),9000);
-            if (absList[i]!==tk.url) {
-              s4uStat.relOk++;
-              s4uRelBase.host=absList[i].replace(/^(https?:\/\/[^\/]+).*$/i,'$1');
-              s4uRelBase.t=Date.now();
-            }
-            log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK'+(absList[i]!==tk.url?' (rel->'+absList[i].slice(0,44)+')':''));
-            return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,absList[i],
-              Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
-          } catch (e) {
-            lastE=e;
-            if (i<absList.length-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+(e&&e.message)+'), provo prossima');
-          }
-        }
-        throw (lastE||new Error('s4u nessuna base ha servito la playlist'));
+        const txt=await fetchUpstreamPl('s4u|'+c.slug,tk.url,s4uEdgeHeaders(playRef),9000);
+        log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK');
+        return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,tk.url,
+          Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
       } catch (e) {
         log('s4u '+c.slug+' fallito ('+(e&&e.message)+')');
         cbRecordFail(c.slug,'s4u');
@@ -2622,7 +2460,7 @@ async function live(u,P,env,legacy) {
     }
   };
   if (lw && Date.now()-lw.t<PL_STALE_MS) {
-    for (const prov of allProvs) {
+    for (const prov of tryOrder) {
       const ck=ckOf(prov);
       const ent=plCache.get(ck);
       if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
@@ -2665,7 +2503,7 @@ async function live(u,P,env,legacy) {
 
   // v10.42: graceful retry - se tutti KO ma c'era un vincitore recente, servi
   // l'ultima playlist buona invece di un errore (playback continua)
-  for (const prov of allProvs) {
+  for (const prov of tryOrder) {
     const ck=ckOf(prov);
     const ent=plCache.get(ck);
     if (ent&&Date.now()-ent.t<CLAMP_RELEASE_MS) {
@@ -2683,10 +2521,11 @@ async function live(u,P,env,legacy) {
     return R('ERRORE: provider '+prefList[0].toUpperCase()+' KO per '+c.name+
       ' (stanza esclusiva: nessun fallback). Ultimo: '+lastErr+
       '\nRiprova tra qualche secondo o togli ?p='+prefList[0]+' per la modalita\' auto.'+
-      '\n/why?ch='+c.slug,200,TXT());
+      '\n/why?ch='+c.slug,502,TXT());
   }
-  return R('ERRORE: provider KO ('+tryOrder.join(' -> ')+') per '+c.name+'. Ultimo: '+lastErr+
-    '\n/why?ch='+c.slug,200,TXT());
+  return R('ERRORE: provider '+tryOrder[0].toUpperCase()+' KO per '+c.name+
+    ' (un solo provider per canale, nessun ripiego). Ultimo: '+lastErr+
+    '\n/why?ch='+c.slug,502,TXT());
 }
 
 // --- RISCRITTURA -----------------------------------------------------------
@@ -2907,14 +2746,6 @@ async function seg(u,req,env) { countReq('seg');
       return R('upstream timeout',504,TXT());
     }
     r=signed.resp;
-    // v12.3: 403 sports4u = blocco anti-burst: nessun retry (estenderebbe il
-    // blocco), nota il cooldown globale e rispondi subito. Il player passa
-    // ad altro provider via cascade alla prossima richiesta playlist.
-    if (r.status===403 && /sports4u/i.test(effTarget)) {
-      recordSegFail(ch,prov); s4uNoteBlock();
-      log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
-      return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
-    }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
     if (r.status===429 || r.status===503) {
@@ -3381,7 +3212,7 @@ function debug() {
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'SCZ: playback='+sczStat.playback+' ok='+sczStat.ok+' fail='+sczStat.fail+' retry='+sczStat.retry+' rotate='+sczStat.rotate+' plCache='+sczPlCache.size,
-    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
+    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
@@ -3426,7 +3257,6 @@ const M3U_META={
  'dazn-10':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'dazn-11':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'dazn-zona':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-zona-serie-a':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'eurosport-1':['Eurosport IT','',TLSP+'eurosport-1-es.png'],
  'eurosport-2':['Eurosport IT','',TLSP+'eurosport-2-es.png'],
  'sky-cinema-uno':['Sky Cinema IT','',TL+'sky-cinema-uno-it.png'],
@@ -3489,15 +3319,9 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
-    'PROVIDERS: scz (ScoreZone FHD/HD) | s4u (Sports4U) | ntv | vavoo | daddy','',
-    'PLAYLIST: usa /live?ch=<slug> per ogni canale (cascade auto + graceful',
-    '          retry). Le rotte /scz /s4u sono per DEBUG (stanza esclusiva,',
-    '          nessun fallback: se il provider e KO rispondono testo, non m3u8).',
-    'v12.3:    anti-burst s4u (cooldown 90s + PoW serializzato + no warm),',
-    '          feed H264 preferito, rotazione scz FHD->HD sui seg-fail.','',
-    '  /live?ch=<slug>                cascade auto: scz -> s4u -> ntv -> vavoo -> daddy',
+    'PROVIDERS: scz (ScoreZone FHD/HD, rotta /scz) | s4u (Sports4U basket+fallback Sky, rotta /s4u) | ntv | vavoo | daddy','',
+    '  /live?ch=<slug>                UN provider per canale (campo home): nessun ripiego',
     '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
-    '  /sz?ch=<slug o nome>           v12.2: ALIAS di /scz (playlist repo)',
     '  /scz?ch=<slug>&sq=hd           forza variante HD (sczb)',
     '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
     '  /s4u?ch=<slug>&sf=2            feed sports4u N specifico',
@@ -3513,6 +3337,8 @@ function uso(P) { return [VER,'',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     '',
+    'v12.2: NIENTE CASCATA. /live usa un solo provider per canale (home o',
+    '       primo mappato); /sczfeeds esiste; errori = HTTP 502.',
     'v12.1: scz+s4u CABLATI nella cascade (la v12.0 li aveva solo come',
     '       librerie), m3uGen implementata, kaizu rimosso del tutto, mappa',
     '       canali +Football/Legend/DAZN 1/10/11/MediasetExtra/CacciaEPesca.',
