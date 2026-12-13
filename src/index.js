@@ -1,4 +1,36 @@
 // ============================================================================
+// TVNOW-CF v13.2 - SOLO I 16 CANALI DEL REPO + S4U SENZA PLAYLIST SCADUTA
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v13.2 (13/12/2026) - Test chiuso sui 16 canali di channels.json del repo
+// scorezone-channels, con le URL esatte della playlist (/scz?ch=.. /s4u?ch=..).
+//   1) S4U PLAYLIST SCADUTA (causa dei segmenti 404 su Sky Sport Basket):
+//      la playlist riscritta contiene /p/<ticket>/..., il ticket vive 150s.
+//      Due strade la rendevano vecchia: plCache (fino a 500s) e il fallback
+//      'prevTxt' di fetchUpstreamPl che, se la fetch fresca falliva, restituiva
+//      la playlist precedente (vista di 173s con MEDIA-SEQUENCE fermo).
+//      FIX: per s4u niente plCache e niente fallback prevTxt -> playlist
+//      sempre viva o errore pulito (feed 120s + ticket 50s restano in cache).
+//   2) DEADLINE SCZ 45s (era 28s): scorezone risponde in 6-30s e la stanza
+//      veniva tagliata mentre la CDN stava ancora servendo (RAI 3/4, 20
+//      Mediaset, Mediaset Extra visti a 26-30s).
+//   3) ERRORI CHIARI: prima 'Ultimo: scz: null'. Ora la causa vera
+//      ('scz fhd: upstream 502', 'scz retry: ...', 's4u: ...').
+//   4) EUROSPORT 2: i due ID scorezone (e22aa453.., b7b60feb..) rispondono
+//      404 'Channel unavailable' da due prove dirette: il canale NON esiste
+//      piu' su scorezone (il catalogo ha solo EUROSPORT 1). passato a ntv 879.
+//      La voce del repo usa /scz?ch=eurosport-2: per farla partire va cambiato
+//      il provider in channels.json (ntv) o usata l'URL /live?ch=eurosport-2.
+//   5) RINNOVO CHIRURGICO (niente piu' interruzioni quando qualcosa scade):
+//      - token scorezone: rinnovato in BACKGROUND quando mancano < 2 minuti
+//        (il player usa sempre un token valido, non aspetta mai);
+//      - ticket sports4u: rinnovato in background quando mancano < 20s;
+//      - clearance sports4u (gate): riguadagnata in background a < 3 minuti;
+//      - /seg: se un segmento torna 401/403/404/410 (token o ticket scaduto)
+//        il worker prende il nuovo, ricostruisce la STESSA url del segmento e
+//        la riprova una volta. Il player non riparte da capo.
+//   6) NESSUN altro canale toccato: pin e ID restano quelli della v13.1.
+//
 // TVNOW-CF v13.1 - S4U GATE GLOBALE + RETRY WATCH 401 + TIMEOUT REALI SCZ
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
@@ -267,10 +299,14 @@ const SEG_TIMEOUT = 10000;  // v10.43: era 6s
 // v13.1: deadline per provider. s4u a freddo: feeds 18s + gate 22s + watch
 // 20s + playlist 12s > 22s del v13.0 (che uccideva la stanza a meta' con
 // 'The operation was aborted' - log del 14/12). Altri provider: 30s.
-const PROV_TIMEOUT_MS = 28000;    // scz/ntv/vavoo/daddy (era 20s)
+const PROV_TIMEOUT_MS = 28000;    // v13.2: scz ha un budget suo (vedi sotto)
 const PROV_TIMEOUT_S4U = 65000;    // v13.1: solo s4u
 const LIVE_DEADLINE_MS = 30000;   // v10.46: era 30s. v13.1: 30s per tutti
 const LIVE_DEADLINE_S4U = 70000;   // v13.1: solo s4u
+// v13.2: scorezone e' il provider piu' lento (playback 6-13s + playlist fino a
+// 14s + retry token). A 28s la stanza moriva mentre la CDN rispondeva.
+const PROV_TIMEOUT_SCZ = 45000;    // v13.2: solo scz
+const LIVE_DEADLINE_SCZ = 50000;   // v13.2: solo scz
 const SEG_BUFFER_MAX = 8 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
@@ -307,7 +343,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.1';
+const VER = 'TVNOW-CF v13.2';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -422,7 +458,7 @@ const CHANNELS = [
   { slug:'dazn-zona', name:'DAZN Zona', prov:'scz', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', prov:'scz', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'scz', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
   { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -1058,7 +1094,9 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
   return p.then(txt => { plFetchCache.set(key,{t:Date.now(),txt,inflight:null}); return txt; })
     .catch(err => {
       plFetchCache.delete(key);
-      if (prevTxt) return prevTxt;
+      // v13.2: per s4u la vecchia playlist e' VELENO: contiene /p/<ticket>/
+      // scaduto (visto 173s) -> player con segmenti 404. Meglio errore pulito.
+      if (prevTxt && !/^s4u\|/.test(key)) return prevTxt;
       throw err;
     }); }
 function withSegSingleFlight(key,fn) {
@@ -1196,7 +1234,9 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     } catch (e) {}
     try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
   }
-  plCacheSet(ck,out);
+  // v13.2: la playlist s4u contiene /p/<ticket>/... (ttl 150s). In plCache
+  // restava buona 500s -> il player riceveva segmenti 404. Non la cache-iamo.
+  if (prov!=='s4u') plCacheSet(ck,out);
   if (ctx&&ctx.winKey) lastWin.set(ctx.winKey,{prov,t:Date.now()});
   return R(out,200,HLS_NO_CACHE());
 }
@@ -1834,16 +1874,41 @@ const SCZ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
 const SCZ_NO_CF = { cacheTtl: 0, cacheEverything: false };
 const SCZ_MAX_RETRY = 3;               // v12.2: era 2. 503 a raffica transitori su playback
 const sczPlCache = new Map();            // channelId -> {url, exp}
+const sczRefreshBusy = new Set();        // v13.2: rinnovo token in corso
 const sczStat = { playback: 0, ok: 0, fail: 0, rotate: 0, retry: 0 };
 function sczHeaders(extra) { return Object.assign({
   'User-Agent': SCZ_UA, 'Accept': 'application/json',
   'Referer': SCZ_REF, 'Origin': SCZ_ORIGIN }, extra || {}); }
 function sczInvalidate(id) { sczPlCache.delete(id); }
 // POST playback con cache + retry sui 403/429 (rate limit transitorio)
+// v13.2: RINNOVO IN ANTICIPO del token playback (nessuna attesa del player).
+// Quando al token restano meno di 2 minuti, si chiede quello nuovo in
+// background e si sostituisce in cache: il player non vede mai la scadenza.
+async function sczRefreshBg(id) {
+  if (sczRefreshBusy.has(id)) return;
+  sczRefreshBusy.add(id);
+  try {
+    bg(async () => {
+      try {
+        const r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
+          { method: 'POST', headers: sczHeaders(), cf: SCZ_NO_CF }, 12000);
+        if (!r.ok) return;
+        const j = await r.json().catch(() => null);
+        if (!j || !j.url) return;
+        const exp = (j.expiresAt && j.expiresAt > Date.now() + 60000) ? j.expiresAt : Date.now() + 5 * 60 * 1000;
+        sczPlCache.set(id, { url: j.url, exp });
+        log('scz ' + id.slice(0, 8) + ' token rinnovato in anticipo');
+      } catch (e) {} finally { sczRefreshBusy.delete(id); }
+    });
+  } catch (e) { sczRefreshBusy.delete(id); }
+}
 async function sczPlayback(id) {
   const now = Date.now();
   const e = sczPlCache.get(id);
-  if (e && e.exp - 60000 > now) return e;
+  if (e && e.exp - 60000 > now) {
+    if (e.exp - now < 120000) sczRefreshBg(id);   // v13.2: scade tra poco
+    return e;
+  }
   for (let i = 0; i < SCZ_MAX_RETRY; i++) {
     if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 700 + 400 * i)); }  // v12.2: backoff 700/1100/1500
     let r;
@@ -2023,13 +2088,18 @@ function s4uCalc(seed, ops) {
 // per challenge/verify e' la pagina play del canale corrente - il server NON
 // lega la clearance al referer, come dimostra il riuso cross-channel del
 // browser). Mutex PoW globale anti-raffica.
-async function s4uEarn(playRef) {
+async function s4uEarn(playRef, force) {
   const now = Date.now();
-  if (s4uGateGlobal.clearance && s4uGateGlobal.until > now + 60 * 1000) return s4uGateGlobal.clearance;
+  if (!force && s4uGateGlobal.clearance && s4uGateGlobal.until > now + 60 * 1000) {
+    // v13.2: clearance in scadenza -> la riguadagno in background (il player
+    // continua a usare quella valida nel frattempo).
+    if (s4uGateGlobal.until - now < 180000) { try { bg(() => s4uEarn(playRef, true).catch(() => {})); } catch (e) {} }
+    return s4uGateGlobal.clearance;
+  }
   if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
   // v12.3: PoW serializzato (un challenge/verify per volta su tutto il worker)
   return s4uGateLock(async () => {
-    if (s4uGateGlobal.clearance && s4uGateGlobal.until > Date.now() + 60 * 1000) return s4uGateGlobal.clearance;
+    if (!force && s4uGateGlobal.clearance && s4uGateGlobal.until > Date.now() + 60 * 1000) return s4uGateGlobal.clearance;
   for (let t = 0; t < S4U_GATE_MAX_TRIES; t++) {
     if (s4uBlocked()) throw new Error('s4u gate in cooldown anti-burst (90s)');
     if (t) await new Promise(r => setTimeout(r, S4U_GATE_BACKOFF));
@@ -2147,7 +2217,11 @@ async function s4uWatch(refId, playRef, clearance) {
 async function s4uWatchGate(refId, playRef) {
   const clearance = await s4uEarn(playRef);
   try {
-    return await s4uWatch(refId, playRef, clearance);
+    const tk = await s4uWatch(refId, playRef, clearance);
+    // v13.2: ticket in scadenza -> ne prendo uno nuovo in background, cosi' il
+    // player non trova mai segmenti 404 a meta' visione.
+    if (tk.until - Date.now() < 20000) { try { bg(() => s4uWatch(refId, playRef, clearance).catch(() => {})); } catch (e) {} }
+    return tk;
   } catch (e) {
     if (/gate_required/.test(String(e && e.message))) {
       s4uGateDrop();
@@ -2547,6 +2621,7 @@ async function live(u,P,env,legacy) {
         } catch (e) {
           sczInvalidate(id);
           sczStat.rotate++;
+          whyMsg='scz '+(id===c.scz?'fhd':'hd')+': '+(e&&e.message);
           log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' fallita ('+(e&&e.message)+'), ruoto');
           cbRecordFail(c.slug,'scz');
         }
@@ -2568,6 +2643,7 @@ async function live(u,P,env,legacy) {
             Object.assign({},baseCtx,ctxIn||{},{prov:'scz',ref:SCZ_REF,origin:SCZ_ORIGIN}));
         } catch (e2) {
           sczInvalidate(id);
+          whyMsg='scz retry: '+(e2&&e2.message);
           log('scz '+c.slug+' retry token nuovo fallito ('+(e2&&e2.message)+')');
           cbRecordFail(c.slug,'scz');
         }
@@ -2628,6 +2704,7 @@ async function live(u,P,env,legacy) {
         }
         throw (lastE||new Error('s4u nessuna base ha servito la playlist'));
       } catch (e) {
+        whyMsg='s4u: '+(e&&e.message);
         log('s4u '+c.slug+' fallito ('+(e&&e.message)+')');
         cbRecordFail(c.slug,'s4u');
         return null;
@@ -2743,17 +2820,20 @@ async function live(u,P,env,legacy) {
 
   let lastErr='nessun provider provato';
   let firstErrObj=null;
+  let whyMsg='';   // v13.2: ultima causa reale di KO (esce nel 503)
   for (const prov of tryOrder) {
     // v13.1: budget/deadline per provider (s4u: 65/70s, altri: 28/30s)
+    // v13.2: scz 45/50s (CDN lenta ma viva)
     const isS4U=(prov==='s4u');
-    const provDeadline=isS4U?LIVE_DEADLINE_S4U:LIVE_DEADLINE_MS;
-    const provTimeout=isS4U?PROV_TIMEOUT_S4U:PROV_TIMEOUT_MS;
+    const isScz=(prov==='scz');
+    const provDeadline=isS4U?LIVE_DEADLINE_S4U:(isScz?LIVE_DEADLINE_SCZ:LIVE_DEADLINE_MS);
+    const provTimeout=isS4U?PROV_TIMEOUT_S4U:(isScz?PROV_TIMEOUT_SCZ:PROV_TIMEOUT_MS);
     const remaining=provDeadline-(Date.now()-t0Live);
     if (remaining<3000) break;
     try {
       const res=await withTimeout(provs[prov]({}),Math.min(provTimeout,remaining),prov+' timeout');
       if (res) return res;
-      lastErr=prov+': null';
+      lastErr=whyMsg||(prov+': null');
       roomRecordFail(c.slug,prov);
     } catch (e) {
       const msg=e&&e.message?e.message:String(e);
@@ -2955,6 +3035,50 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   return out.join('\n'); }
 
 // --- ROTTA /seg ------------------------------------------------------------
+// v13.2: RINNOVO CHIRURGICO DEL SEGMENTO. Se un segmento torna 401/403/404/410
+// il token (scz), il ticket (s4u) o il token ntv sono scaduti. Qui si prende il
+// nuovo e si ricostruisce la STESSA URL del segmento: il player non si accorge
+// di niente e non riparte da capo.
+async function refreshSegUrl(ch, prov, target, ref) {
+  const c = findCh(ch);
+  if (!c) return null;
+  const baseOf = s => s.substring(0, s.lastIndexOf('/') + 1);
+  const oldBase = baseOf(target);
+  const tail = target.slice(oldBase.length);
+  try {
+    if (prov === 'scz') {
+      for (const id of [c.scz, c.sczb].filter(Boolean)) {
+        sczInvalidate(id);
+        const e = await sczPlayback(id);
+        const nb = baseOf(e.url);
+        if (nb !== oldBase) { log('refresh scz ' + ch + ': token nuovo, segmento riprovato'); return nb + tail; }
+      }
+      return null;
+    }
+    if (prov === 's4u') {
+      const m = target.match(/\/p\/([^/]+)\/([^/]+)\//);
+      if (!m) return null;
+      const refId = m[2];
+      const feeds = await s4uStreams(c.s4u);
+      const feed = (feeds && (feeds.find(f => f.ref === refId) || feeds[0])) || null;
+      if (!feed) return null;
+      const playRef = S4U_BASE + '/play/channel/' + encodeURIComponent(c.s4u) + '?copy=' + encodeURIComponent(feed.streamId);
+      s4uTicketCache.delete(refId);
+      const tk = await s4uWatchGate(feed.ref, playRef);
+      const nb = baseOf(s4uAbsUrls(tk.url)[0]);
+      if (nb !== oldBase) { log('refresh s4u ' + ch + ': ticket nuovo, segmento riprovato'); return nb + tail; }
+      return null;
+    }
+    if (prov === 'ntv') {
+      if (!c.ntv) return null;
+      const tk = await ntvToken(c.ntv, c.slug);
+      const nb = baseOf(tk.m3u8);
+      if (nb !== oldBase) { log('refresh ntv ' + ch + ': token nuovo, segmento riprovato'); return nb + tail; }
+      return null;
+    }
+  } catch (e) { log('refresh ' + prov + ' ' + ch + ' fallito: ' + (e && e.message)); }
+  return null;
+}
 async function seg(u,req,env) { countReq('seg');
   const target=u.searchParams.get('u');
   if (!target) return R('uso: /seg?u=<url>',200,TXT());
@@ -2963,7 +3087,7 @@ async function seg(u,req,env) { countReq('seg');
   const ch=u.searchParams.get('ch')||'';
   const prov=u.searchParams.get('p')||'';
   const strict264=u.searchParams.get("strict264")==="1";
-  const effTarget = strict264 ? stripHevc(target) : target;
+  let effTarget = strict264 ? stripHevc(target) : target;
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
   const o=u.searchParams.get('o'); if (o) h['Origin']=o;
   const rangeParam=u.searchParams.get('range');
@@ -3013,6 +3137,17 @@ async function seg(u,req,env) { countReq('seg');
       recordSegFail(ch,prov); s4uNoteBlock();
       log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
       return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
+    }
+    // v13.2: token/ticket scaduto -> prendo il nuovo e riprovo lo STESSO
+    // segmento (una volta sola). 404/410 = percorso vecchio, 401 = token.
+    if (attempts===1 && ch && prov && (r.status===401||r.status===404||r.status===410||
+        (r.status===403 && !/sports4u/i.test(effTarget)))) {
+      const nu = await refreshSegUrl(ch, prov, effTarget, ref);
+      if (nu && nu !== effTarget) {
+        log('seg '+(ch||'?')+'/'+(prov||'?')+' '+r.status+': scaduto, rinnovo e riprovo');
+        effTarget = nu;
+        continue;
+      }
     }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
