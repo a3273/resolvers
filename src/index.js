@@ -1,4 +1,12 @@
 // ============================================================================
+// TVNOW-CF v12.3 - FIX LINK RELATIVO SPORTS4U
+//
+// v12.3 (13/12/2026) - Sports4U: /api/watch poteva tornare un percorso
+//   relativo (es. /p/AQJr.../live.m3u8). Ora s4uWatch lo rende assoluto
+//   (//host -> https:, /p/... -> S4U_BASE, senza schema -> https:), poi
+//   controlla che stia su host s4u. Cosi' basket/tennis/mix ripartono.
+//   Inoltre s4uStat.verify++ quando il gate passa.
+// ============================================================================
 // TVNOW-CF v12.2 - PROVIDER INDIPENDENTI, UN CANALE = UN PROVIDER
 //
 // v12.2 (13/12/2026) - Niente cascata tra provider, nemmeno in auto.
@@ -207,7 +215,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v12.2';
+const VER = 'TVNOW-CF v12.3';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1916,6 +1924,7 @@ async function s4uEarn(playRef) {
       const ttl = (vj.data.ttl && vj.data.ttl > 60) ? vj.data.ttl : 1800;
       const ent = { clearance, until: now + ttl * 1000 };
       s4uGateCache.set(playRef, ent);
+      s4uStat.verify++;
       s4uStat.gate++;
       return clearance;
     } catch (e) { s4uStat.fail++; }
@@ -1969,8 +1978,16 @@ async function s4uWatch(refId, playRef, clearance) {
   if (r.status === 403) { s4uStat.fail++; throw new Error('s4u watch 403'); }
   if (!r.ok) { s4uStat.fail++; throw new Error('s4u watch ' + r.status); }
   const j = await r.json().catch(() => null);
-  const url = j && j.data && j.data.streamUrl;
+  // v12.3: /api/watch ora torna un percorso relativo (/p/<token>/<ref>/live.m3u8).
+  // Senza host, fetch lo rifiuta ("Fetch API cannot load") -> 502 su ogni canale s4u.
+  // Qui lo rendiamo assoluto: //host -> https:, /p/... -> S4U_BASE, altro -> https://
+  let url = j && j.data && j.data.streamUrl;
   if (!url) { s4uStat.fail++; throw new Error('s4u watch senza streamUrl'); }
+  url = String(url).trim();
+  if (url.startsWith('//')) url = 'https:' + url;
+  else if (url.startsWith('/')) url = S4U_BASE + url;
+  else if (!/^https?:/i.test(url)) url = 'https://' + url;
+  if (!/^https:\/\/[^/]+\//i.test(url)) { s4uStat.fail++; throw new Error('s4u watch url non valido: ' + url.slice(0, 60)); }
   const ent = { url, until: now + S4U_TICKET_TTL };
   s4uTicketCache.set(refId, ent);
   s4uStat.watch++;
