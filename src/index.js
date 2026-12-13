@@ -1,4 +1,25 @@
 // ============================================================================
+// TVNOW-CF v12.1 - COMPLETAMENTO RILASCIO SCOREZONE (fix della v12.0 WIP)
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v12.1 (13/12/2026) - La v12.0 aveva le librerie scz/s4u ma NON le aveva
+//   cablate nel router live (allProvs era ancora ['kaizu',...] e il map
+//   provs non aveva le stanze scz/s4u: /scz cadeva nella cascade ntv).
+//   FIX:
+//   1) CASCADE COMPLETA: allProvs=['scz','s4u','ntv','vavoo','daddy'],
+//      stanze provs.scz (varianti ?sq=fhd|hd, rotazione scz->sczb) e
+//      provs.s4u (feed ?sf=N, gate PoW via s4uEarn, ticket s4uWatch).
+//   2) RIMOSSO kaizu (helper kz* gia' assenti: stanza era dead-code).
+//   3) NUOVA MAPPA: +Sky Sport Football (FHD/HD), +Sky Sport Legend (s4u),
+//      dazn-1 scz 9ac57... + s4u dazn.dazn.it, +dazn-10, +dazn-11,
+//      +Mediaset Extra, +Caccia e Pesca (ID dal catalogo verificato
+//      testscore.pxxl.pro 13/12/2026, 4365 canali).
+//   4) IMPLEMENTATA m3uGen (la rotta /m3u della v12.0 crashava: ReferenceError).
+//      /m3u?g=gruppo&p=provider&scz=1&fmt=two
+//   5) why()/probe()/resolveForDiag/elencoCanali/uso() aggiornati ai 5 provider.
+//   6) warm(): rimosso blocco kzFetchList (helper inesistente).
+//   7) sczStat.ok++ ora contato davvero nella stanza scz.
+// ============================================================================
 // TVNOW-CF v12.0 - PROVIDER SCOREZONE + SPORTS4U (BASKET) + VAVOO + DADDY
 // Deploy: https://resolvers.simone-scorrano-2011.workers.dev
 //
@@ -172,7 +193,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 20000;  // v10.46: era 22s. Stanza esclusiva non ha bisogno di cascade budget
 const LIVE_DEADLINE_MS = 22000;  // v10.46: era 30s. Stanza esclusiva: un provider, un timeout
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v12.0';
+const VER = 'TVNOW-CF v12.1';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -275,12 +296,16 @@ const CHANNELS = [
   { slug:'sky-sport-f1', name:'Sky Sport F1', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
+  { slug:'sky-sport-football', name:'Sky Sport Football', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-sport-bar', name:'Sky Sport Bar (PrimeVideo)', scz:'182e8295b0698ff01ab0d25c', sczb:'428ebf951ec21f17c2f3efb0', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-sport-mix', name:'Sky Sport Mix', scz:'', sczb:'', s4u:'SkySportMix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-1', name:'DAZN 1', scz:'', sczb:'', s4u:'', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'sky-sport-legend', name:'Sky Sport Legend', scz:'', sczb:'', s4u:'SkySportLegend.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-1', name:'DAZN 1', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-4', name:'DAZN 4', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-10', name:'DAZN 10', scz:'35b17b07fe8ffc17d0af9c1d', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'dazn-11', name:'DAZN 11', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-zona', name:'DAZN Zona', scz:'5db98a4c068a2cc60223cc9b', sczb:'dfc66efa384282b363233bff', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   { slug:'eurosport-2', name:'Eurosport 2', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
@@ -316,12 +341,14 @@ const CHANNELS = [
   { slug:'canale-5', name:'Canale 5', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'20-mediaset', name:'20 Mediaset', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rete-4', name:'Rete 4', scz:'c8488a21837685c5e150e411', sczb:'f8deed36b03d19f4e5bbd43f', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'mediaset-extra', name:'Mediaset Extra', scz:'654b8608aa04191857e1761b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'tv8', name:'TV8', scz:'dabf7787f2b05496c19ae7b9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'nove', name:'NOVE', scz:'dd607911cfb6509c7810deb4', sczb:'50e89c4a53eec19e80855896', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rsi-la-1', name:'RSI La 1', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
   { slug:'rsi-la-2', name:'RSI La 2', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
   { slug:'sportitalia', name:'Sportitalia', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'super-tennis', name:'Super Tennis', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' }
+  { slug:'super-tennis', name:'Super Tennis', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'caccia-e-pesca', name:'Caccia e Pesca', scz:'d4332ae9040e7ffff36ce364', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' }
 ];
 const ALIASES = {
   'dazn':'dazn-1','dazn-zona-mia':'dazn-zona','dazn-tre':'dazn-3','dazn-due':'dazn-2','zona-dazn':'dazn-zona','serie-a':'sky-sport-serie-a',
@@ -329,7 +356,7 @@ const ALIASES = {
   'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno',
   'rai-4':'rai-3','italia1':'italia-1','canale5':'canale-5','la-7':'la7','rai4k':'rai-4k',
   'sky-atlantic-italy':'sky-atlantic','sky-arte-italy':'sky-arte','sportitalia-plus':'sportitalia',
-  'sky-sport-nba':'sky-sport-basket'
+  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona', 'sky-caccia':'caccia-e-pesca'
 };
 
 // --- UTILITIES -------------------------------------------------------------
@@ -346,11 +373,11 @@ function findCh(q) {
   return BY_KEY.get(k) || null;
 }
 function elencoCanali() {
-  const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>   [k]=kaizu [n]=ntv [v]=vavoo [d]=daddy',
-    '  kaizu extra: /kaizu?ch=<slug>&kz=N|kzcc=IT|kzq=uhd|kzall=1    /kzfeeds?ch=<slug>'];
+  const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>   [s]=scz [4]=s4u [n]=ntv [v]=vavoo [d]=daddy',
+    '  scz: ?sq=fhd|hd forza variante    s4u: ?sf=N feed specifico'];
   for (const c of CHANNELS) {
-    const flags=(c.kz?'k':'-')+(c.ntv?'n':'-')+((c.vv||c.vavoo||c.vid6||c.vid7)?'v':'-')+(c.daddy?'d':'-');
-    L.push('  '+c.slug.padEnd(22)+'['+flags+'] '+(c.kz||'').slice(0,42));
+    const flags=(c.scz||c.sczb?'s':'-')+(c.s4u?'4':'-')+(c.ntv?'n':'-')+((c.vv||c.vavoo||c.vid6||c.vid7)?'v':'-')+(c.daddy?'d':'-');
+    L.push('  '+c.slug.padEnd(22)+'['+flags+'] '+c.name);
   }
   return L.join('\n'); }
 function stripBust(url) {
@@ -458,12 +485,12 @@ function adaptReport(u) {
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
-    const keys = pv?[adaptKey(slug,pv)]:['kaizu','ntv','vavoo','daddy'].map(p=>adaptKey(slug,p));
+    const keys = pv?[adaptKey(slug,pv)]:['scz','s4u','ntv','vavoo','daddy'].map(p=>adaptKey(slug,p));
     for (const k of keys) { const a=chAdapt.get(k); if (a) { a.extraSegs=0; a.lastBad=0; a.retries=0; a.fails=0; a.segLat=0; a.latN=0; } }
     L.push('reset: '+keys.join(', '));
     return L.join('\n');
   }
-  const keys = q ? ['kaizu','ntv','vavoo','daddy'].map(p=>adaptKey(findCh(q)?findCh(q).slug:q,p))
+  const keys = q ? ['scz','s4u','ntv','vavoo','daddy'].map(p=>adaptKey(findCh(q)?findCh(q).slug:q,p))
                  : Array.from(chAdapt.keys()).sort();
   if (!keys.length) return L.concat(['nessuna misura: guarda un canale, poi /adapt']).join('\n');
   for (const k of keys) {
@@ -2234,9 +2261,10 @@ async function live(u,P,env,legacy) {
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
   const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
-  const allProvs=['kaizu','ntv','vavoo','daddy'];
+  const allProvs=['scz','s4u','ntv','vavoo','daddy'];
   const available=allProvs.filter(p => {
-    if (p==='kaizu') return !!c.kz;
+    if (p==='scz') return !!(c.scz||c.sczb);
+    if (p==='s4u') return !!c.s4u;
     if (p==='ntv') return !!c.ntv;
     if (p==='vavoo') return !!(c.vv||c.vavoo||c.vid6||c.vid7);
     if (p==='daddy') return !!c.daddy;
@@ -2285,30 +2313,53 @@ async function live(u,P,env,legacy) {
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
 
   const provs={
-    // v11.0: PROVIDER KAIZU. Stream list Nuvio -> feed kaizu -> manifest HLS.
-    // Handle effimeri: se il manifest fallisce (400 invalid-handle / 503)
-    // invalida la lista e ruota sul feed successivo (max KZ_MAX_TRIES).
-    kaizu: async (ctxIn) => {
-      if (!c.kz) return null;
-      const kzSel=kzSelFrom(u);
-      for (let attempt=0; attempt<KZ_MAX_TRIES; attempt++) {
-        let pick=null;
-        try { pick=await kzPick(c.slug,c.kz,kzSel,attempt); }
-        catch (e) { break; }
-        if (!pick) { cbRecordFail(c.slug,'kaizu'); return null; }
+    // v12.1: PROVIDER SCZ (ScoreZone / CNCverse). Variante ?sq=fhd|hd,
+    // rotazione scz->sczb su errore. Segmenti richiedono Origin/Referer
+    // scorezonetv.cv (aggiunti dal proxy /seg via ctx ref+origin).
+    scz: async (ctxIn) => {
+      if (!c.scz && !c.sczb) return null;
+      const selq=((u.searchParams.get('sq')||'').toLowerCase());
+      const ids=[];
+      if (selq==='hd') { if (c.sczb) ids.push(c.sczb); if (c.scz) ids.push(c.scz); }
+      else { if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb); }
+      for (const id of ids) {
         try {
-          const txt=await fetchUpstreamPl('kaizu|'+c.slug,pick.url,kzHeaders(),9000);
-          kzStat.manifest++;
-          log('kaizu '+c.slug+' feed#'+pick.feedN+' '+pick.cc+' '+pick.quality+' OK');
-          return await emitPlaylist(ckOf('kaizu'),c.slug,'kaizu',txt,pick.url,
-            Object.assign({},baseCtx,ctxIn||{},{prov:'kaizu',ref:KZ_REF,origin:'https://nuviosports.xyz'}));
+          const e=await sczPlayback(id);
+          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),9000);
+          sczStat.ok++;
+          log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' OK');
+          return await emitPlaylist(ckOf('scz'),c.slug,'scz',txt,e.url,
+            Object.assign({},baseCtx,ctxIn||{},{prov:'scz',ref:SCZ_REF,origin:SCZ_ORIGIN}));
         } catch (e) {
-          kzStat.failManifest++; kzInvalidate(c.slug);
-          log('kaizu '+c.slug+' feed#'+pick.feedN+' fallito ('+(e&&e.message)+'), ruoto');
-          cbRecordFail(c.slug,'kaizu');
+          sczInvalidate(id);
+          sczStat.rotate++;
+          log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' fallita ('+(e&&e.message)+'), ruoto');
+          cbRecordFail(c.slug,'scz');
         }
       }
       return null;
+    },
+    // v12.1: PROVIDER S4U (Sports4U). Feed ?sf=N, gate PoW via s4uEarn
+    // (clearance cachata 25'), ticket watch ttl 150s. Referer = pagina play.
+    s4u: async (ctxIn) => {
+      if (!c.s4u) return null;
+      try {
+        const feeds=await s4uStreams(c.s4u);
+        if (!feeds||!feeds.length) { cbRecordFail(c.slug,'s4u'); return null; }
+        const sfN=parseInt(u.searchParams.get('sf')||'0',10)||0;
+        const feed=(sfN>=1&&sfN<=feeds.length)?feeds[sfN-1]:feeds[0];
+        const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feed.streamId);
+        const clearance=await s4uEarn(playRef);
+        const tk=await s4uWatch(feed.ref,playRef,clearance);
+        const txt=await fetchUpstreamPl('s4u|'+c.slug,tk.url,s4uEdgeHeaders(playRef),9000);
+        log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK');
+        return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,tk.url,
+          Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
+      } catch (e) {
+        log('s4u '+c.slug+' fallito ('+(e&&e.message)+')');
+        cbRecordFail(c.slug,'s4u');
+        return null;
+      }
     },
     vavoo: async (ctxIn) => {
       if (!c.vv&&!c.vavoo&&!c.vid6&&!c.vid7) return null;
@@ -2734,12 +2785,23 @@ async function seg(u,req,env) { countReq('seg');
 
 // --- DIAGNOSTICA -----------------------------------------------------------
 async function resolveForDiag(prov,c) {
-  if (prov==='kaizu') {
-    if (!c.kz) return null;
-    const sel=kzSelFrom(null);
-    const pick=await kzPick(c.slug,c.kz,sel,0);
-    if (!pick) return null;
-    return {url:pick.url,headers:kzHeaders(),label:'KAIZU'};
+  if (prov==='scz') {
+    if (!c.scz && !c.sczb) return null;
+    try {
+      const e=await sczPlayback(c.scz||c.sczb);
+      return {url:e.url,headers:sczHeaders({'Accept':'*/*'}),label:'SCZ'};
+    } catch (err) { return null; }
+  }
+  if (prov==='s4u') {
+    if (!c.s4u) return null;
+    try {
+      const feeds=await s4uStreams(c.s4u);
+      if (!feeds||!feeds.length) return null;
+      const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feeds[0].streamId);
+      const clearance=await s4uEarn(playRef);
+      const tk=await s4uWatch(feeds[0].ref,playRef,clearance);
+      return {url:tk.url,headers:s4uEdgeHeaders(playRef),label:'S4U'};
+    } catch (err) { return null; }
   }
   if (prov==='ntv') {
     if (!c.ntv) return null;
@@ -2767,8 +2829,8 @@ async function why(u,env) {
   const c=findCh(q);
   if (!c) return 'canale non mappato: '+q;
   const L=['=== PERCHE\' '+c.name+' ===',''];
-  for (const prov of ['kaizu','ntv','vavoo','daddy']) {
-    const mapped=prov==='kaizu'?!!c.kz:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+  for (const prov of ['scz','s4u','ntv','vavoo','daddy']) {
+    const mapped=prov==='scz'?!!(c.scz||c.sczb):prov==='s4u'?!!c.s4u:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
     L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOL':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
@@ -3040,9 +3102,10 @@ async function warm() { const t0=Date.now();
   const ntvList=CHANNELS.filter(c=>c.ntv);
   for (let i=0;i<ntvList.length;i+=8)
     await Promise.all(ntvList.slice(i,i+8).map(async c => { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }));
-  const kzList=CHANNELS.filter(c=>c.kz);
-  for (let i=0;i<Math.min(kzList.length,12);i+=4)
-    await Promise.all(kzList.slice(i,i+4).map(async c => { try{await kzFetchList(c.slug,c.kz);ok++}catch(e){err++} }));
+  // v12.1: kaizu warm rimosso (provider abbandonato, helper assenti).
+  //   scz/s4u NON vengono warmati: i loro upstream hanno rate limit
+  //   aggressivi (403 a raffica su playback, gate PoW) e il warm serve poco
+  //   (il token si ottiene alla prima richiesta del player, ~300ms).
   const vvList=CHANNELS.filter(c=>c.vv||c.vavoo||c.vid6||c.vid7);
   for (let i=0;i<vvList.length;i+=4)
     await Promise.all(vvList.slice(i,i+4).map(async c => { try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7,c.vv);ok++}catch(e){err++} }));
@@ -3055,7 +3118,7 @@ async function probe(u) {
   const c=findCh(q);
   if (!c) return 'canale non mappato\n\n'+elencoCanali();
   const L=['PROBE '+c.name,''];
-  for (const pv of ['kaizu','ntv','vavoo','daddy']) {
+  for (const pv of ['scz','s4u','ntv','vavoo','daddy']) {
     L.push(pv+': '+adaptLine(c.slug,pv));
     const s=servedSeq.get(c.slug+'|'+pv);
     if (s) L.push('   seq '+s.seq+' ('+Math.round((Date.now()-s.t)/1000)+'s fa)');
@@ -3063,8 +3126,8 @@ async function probe(u) {
     if (st) L.push('   plState lastSeq '+st.lastSeq+' clampAt '+(st.clampAt?Math.round((Date.now()-st.clampAt)/1000)+'s fa':'no'));
   }
   L.push('');
-  for (const pv of ['kaizu','ntv','vavoo','daddy']) {
-    const has=pv==='kaizu'?!!c.kz:pv==='ntv'?!!c.ntv:pv==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+  for (const pv of ['scz','s4u','ntv','vavoo','daddy']) {
+    const has=pv==='scz'?!!(c.scz||c.sczb):pv==='s4u'?!!c.s4u:pv==='ntv'?!!c.ntv:pv==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
     if (!has) continue;
     try { const R0=await resolveForDiag(pv,c);
       L.push(pv.toUpperCase()+': '+(R0?'OK':'null'));
@@ -3136,33 +3199,136 @@ function debug() {
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
-    'KAIZU: lista='+kzStat.list+' manifest='+kzStat.manifest+' fail='+kzStat.failManifest+' pick='+kzStat.pick+' noFeed='+kzStat.noFeed+' feedCache='+kzFeedCache.size,
+    'SCZ: playback='+sczStat.playback+' ok='+sczStat.ok+' fail='+sczStat.fail+' retry='+sczStat.retry+' rotate='+sczStat.rotate+' plCache='+sczPlCache.size,
+    'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail,
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
+// --- ROTTA /m3u (v12.1) ------------------------------------------------------
+// Playlist M3U generata al volo dalla mappa CHANNELS. Base per i file del Repo.
+//   /m3u                  tutti i canali servibili, URL /live?ch=<slug>
+//   /m3u?g=sky            filtro gruppo (match parziale, case-insensitive)
+//   /m3u?p=scz            URL con provider fissato: /live?ch=<slug>&p=scz
+//   /m3u?scz=1            solo canali scz/s4u con URL stanza /scz?ch= o /s4u?ch=
+//   /m3u?fmt=two          alias di scz=1 (i "due provider" del repo)
+// Loghi verificati HTTP 200 il 13/12/2026 (tv-logo / wikimedia).
+const TL='https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/italy/';
+const TLSP='https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/spain/';
+const WM='https://upload.wikimedia.org/wikipedia/commons/';
+const M3U_META={
+ 'sky-sport-24':['Sky Sport IT','SkySport24.it',TL+'sky-sport-24-it.png'],
+ 'sky-sport-uno':['Sky Sport IT','SkySportUno.it',TL+'sky-sport-uno-it.png'],
+ 'sky-sport-calcio':['Sky Sport IT','SkySportCalcio.it',TL+'sky-sport-calcio-it.png'],
+ 'sky-sport-arena':['Sky Sport IT','SkySportArena.it',TL+'sky-sport-arena-it.png'],
+ 'sky-sport-max':['Sky Sport IT','SkySportMax.it',TL+'sky-sport-max-it.png'],
+ 'sky-sport-f1':['Sky Sport IT','SkySportF1.it',TL+'sky-sport-f1-it.png'],
+ 'sky-sport-motogp':['Sky Sport IT','SkySportMotoGP.it',TL+'sky-sport-motogp-it.png'],
+ 'sky-sport-golf':['Sky Sport IT','SkySportGolf.it',TL+'sky-sport-golf-it.png'],
+ 'sky-sport-football':['Sky Sport IT','',TL+'sky-sport-football-it.png'],
+ 'sky-sport-bar':['Sky Sport IT','',TL+'sky-sport-bar-it.png'],
+ 'sky-sport-basket':['Sky Sport IT','SkySportBasket.it',TL+'sky-sport-nba-it.png'],
+ 'sky-sport-tennis':['Sky Sport IT','SkySportTennis.it',TL+'sky-sport-tennis-it.png'],
+ 'sky-sport-mix':['Sky Sport IT','skyit.sky-sport-mix.it',TL+'sky-sport-mix-it.png'],
+ 'sky-sport-legend':['Sky Sport IT','SkySportLegend.it',TL+'sky-sport-legend-it.png'],
+ 'sky-sport-serie-a':['Sky Sport IT','',TL+'sky-sport-serie-a-it.png'],
+ 'sky-calcio-251':['Sky Calcio','SkySport251.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
+ 'sky-calcio-252':['Sky Calcio','SkySport252.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
+ 'sky-calcio-253':['Sky Calcio','SkySport253.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
+ 'sky-calcio-254':['Sky Calcio','',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
+ 'dazn-1':['DAZN IT','dazn.dazn.it',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-2':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-3':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-4':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-10':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-11':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'dazn-zona':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
+ 'eurosport-1':['Eurosport IT','',TLSP+'eurosport-1-es.png'],
+ 'eurosport-2':['Eurosport IT','',TLSP+'eurosport-2-es.png'],
+ 'sky-cinema-uno':['Sky Cinema IT','',TL+'sky-cinema-uno-it.png'],
+ 'sky-cinema-action':['Sky Cinema IT','',TL+'sky-cinema-action-it.png'],
+ 'sky-cinema-comedy':['Sky Cinema IT','',TL+'sky-cinema-comedy-it.png'],
+ 'sky-cinema-collection':['Sky Cinema IT','',TL+'sky-cinema-collection-it.png'],
+ 'sky-cinema-romance':['Sky Cinema IT','',TL+'sky-cinema-romance-it.png'],
+ 'sky-cinema-family':['Sky Cinema IT','',TL+'sky-cinema-family-it.png'],
+ 'sky-cinema-drama':['Sky Cinema IT','',TL+'sky-cinema-drama-it.png'],
+ 'sky-cinema-suspense':['Sky Cinema IT','',TL+'sky-cinema-suspense-it.png'],
+ 'sky-uno':['Sky Intrattenimento','',TL+'sky-uno-it.png'],
+ 'sky-atlantic':['Sky Intrattenimento','',TL+'sky-atlantic-it.png'],
+ 'sky-arte':['Sky Intrattenimento','',TL+'sky-arte-it.png'],
+ 'sky-serie':['Sky Intrattenimento','',TL+'sky-serie-it.png'],
+ 'sky-crime':['Sky Intrattenimento','',TL+'sky-crime-it.png'],
+ 'rai-1':['Italy FTA','',TL+'rai-1-it.png'],
+ 'rai-2':['Italy FTA','',TL+'rai-2-it.png'],
+ 'rai-3':['Italy FTA','',TL+'rai-3-it.png'],
+ 'rai-4':['Italy FTA','',TL+'rai-4-it.png'],
+ 'rai-5':['Italy FTA','',TL+'rai-5-it.png'],
+ 'rai-4k':['Italy FTA',''],
+ 'rai-sport':['Sport IT','',TL+'rai-sport-it.png'],
+ 'rai-news-24':['Italy FTA','',TL+'rai-news-24-it.png'],
+ 'la7':['Italy FTA','',TL+'la7-it.png'],
+ 'la7d':['Italy FTA','',TL+'la7d-it.png'],
+ 'italia-1':['Italy FTA','',TL+'italia1-it.png'],
+ 'canale-5':['Italy FTA','',TL+'canale5-it.png'],
+ '20-mediaset':['Italy FTA',''],
+ 'rete-4':['Italy FTA','',TL+'rete4-it.png'],
+ 'tv8':['Italy FTA','',TL+'tv8-it.png'],
+ 'nove':['Italy FTA','',TL+'nove-it.png'],
+ 'rsi-la-1':['Italy FTA',''],
+ 'rsi-la-2':['Italy FTA',''],
+ 'mediaset-extra':['Italy FTA','',TL+'mediaset-extra-it.png'],
+ 'caccia-e-pesca':['Italy FTA','',TL+'caccia-pesca-it.png'],
+ 'sportitalia':['Sport IT',''],
+ 'super-tennis':['Sport IT','',TL+'super-tennis-it.png']
+};
+function m3uGen(u,P) {
+  const g=(u.searchParams.get('g')||'').toLowerCase();
+  const p=(u.searchParams.get('p')||'').toLowerCase();
+  const twoMode=u.searchParams.get('scz')==='1'||u.searchParams.get('fmt')==='two';
+  const lines=['#EXTM3U'];
+  let n=0;
+  for (const c of CHANNELS) {
+    const m=M3U_META[c.slug]||[];
+    const group=m[0]||'Vari', tvg=m[1]||'', logo=m[2]||'';
+    const hasScz=!!(c.scz||c.sczb), hasS4u=!!c.s4u;
+    const hasOld=!!(c.ntv||c.vv||c.vavoo||c.vid6||c.vid7||c.daddy);
+    if (!hasScz&&!hasS4u&&!hasOld) continue;
+    if (twoMode&&!hasScz&&!hasS4u) continue;
+    if (g&&group.toLowerCase().indexOf(g)<0) continue;
+    let url;
+    if (twoMode) url=hasScz?('/scz?ch='+c.slug):('/s4u?ch='+c.slug);
+    else url='/live?ch='+c.slug+(p?'&p='+p:'');
+    lines.push('#EXTINF:-1 tvg-id="'+tvg+'" tvg-logo="'+logo+'" group-title="'+group+'",'+c.name);
+    lines.push(P+url);
+    n++;
+  }
+  return lines.join('\n')+'\n';
+}
 function uso(P) { return [VER,'',
-    'PROVIDERS: kaizu (nuovo, decine di feed Sky/DAZN/Eurosport IT fino 4K) | ntv | vavoo (sistemato full-id) | daddy (fastpath hdm1)','',
-    '  /live?ch=<slug>                cascade auto: kaizu -> ntv -> vavoo -> daddy',
-    '  /kaizu?ch=<slug>               solo provider kaizu',
-    '  /kaizu?ch=<slug>&kz=3          kaizu feed N specifico',
-    '  /kaizu?ch=<slug>&kzq=uhd       kaizu qualita\': uhd|fhd|hd|sd|raw|any',
-    '  /kaizu?ch=<slug>&kzcc=UK       kaizu paese feed: IT (default) | UK | ALL',
-    '  /kaizu?ch=<slug>&kzall=1       kaizu disattiva filtro paese',
-    '  /kzfeeds?ch=<slug>             elenco feed kaizu disponibili per canale',
+    'PROVIDERS: scz (ScoreZone FHD/HD, rotta /scz) | s4u (Sports4U basket+fallback Sky, rotta /s4u) | ntv | vavoo | daddy','',
+    '  /live?ch=<slug>                cascade auto: scz -> s4u -> ntv -> vavoo -> daddy',
+    '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
+    '  /scz?ch=<slug>&sq=hd           forza variante HD (sczb)',
+    '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
+    '  /s4u?ch=<slug>&sf=2            feed sports4u N specifico',
+    '  /sczfeeds?ch=<slug>            varianti ScoreZone del canale (FHD/HD)',
+    '  /s4ufeeds?ch=<slug>            feed sports4u con health/qualita',
+    '  /m3u                           playlist M3U completa (?g= gruppo, ?p= provider, ?scz=1 due provider)',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
-    '  /why?ch=<slug>                 tempi playlist e segmento + validazione',
+    '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
     '  /probe?ch=<slug>               stato plState (lastSeq, clamp)',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     '',
-    'v11.0: KAIZU (pattern addon nuviosports.xyz, handle effimeri + rotazione feed),',
-    '       VAVOO full-id + firma vypn, DADDY fastpath wideiptv.top/hdm1.',''].join('\n'); }
+    'v12.1: scz+s4u CABLATI nella cascade (la v12.0 li aveva solo come',
+    '       librerie), m3uGen implementata, kaizu rimosso del tutto, mappa',
+    '       canali +Football/Legend/DAZN 1/10/11/MediasetExtra/CacciaEPesca.',
+    'v11.0: VAVOO full-id + firma vypn, DADDY fastpath wideiptv.top/hdm1.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
