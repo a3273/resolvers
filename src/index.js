@@ -1,5 +1,7 @@
 // ============================================================================
-// TVNOW-CF v11.12 - SPORTS4U (sports4u.st)
+// TVNOW-CF v11.15 - SPORTS4U (sports4u.st)
+// v11.15 - Solo cambio di versione: /debug ora dice v11.15 (la v11.12
+//         mostrava ancora v11.11 perche' la costante VER era rimasta vecchia).
 //
 // v11.12 - Nuovo provider sports4u.st, quello che ha TUTTI i canali Sky:
 //   MotoGP, Basket (NBA), Max, Mix, 24, Uno, Calcio, Arena, F1, Golf, Tennis.
@@ -385,7 +387,7 @@ let lastAutoWarm = 0;
 const PROV_TIMEOUT_MS = 26000;  // v11.2: 26s. Kaizu a freddo (lista+feed+manifest) arriva a 20s
 const LIVE_DEADLINE_MS = 30000;  // v11.2: 30s. Un solo provider: il tempo che serve, senza cascata
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v11.11';
+const VER = 'TVNOW-CF v11.15';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
