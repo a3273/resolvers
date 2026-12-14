@@ -1,4 +1,20 @@
 // ============================================================================
+// TVNOW-CF v13.6 - SPORTS4U MIX/LEGEND: SEGMENTI DIRETTI, STESSO PROFILO DELLA PLAYLIST
+// v13.6 (14/12/2026, dopo i test della v13.5):
+//   - Sky Sport Mix ora trova il feed (ID corretto) e la playlist arriva 200.
+//   - Sky Sport Tennis e Basket partono; Mix e Legend restano su 'Rete retry'
+//     perche' i SEGMENTI ricevono 403 'fuck off dont scrape me'.
+//   - Prova: lo stesso link del segmento, chiesto da un altro indirizzo (o dal
+//     browser), risponde 403: il biglietto vale solo per chi lo ha chiesto.
+//     Quindi il segmento deve uscire dalla STESSA strada della playlist.
+//   v13.6 cambia per s4u:
+//     1) niente tier cache di Cloudflare sui segmenti (cacheTtl off): il tier
+//        esce da un altro indirizzo e l'edge risponde 'fuck off';
+//     2) stesso User-Agent della playlist (S4U_UA): prima per Legend usciva
+//        un Firefox mentre la playlist usava Chrome;
+//     3) 403: nuovo biglietto + secondo tentativo diretto prima di mollare,
+//        e pausa breve (25s) invece di 90s.
+//
 // TVNOW-CF v13.5 - SPORTS4U SISTEMATO (MIX, LEGEND, 403 NON SEMPRE UN BLOCCO)
 // v13.5 (14/12/2026, dopo i test del player): i due canali sports4u del repo
 // (Sky Sport Mix, Sky Sport Legend) non partivano. Cause trovate:
@@ -378,7 +394,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.5';
+const VER = 'TVNOW-CF v13.6';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1325,8 +1341,10 @@ async function warmSeg(abs,ctx,force) {
   if (/newkso|ksohls/i.test(abs)) { h['Referer']='https://www.newkso.ru/'; h['Origin']='https://www.newkso.ru'; }
   else if (ref.includes('thedaddy')||ref.includes('dembed')) { h['Referer']='https://dembed.st/'; h['Origin']='https://dembed.st'; }
   try {
+    const opt={ch,prov,timeoutMs:SEG_TIMEOUT};
+    if (prov==='s4u') opt.skipCfCache=true;  // v13.6: stessa strada della playlist
     await withSegSingleFlight(segCacheKey(abs)+'|r1',
-      () => fetchSegmentWithCache(abs,h,null,{ch,prov,timeoutMs:SEG_TIMEOUT}));
+      () => fetchSegmentWithCache(abs,h,null,opt));
   } catch (e) {}
 }
 
@@ -2097,8 +2115,8 @@ function s4uEdgeHeaders(playRef) { return {
 // serve un altro provider.
 let s4uBlockedUntil = 0;
 function s4uBlocked() { return Date.now() < s4uBlockedUntil; }
-function s4uNoteBlock() {
-  const until = Date.now() + 90 * 1000;
+function s4uNoteBlock(ms) {
+  const until = Date.now() + (ms || 90 * 1000);
   if (until > s4uBlockedUntil) s4uBlockedUntil = until;
   s4uStat.blocked = (s4uStat.blocked || 0) + 1;
 }
@@ -3160,6 +3178,9 @@ async function seg(u,req,env) { countReq('seg');
   const strict264=u.searchParams.get("strict264")==="1";
   let effTarget = strict264 ? stripHevc(target) : target;
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
+  // v13.6: per s4u lo stesso profilo della playlist (prima Legend usciva con
+  // un Firefox mentre la playlist usava Chrome: l'edge puo' rifiutare).
+  if (prov==='s4u') h['User-Agent']=S4U_UA;
   const o=u.searchParams.get('o'); if (o) h['Origin']=o;
   const rangeParam=u.searchParams.get('range');
   const playerRange=req&&req.headers?req.headers.get('Range'):null;
@@ -3187,6 +3208,9 @@ async function seg(u,req,env) { countReq('seg');
     attempts++;
     validatedBuf=null;
     const o2={ch,prov,timeoutMs:SEG_TIMEOUT};
+    // v13.6: per s4u niente tier cache CF (esce da un altro indirizzo del
+    // biglietto -> 'fuck off'). Il cache API (caches.default) resta attivo.
+    if (prov==='s4u') o2.skipCfCache=true;
     if (attempts>=2) { o2.skipApiCache=true; o2.skipCfCache=true; }
     try {
       if (range) {
@@ -3208,9 +3232,18 @@ async function seg(u,req,env) { countReq('seg');
     if (r.status===403 && /sports4u/i.test(effTarget)) {
       const tb=await r.clone().text().catch(()=>'');
       if (s4uIsFuckOff(tb) || !ch || !prov) {
-        recordSegFail(ch,prov); s4uNoteBlock();
+        // v13.6: prima di fermare il provider, un secondo tentativo DIRETTO
+        // (nuovo biglietto, senza tier cache): il rifiuto puo' valere solo per
+        // la singola richiesta che e' uscita da un indirizzo diverso.
+        if (attempts<maxAttempts) {
+          const nu=await refreshSegUrl(ch,prov,effTarget,ref).catch(()=>null);
+          if (nu) effTarget=nu;
+          log('seg s4u 403: secondo tentativo diretto '+(ch||'?')+'/'+(prov||'?'));
+          continue;
+        }
+        recordSegFail(ch,prov); s4uNoteBlock(25000);
         log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
-        return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
+        return R('upstream 403 (s4u anti-burst, pausa 25s)',403,TXT());
       }
       if (attempts<maxAttempts) {
         const nu=await refreshSegUrl(ch,prov,effTarget,ref).catch(()=>null);
