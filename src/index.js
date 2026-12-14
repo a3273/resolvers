@@ -1,4 +1,19 @@
 // ============================================================================
+// TVNOW-CF v13.5 - SPORTS4U SISTEMATO (MIX, LEGEND, 403 NON SEMPRE UN BLOCCO)
+// v13.5 (14/12/2026, dopo i test del player): i due canali sports4u del repo
+// (Sky Sport Mix, Sky Sport Legend) non partivano. Cause trovate:
+//   1) SKY SPORT MIX: l'ID del canale era sbagliato ('SkySportMix.it'),
+//      quindi /api/streams/channels rispondeva vuoto e il worker diceva
+//      's4u: null'. L'ID giusto (dalla guida del sito) e'
+//      'skyit.sky-sport-mix.it'. Ora il feed RAW 1562625 si trova.
+//   2) 403 SCAMBIATO PER BLOCCO: ogni 403 dell'edge sports4u metteva tutto il
+//      provider in pausa 90s, anche quando era solo un biglietto (ticket)
+//      scaduto. Cosi' un segmento sbagliato fermava TUTTI i canali s4u per 90s.
+//      Ora: pausa solo se il corpo dice 'fuck off/dont scrape' (blocco vero);
+//      altrimenti rinnova il biglietto e riprova una volta.
+//   3) RINNOVO BIGLIETTO: refreshSegUrl per s4u scartava il biglietto nuovo se
+//      l'edge era lo stesso. Ora lo accetta (il percorso /p/<ticket>/... cambia).
+//
 // TVNOW-CF v13.4 - 16 CANALI DEL REPO, MAX SU SCOREZONE, NIENTE FALSO FREEZE
 // v13.4 (14/12/2026, dopo il test nel browser della v13.3 sui 16 canali):
 //   1) SKY SPORT MAX andava su Vavoo anche nel player (/live) mentre il repo
@@ -363,7 +378,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.4';
+const VER = 'TVNOW-CF v13.5';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -468,7 +483,8 @@ const CHANNELS = [
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-sport-mix', name:'Sky Sport Mix', prov:'s4u', scz:'', sczb:'', s4u:'SkySportMix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
+  { slug:'sky-sport-mix', name:'Sky Sport Mix', prov:'s4u', scz:'', sczb:'', s4u:'skyit.sky-sport-mix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-sport-legend', name:'Sky Sport Legend', prov:'s4u', scz:'', sczb:'', s4u:'SkySportLegend.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-1', name:'DAZN 1', prov:'ntv', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -1272,6 +1288,18 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
       if (next1) bg(() => warmSeg(next1,ctx));
     } catch (e) {}
     try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
+  }
+  // v13.5: SPORTS4U - il biglietto e' legato a chi lo chiede. Se il segmento
+  // lo chiede un'altra richiesta (altro IP in uscita) l'edge risponde
+  // 'fuck off dont scrape me'. Qui scarico l'ULTIMO segmento dentro la STESSA
+  // richiesta della playlist (stesso IP) e lo lascio in cache 120s: il player
+  // lo trova in cache. Attesa massima 3.5s, poi la playlist parte lo stesso.
+  if (published.length && prov==='s4u') {
+    try {
+      const last=published[published.length-1];
+      const wctx=Object.assign({},ctx,{ch:slug,prov:'s4u'});
+      await withTimeout(warmSeg(absSegUrl(last.url,baseUrl),wctx,true),3500,'warm s4u').catch(()=>{});
+    } catch (e) {}
   }
   // v13.2: la playlist s4u contiene /p/<ticket>/... (ttl 150s). In plCache
   // restava buona 500s -> il player riceveva segmenti 404. Non la cache-iamo.
@@ -3106,7 +3134,10 @@ async function refreshSegUrl(ch, prov, target, ref) {
       s4uTicketCache.delete(refId);
       const tk = await s4uWatchGate(feed.ref, playRef);
       const nb = baseOf(s4uAbsUrls(tk.url)[0]);
-      if (nb !== oldBase) { log('refresh s4u ' + ch + ': ticket nuovo, segmento riprovato'); return nb + tail; }
+      // v13.5: il biglietto cambia anche restando sullo stesso edge
+      // (/p/<ticket>/...): prima veniva scartato e il segmento non si riprovava.
+      const nu = nb + tail;
+      if (nu !== target) { log('refresh s4u ' + ch + ': ticket nuovo, segmento riprovato'); return nu; }
       return null;
     }
     if (prov === 'ntv') {
@@ -3170,13 +3201,26 @@ async function seg(u,req,env) { countReq('seg');
       return R('upstream timeout',504,TXT());
     }
     r=signed.resp;
-    // v12.3: 403 sports4u = blocco anti-burst: nessun retry (estenderebbe il
-    // blocco), nota il cooldown globale e rispondi subito. Il player passa
-    // ad altro provider via cascade alla prossima richiesta playlist.
+    // v12.3/v13.5: 403 sports4u. Solo il corpo 'fuck off / dont scrape' e' il
+    // blocco anti-burst vero: li' pausa 90s e nessun retry (un retry lo
+    // allunga). Un altro 403 e' un biglietto scaduto o un percorso vecchio:
+    // rinnovo il biglietto e riprovo UNA volta, senza fermare il provider.
     if (r.status===403 && /sports4u/i.test(effTarget)) {
-      recordSegFail(ch,prov); s4uNoteBlock();
-      log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
-      return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
+      const tb=await r.clone().text().catch(()=>'');
+      if (s4uIsFuckOff(tb) || !ch || !prov) {
+        recordSegFail(ch,prov); s4uNoteBlock();
+        log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
+        return R('upstream 403 (s4u anti-burst, pausa 90s)',403,TXT());
+      }
+      if (attempts<maxAttempts) {
+        const nu=await refreshSegUrl(ch,prov,effTarget,ref).catch(()=>null);
+        if (nu && nu!==effTarget) {
+          log('seg s4u 403 biglietto scaduto: rinnovo e riprovo '+(ch||'?')+'/'+(prov||'?'));
+          effTarget=nu; continue;
+        }
+      }
+      recordSegFail(ch,prov);
+      return R('upstream 403 (biglietto non valido) '+(tb||'').replace(/\s+/g,' ').slice(0,80),403,TXT());
     }
     // v13.2: token/ticket scaduto -> prendo il nuovo e riprovo lo STESSO
     // segmento (una volta sola). 404/410 = percorso vecchio, 401 = token.
