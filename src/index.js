@@ -1,5 +1,16 @@
 // ============================================================================
-// TVNOW-CF v13.3 - 16 CANALI DEL REPO + PLAYER CHE NON SI BLOCCA PIU'
+// TVNOW-CF v13.4 - 16 CANALI DEL REPO, MAX SU SCOREZONE, NIENTE FALSO FREEZE
+// v13.4 (14/12/2026, dopo il test nel browser della v13.3 sui 16 canali):
+//   1) SKY SPORT MAX andava su Vavoo anche nel player (/live) mentre il repo
+//      usa ScoreZone: /scz?ch=sky-sport-max funziona, /live dava 503 vavoo.
+//      FIX: prov 'vavoo' -> 'scz' per sky-sport-max.
+//   2) FALSO FREEZE: il controllo 'segnale fermo' guardava solo il numero di
+//      sequenza. Se la fonte ruota i segmenti senza cambiare MEDIA-SEQUENCE,
+//      dopo 48s il worker dava 503 (visto: 'FREEZE 50s' con scz che rispondeva
+//      in 170ms). FIX: fingerprint = seq + URL ultimo segmento, minimo 60s, e
+//      una playlist arrivata dal fallback 'prevTxt' (fetch fallita) non fa
+//      scattare il freeze.
+//
 // v13.3 (dopo il test nel browser del 13/12): il player restava su
 // "Caricamento..." perche' hls.js chiudeva la playlist a 12s e il worker
 // teneva in vita una fetch a meta' (inflight senza scadenza) che bloccava
@@ -352,7 +363,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.3';
+const VER = 'TVNOW-CF v13.4';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -451,7 +462,8 @@ const CHANNELS = [
   { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'ntv', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
   { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
   { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'ntv', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
-  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'vavoo', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'scz', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
   { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
@@ -670,6 +682,7 @@ const vavooHealth=new Map(), segFails=new Map();
 const cbFails=new Map(), cbCooldown=new Map();
 const plCache=new Map(), plState=new Map(), upFresh=new Map();
 const daddyEdgeFail=new Map(), plFetchCache=new Map();
+const plStaleAt=new Map();  // v13.4: quando fetchUpstreamPl torna il 'prevTxt' (fetch fallita)
 const lastWin=new Map(), freezeDetected=new Map();
 const byteSamples=new Map(), freezeSamples=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
@@ -840,6 +853,7 @@ function cleanupStaleState(force) {
   }
   for (const [k,v] of plState) if (v.t<cutoff) plState.delete(k);
   for (const [k,v] of upFresh) if (v.t<cutoff) upFresh.delete(k);
+  for (const [k,t] of plStaleAt) if (now-t>60000) plStaleAt.delete(k);  // v13.4
   for (const [k,h] of vavooHealth) if (h.t<cutoff) vavooHealth.delete(k);
   for (const [k,s] of provScore) if (s.t<cutoff) provScore.delete(k);
   for (const [k,t] of daddyEdgeFail) if (now-t>2*DADDY_EDGE_FAIL_TTL) daddyEdgeFail.delete(k);
@@ -948,17 +962,24 @@ function recordVavooFail(slug,idNum) {
 
 const plCacheSet = (ck,txt) => { if (ck) plCache.set(ck,{txt,t:Date.now()}); };
 
-function checkFreshOrThrow(key,upSeq,upTarget,prov,slug) {
+// v13.4: giudica il CONTENUTO, non solo il numero di sequenza.
+// fingerprint = seq + URL dell'ultimo segmento. Se la fonte ruota i segmenti
+// senza cambiare MEDIA-SEQUENCE (visto su scz) NON e' un freeze.
+// Una playlist arrivata dal fallback 'prevTxt' (fetch fallita) non fa scattare
+// il freeze: non e' una prova che la fonte sia ferma.
+function checkFreshOrThrow(key,upSeq,upTarget,prov,slug,lastSeg,stale) {
   const now=Date.now(); const st=upFresh.get(key);
-  if (!st || upSeq!==st.seq) {
-    upFresh.set(key,{seq:upSeq,t:now});
+  if (stale) { upFresh.set(key,{fp:st?st.fp:null,seq:upSeq,t:now}); return; }
+  const fp=String(upSeq)+'|'+(lastSeg||'');
+  if (!st || fp!==st.fp) {
+    upFresh.set(key,{fp,seq:upSeq,t:now});
     if (freezeDetected.has(key)) {
       freezeDetected.delete(key);
       segStat.freezeRecover++;
     }
     return;
   }
-  const maxAge = Math.max(20,(upTarget||4)*STALE_FACTOR)*1000;
+  const maxAge = Math.max(60,(upTarget||4)*STALE_FACTOR)*1000;  // v13.4: era 20s
   if (now-st.t>maxAge) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
@@ -1104,12 +1125,14 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
     if (!txt.includes('#EXTM3U')) throw new Error('upstream '+r.status);
     return txt; })(),tmo,'playlist timeout');
   plFetchCache.set(key,{t:now,inflight:p,it:now});
-  return p.then(txt => { plFetchCache.set(key,{t:Date.now(),txt,inflight:null}); return txt; })
+  return p.then(txt => { plStaleAt.delete(key); plFetchCache.set(key,{t:Date.now(),txt,inflight:null}); return txt; })
     .catch(err => {
       plFetchCache.delete(key);
+      // v13.4: questa playlist NON e' fresca. Segnala i 2s dopo il ritorno del
+      // fallback, cosi' checkFreshOrThrow non la scambia per un freeze.
       // v13.2: per s4u la vecchia playlist e' VELENO: contiene /p/<ticket>/
       // scaduto (visto 173s) -> player con segmenti 404. Meglio errore pulito.
-      if (prevTxt && !/^s4u\|/.test(key)) return prevTxt;
+      if (prevTxt && !/^s4u\|/.test(key)) { plStaleAt.set(key,Date.now()); return prevTxt; }
       throw err;
     }); }
 function withSegSingleFlight(key,fn) {
@@ -1217,7 +1240,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   }
   let published = [];
   if (!p.isMaster && p.segs.length) {
-    checkFreshOrThrow(slug+'|'+prov,p.upSeq,p.upTarget,prov,slug);
+    // v13.4: la fetch usa chiavi 'prov|slug' (per ntv 'ntv|id'), quindi guarda
+    // entrambi gli ordini: una playlist dal fallback non fa scattare il freeze.
+    const staleNow=[prov+'|'+slug,slug+'|'+prov].some(k=>{const t=plStaleAt.get(k); return !!t&&Date.now()-t<2000;});
+    checkFreshOrThrow(slug+'|'+prov,p.upSeq,p.upTarget,prov,slug,(p.segs[p.segs.length-1]||{}).url,staleNow);
     const durs=p.segs.map(s=>s.dur||p.upTarget);
     noteSegDur(slug,prov,durs);
     const plan=pickWindow(durs,prov,slug,ctx&&ctx.forceSegs,ctx&&ctx.wide);
@@ -2772,7 +2798,8 @@ async function live(u,P,env,legacy) {
       if (!du||!txt) { cbRecordFail(c.slug,'daddy'); return null; }
       const pchk=parseMediaPl(txt);
       if (!pchk.isMaster&&pchk.segs.length) {
-        checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug);
+        checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug,(pchk.segs[pchk.segs.length-1]||{}).url,
+          plStaleAt.has('daddy|'+c.daddy)&&Date.now()-plStaleAt.get('daddy|'+c.daddy)<2000);
         noteSegDur(c.slug,'daddy',pchk.segs.map(s=>s.dur||pchk.upTarget));
         noteServedSeq(c.slug,'daddy',pchk.upSeq);
       }
@@ -3622,7 +3649,7 @@ function debug() {
   const dch=Array.from(daddyCache.entries()).filter(([,e])=>Date.now()<e.exp).map(([k,e])=>k);
   return [VER,
     'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s) | cache '+SEG_CACHE_TTL+'s',
-    'segsMin 6 | freeze '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+                   'segsMin 6 | freeze max(60s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
