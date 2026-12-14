@@ -1,4 +1,17 @@
 // ============================================================================
+// TVNOW-CF v13.7 - MIX E LEGEND FUORI; STREAM FLUIDO SENZA BUCHI SU SCZ E S4U
+// v13.7 (14/12/2026):
+//   1) SKY SPORT MIX e SKY SPORT LEGEND RIMOSSI dal worker. Il fornitore lega
+//      il link del video a chi lo chiede, quindi partivano a intermittenza.
+//      Non sono piu' in CHANNELS: /live risponde 'canale non mappato'.
+//   2) NIENTE BUCHI: il worker prepara i segmenti PRIMA che il player li
+//      chieda. A ogni playlist: pubblica almeno 3 segmenti (era 2), scarica in
+//      cache il primo e poi i SUCCESSIVI prevedendone il nome (+1, +2, +3 per
+//      scz) dentro la stessa richiesta; per s4u scarica in linea gli ultimi 2
+//      con lo stesso biglietto, cosi' il player li trova gia' pronti.
+//   3) Per s4u i tentativi per segmento passano da 2 a 3 e la pausa del
+//      fornitore da 25s a 12s: un rifiuto singolo non ferma il canale.
+//
 // TVNOW-CF v13.6 - SPORTS4U MIX/LEGEND: SEGMENTI DIRETTI, STESSO PROFILO DELLA PLAYLIST
 // v13.6 (14/12/2026, dopo i test della v13.5):
 //   - Sky Sport Mix ora trova il feed (ID corretto) e la playlist arriva 200.
@@ -394,7 +407,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.6';
+const VER = 'TVNOW-CF v13.7';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -435,8 +448,8 @@ const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
 const PROV_CFG = {
-  scz:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
-  s4u:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
+  scz:   { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
+  s4u:   { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
   ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
@@ -500,8 +513,7 @@ const CHANNELS = [
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
-  { slug:'sky-sport-mix', name:'Sky Sport Mix', prov:'s4u', scz:'', sczb:'', s4u:'skyit.sky-sport-mix.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-sport-legend', name:'Sky Sport Legend', prov:'s4u', scz:'', sczb:'', s4u:'SkySportLegend.it', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
   { slug:'dazn-1', name:'DAZN 1', prov:'ntv', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -917,7 +929,8 @@ function cleanupStaleState(force) {
     if (near.length) cbPermTrips.set(k,near); else cbPermTrips.delete(k);
   }
   for (const [k,t] of skipUntil) if (now>t) skipUntil.delete(k);
-  for (const [k,t] of gracefulRetriedMap) if (now-t>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k);
+  // v13.7: le voci nuove sono contatori ({n,t}); accetta entrambe le forme.
+  for (const [k,t] of gracefulRetriedMap) { const tt=(typeof t==='number')?t:(t&&t.t)||0; if (now-tt>GRACEFUL_RETRY_COOLDOWN_MS) gracefulRetriedMap.delete(k); }
   for (const [k,a] of chAdapt) if (now-a.t>ADAPT_TTL_NEW) chAdapt.delete(k);
   // v10.46: cleanup providerRooms
   for (const [k,r] of providerRooms) if (now-r.t>PROVIDER_ROOM_TTL) providerRooms.delete(k);
@@ -1299,9 +1312,16 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
       try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
     }
     try {
-      const last=published[published.length-1];
-      const next1=predictNextSeg(last.url,baseUrl);
-      if (next1) bg(() => warmSeg(next1,ctx));
+      // v13.7: il worker PREVEDE i segmenti successivi e li mette in cache
+      // prima che il player li chieda (scz: +1, +2, +3 = ~30s di vantaggio).
+      const chainN = prov==='scz' ? 3 : (prov==='s4u' ? 2 : 1);
+      let cur = published[published.length-1].url;
+      for (let k=0;k<chainN;k++) {
+        const nx=predictNextSeg(cur,baseUrl);
+        if (!nx) break;
+        bg(() => warmSeg(nx,ctx));
+        cur=nx;
+      }
     } catch (e) {}
     try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
   }
@@ -1310,11 +1330,13 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // 'fuck off dont scrape me'. Qui scarico l'ULTIMO segmento dentro la STESSA
   // richiesta della playlist (stesso IP) e lo lascio in cache 120s: il player
   // lo trova in cache. Attesa massima 3.5s, poi la playlist parte lo stesso.
+  // v13.7: per s4u il primo segmento si prepara in BACKGROUND, non in linea:
+  // attendere qui rallentava ogni aggiornamento della playlist (scatti).
   if (published.length && prov==='s4u') {
     try {
-      const last=published[published.length-1];
       const wctx=Object.assign({},ctx,{ch:slug,prov:'s4u'});
-      await withTimeout(warmSeg(absSegUrl(last.url,baseUrl),wctx,true),3500,'warm s4u').catch(()=>{});
+      const last=published[published.length-1];
+      bg(() => warmSeg(absSegUrl(last.url,baseUrl),wctx,true));
     } catch (e) {}
   }
   // v13.2: la playlist s4u contiene /p/<ticket>/... (ttl 150s). In plCache
@@ -1325,7 +1347,9 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
 }
 function predictNextSeg(lastUrl,baseUrl) {
   const abs = absSegUrl(lastUrl,baseUrl);
-  const m = abs.match(/^(.*[\/\-_.])(\d{1,9})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
+  // v13.7: \d{1,9} non prendeva i timestamp a 13 cifre (sports4u
+  // seg/1797269105079.ts): la previsione del segmento successivo falliva sempre.
+  const m = abs.match(/^(.*[\/\-_.])(\d{1,16})(\.[a-zA-Z][a-zA-Z0-9]*)(\?.*)?$/);
   if (!m) return null;
   const prefix=m[1], numStr=m[2], ext=m[3]||'', qs=m[4]||'';
   const next = (parseInt(numStr,10)+1).toString().padStart(numStr.length,'0');
@@ -2933,16 +2957,25 @@ async function live(u,P,env,legacy) {
   // v10.42: graceful retry (v13: solo il provider FISSO del canale) - se il
   // provider e' KO ma ha servito di recente, ri-servi la SUA ultima playlist
   // buona invece di un errore. Mai playlist di altri provider.
+  // v13.7: lo stream NON deve morire per un errore passeggero. La playlist
+  // buona resta servibile finche' i suoi segmenti sono ancora validi
+  // (scz: token 7-10 min -> 120s; s4u: biglietto 150s -> 45s) e per piu'
+  // richieste di fila (max 6), non una sola volta.
   for (const prov of [chosen]) {
     const ck=ckOf(prov);
     const ent=plCache.get(ck);
-    if (ent&&Date.now()-ent.t<CLAMP_RELEASE_MS) {
-      const gk='gr:'+winKey;
-      if (!gracefulRetriedMap.has(gk)) {
-        gracefulRetriedMap.set(gk,Date.now());
-        segStat.gracefulReset++;
-        log('graceful '+ck+' (eta '+Math.round((Date.now()-ent.t)/1000)+'s)');
-        return R(ent.txt,200,HLS_NO_CACHE());
+    if (ent) {
+      const age=Date.now()-ent.t;
+      const graceMs = chosen==='s4u' ? 45000 : 120000;
+      if (age<graceMs) {
+        const gk='gr:'+winKey;
+        const n=gracefulRetriedMap.get(gk)||0;
+        if (n<6) {
+          gracefulRetriedMap.set(gk,n+1);
+          segStat.gracefulReset++;
+          log('graceful '+ck+' (eta '+Math.round(age/1000)+'s, '+(n+1)+'/6)');
+          return R(ent.txt,200,HLS_NO_CACHE());
+        }
       }
     }
   }
@@ -3203,7 +3236,7 @@ async function seg(u,req,env) { countReq('seg');
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
-  const maxAttempts=2;
+  const maxAttempts = prov==='s4u' ? 3 : 2;  // v13.7: s4u 3 tentativi
   while (attempts<maxAttempts) {
     attempts++;
     validatedBuf=null;
@@ -3241,9 +3274,9 @@ async function seg(u,req,env) { countReq('seg');
           log('seg s4u 403: secondo tentativo diretto '+(ch||'?')+'/'+(prov||'?'));
           continue;
         }
-        recordSegFail(ch,prov); s4uNoteBlock(25000);
+        recordSegFail(ch,prov); s4uNoteBlock(12000);
         log('seg s4u 403 anti-burst '+(ch||'?')+'/'+(prov||'?'));
-        return R('upstream 403 (s4u anti-burst, pausa 25s)',403,TXT());
+        return R('upstream 403 (s4u anti-burst, pausa 12s)',403,TXT());
       }
       if (attempts<maxAttempts) {
         const nu=await refreshSegUrl(ch,prov,effTarget,ref).catch(()=>null);
@@ -3265,6 +3298,11 @@ async function seg(u,req,env) { countReq('seg');
         effTarget = nu;
         continue;
       }
+      // v13.7: pezzo perso (404/410) e niente rinnovo -> butta la playlist in
+      // cache: il prossimo aggiornamento del player prende URL nuovi, cosi' il
+      // buco non si ripete.
+      try { plCache.delete(ckOf(prov)); } catch (e) {}
+      log('seg '+(ch||'?')+'/'+(prov||'?')+' '+r.status+': playlist in cache scartata');
     }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
@@ -3529,7 +3567,7 @@ var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.2,
-    maxBufferLength:3,
+    maxBufferLength:10,  // v13.7: era 3. Con 10s il player supera i piccoli vuoti senza fermarsi
     maxMaxBufferLength:${MAX_BUFFER_SECS},
     maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:40000,manifestLoadingMaxRetry:6,manifestLoadingRetryDelay:800,
@@ -3764,8 +3802,6 @@ const M3U_META={
  'sky-sport-football':['Sky Sport IT','',TL+'sky-sport-football-it.png'],
  'sky-sport-basket':['Sky Sport IT','SkySportBasket.it',TL+'sky-sport-nba-it.png'],
  'sky-sport-tennis':['Sky Sport IT','SkySportTennis.it',TL+'sky-sport-tennis-it.png'],
- 'sky-sport-mix':['Sky Sport IT','skyit.sky-sport-mix.it',TL+'sky-sport-mix-it.png'],
- 'sky-sport-legend':['Sky Sport IT','SkySportLegend.it',TL+'sky-sport-legend-it.png'],
  'sky-sport-serie-a':['Sky Sport IT','',TL+'sky-sport-serie-a-it.png'],
  'sky-calcio-251':['Sky Calcio','SkySport251.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
  'sky-calcio-252':['Sky Calcio','SkySport252.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
