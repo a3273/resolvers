@@ -1,4 +1,19 @@
 // ============================================================================
+// TVNOW-CF v13.9 - AVVIO VIDEO RITENTATO; 24/MAX/F1 SPOSTATI SU NTV
+// v13.9 (14/12/2026, dopo i test della v13.8):
+//   1) AVVIO VIDEO RITENTATO NEL PLAYER: se il buffer e' pronto ma il playhead
+//      resta a 0 (play() rifiutato dal browser) il player riprova da solo ogni
+//      1,5s, poi salta nel buffer e in ultima istanza ricarica la pagina.
+//      Prima il controllo "video fermo" ignorava t=0: restava a 0 per sempre
+//      (visto su dazn-1, buffer 21s pieno e playhead 0).
+//   2) SKY SPORT 24, SKY SPORT MAX e SKY SPORT F1 passano dal provider
+//      ScoreZone a NTV. ScoreZone NON ha piu' questi tre canali nel suo
+//      catalogo (GET /api/tv/channels, 3870 voci, nessun IT: SKY SPORT 24 /
+//      MAX / F1): il POST playback risponde sempre 404 "Channel unavailable"
+//      sia sulla variante FHD sia su quella HD (verificato il 14/12/2026).
+//      Con NTV i tre canali rispondono 200 e servono pezzi da 4s.
+//   3) Etichetta "BLOCCATO" solo se il buffer e' davvero vuoto.
+//
 // TVNOW-CF v13.8 - PLAYER 2 PEZZI DIETRO IL LIVE, AUTO-RECUPERO, PEZZI GROSSI CONTROLLATI
 // v13.8 (14/12/2026, dopo i test della v13.7):
 //   1) SYNC = 2 x durata pezzo (8-24s): il player sta 2 pezzi dietro il live e
@@ -424,7 +439,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.8';
+const VER = 'TVNOW-CF v13.9';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -517,15 +532,18 @@ function diagOk(u, env) {
 // ScoreZone: varianti FHD/HD sono canali CNCverse con ID diversi
 // (es. SKY SPORT 24 FHD a115fe814981b4169e20953a / HD 140dbd2160e3e93377d95491).
 const CHANNELS = [
-  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'scz', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404 su FHD e HD)
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'ntv', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
   { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'scz', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
   { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'scz', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
   { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'ntv', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
   { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
   { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'ntv', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
   // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
-  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'scz', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
-  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
+  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404)
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'ntv', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404 su FHD e HD)
+  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'ntv', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -3602,7 +3620,7 @@ if(Hls.isSupported()){
     nudgeMaxRetry:15,nudgeOffset:0.5});
   var t0=performance.now();
   h.loadSource(src);h.attachMedia(v);
-  h.on(Hls.Events.MANIFEST_PARSED,function(e,dd){st.textContent='Caricato';st.className='ok';v.play().catch(function(){});
+  h.on(Hls.Events.MANIFEST_PARSED,function(e,dd){st.textContent='Caricato';st.className='ok';tryPlay();
     // v13.8: NON si forza piu' il livello piu' alto. Era la causa degli
     // stalli: il player poteva prendere solo il pezzo da 12 MB. Ora sceglie
     // hls.js in base alla banda disponibile.
@@ -3624,17 +3642,42 @@ if(Hls.isSupported()){
     if(dd.type===Hls.ErrorTypes.NETWORK_ERROR){st.textContent='Rete retry';st.className='load';setTimeout(function(){h.startLoad()},800);}
     else if(dd.type===Hls.ErrorTypes.MEDIA_ERROR){st.textContent='Media recovery '+dd.details;st.className='load';h.recoverMediaError();}
     else{st.textContent='Errore '+dd.type+' '+dd.details;st.className='err';h.destroy();}}});
-  var fixed=0,lastFix=0;
+  var fixed=0,lastFix=0,playTries=0,lastPlayTry=0,be0=0;
+  // v13.9: se il browser rifiuta play() il playhead resta a 0 per sempre.
+  // Questa funzione lo riprova da sola (max 1 volta ogni 1,5s).
+  function tryPlay(){
+    if(Date.now()-lastPlayTry<1500)return;
+    lastPlayTry=Date.now();playTries=(playTries||0)+1;
+    if(!v.paused&&v.currentTime>0.05)return;
+    var pr=v.play();
+    if(pr&&pr.then){pr.then(function(){playTries=0;if(st.className==='err'){st.textContent='In riproduzione';st.className='ok';}})
+      .catch(function(e){st.textContent='Avvio rifiutato ('+((e&&e.name)||'errore')+'): tocca il video';st.className='err';});}
+  }
   setInterval(function(){var b=0;
-    if(v.buffered.length){b=v.buffered.end(v.buffered.length-1)-v.currentTime;bf.textContent='Buffer: '+b.toFixed(1)+'s';}
+    if(v.buffered.length){b=Math.max(0,v.buffered.end(v.buffered.length-1)-v.currentTime);bf.textContent='Buffer: '+b.toFixed(1)+'s';}
+    be0=v.buffered.length?v.buffered.end(v.buffered.length-1):0;
     var t=v.currentTime;
     if(t===lastTime&&t>0)tStalls++;else{tStalls=0;lastTime=t}
-    pt.textContent='Playhead: '+t.toFixed(1)+'s'+(tStalls>3?' BLOCCATO x'+tStalls:' avanza');
-    pt.className=tStalls>3?'err':'ok';
+    var stall=(tStalls>3&&b<0.5);
+    pt.textContent='Playhead: '+t.toFixed(1)+'s'+(stall?' BLOCCATO x'+tStalls:' avanza');
+    pt.className=stall?'err':'ok';
+    // v13.9: buffer pronto e playhead a 0 -> il play e' stato rifiutato:
+    // riprova, poi salta nel buffer, poi ricarica la pagina.
+    if(t<0.05&&be0>0.5){
+      if(playTries<10){tryPlay();}
+      else if(playTries<20){if(Date.now()-lastPlayTry>3000){lastPlayTry=Date.now();playTries++;
+        v.currentTime=Math.max(0,be0-1.5);st.textContent='Salto al buffer e riavvio';st.className='load';tryPlay();}}
+      else{location.reload();return;}
+    }
     // v13.8: se il video resta fermo 8s il player si riprende da solo
     // (prima restava fermo per sempre). Ordine: salta nel buffer che c'e',
     // poi ricarica i pezzi, poi ricarica la pagina.
-    if(!isFinite(t)||t>86400){location.reload();return;}
+    if(!isFinite(t)){location.reload();return;}
+    // v13.9: playhead OLTRE il buffer (timestamp fuori scala, visto su dazn-1:
+    // currentTime 3271156s e buffer negativo -> video fermo). Si riporta il
+    // playhead dentro il buffer invece di restare fermi o ricaricare a vuoto.
+    if(tStalls>2&&be0>1&&t>be0+1){v.currentTime=Math.max(0,be0-1.5);
+      st.textContent='Playhead fuori buffer: salto al live';st.className='load';tryPlay();}
     if(tStalls>8&&Date.now()-lastFix>20000){
       lastFix=Date.now();fixed++;
       var be=v.buffered.length?v.buffered.end(v.buffered.length-1):0;
