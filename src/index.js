@@ -1,4 +1,18 @@
 // ============================================================================
+// TVNOW-CF v13.8 - PLAYER 2 PEZZI DIETRO IL LIVE, AUTO-RECUPERO, PEZZI GROSSI CONTROLLATI
+// v13.8 (14/12/2026, dopo i test della v13.7):
+//   1) SYNC = 2 x durata pezzo (8-24s): il player sta 2 pezzi dietro il live e
+//      non chiede piu' subito l'ultimo pezzo freddo da 10-13 MB. Era questa la
+//      causa dei buffer a zero e degli scatti su golf, f1, calcio, 24.
+//   2) AUTO-RECUPERO nel player: se il playhead si ferma o va fuori scala,
+//      salta al buffer, ricarica i pezzi e in ultima istanza ricarica la
+//      pagina. Non resta piu' fermo sullo schermo nero.
+//   3) NIENTE FORZATURA del livello massimo: decide hls.js in base alla banda.
+//   4) PEZZI GROSSI: soglia buffer 8 MB -> 24 MB, con controllo TS e cache
+//      anche sopra gli 8 MB (prima passavano non verificati e davano
+//      fragParsingError / mediaSourceRequiresReset su 24, arena, basket).
+//   5) segsMin scz/s4u 3 -> 4.
+//
 // TVNOW-CF v13.7 - MIX E LEGEND FUORI; STREAM FLUIDO SENZA BUCHI SU SCZ E S4U
 // v13.7 (14/12/2026):
 //   1) SKY SPORT MIX e SKY SPORT LEGEND RIMOSSI dal worker. Il fornitore lega
@@ -371,7 +385,10 @@ const LIVE_DEADLINE_S4U = 70000;   // v13.1: solo s4u
 // 14s + retry token). A 28s la stanza moriva mentre la CDN rispondeva.
 const PROV_TIMEOUT_SCZ = 45000;    // v13.2: solo scz
 const LIVE_DEADLINE_SCZ = 50000;   // v13.2: solo scz
-const SEG_BUFFER_MAX = 8 * 1024 * 1024;
+const SEG_BUFFER_MAX = 24 * 1024 * 1024;  // v13.8: era 8 MB. I pezzi scz
+// pesano 10-13 MB: sopra 8 MB il worker li passava al player SENZA controllarli
+// e senza metterli in cache -> un pezzo tagliato arrivava al player
+// (fragParsingError, schermo nero) e ogni richiesta riscaricava 12 MB.
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
 const STALE_FACTOR = 4;  // v10.46: era 6. Freeze detection piu' veloce, meno stalli
@@ -407,7 +424,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.7';
+const VER = 'TVNOW-CF v13.8';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -448,8 +465,8 @@ const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
 const PROV_CFG = {
-  scz:   { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
-  s4u:   { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
+  scz:   { runwayBase: 0, runwayMin: 1, segsMin: 4, plFresh: 300,  plStale: 2000 },
+  s4u:   { runwayBase: 0, runwayMin: 1, segsMin: 4, plFresh: 300,  plStale: 2000 },
   ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 },
   daddy: { runwayBase: 0, runwayMin: 1, segsMin: 2, plFresh: 300,  plStale: 2000 }
@@ -3310,8 +3327,9 @@ async function seg(u,req,env) { countReq('seg');
       segStat.cdnBlip++;
       return R('upstream '+r.status,r.status,TXT());
     }
-    // validazione solo sul retry, riusa il buffer gia' letto
-    if (attempts>=2 && r.ok && !range && isVideoCt(ct)) {
+    // v13.8: validazione su OGNI tentativo se il corpo e' gia' in memoria
+    // (prima solo al secondo tentativo: il primo pezzo guasto passava).
+    if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf)) {
       try {
         const ab = signed.buf || await r.arrayBuffer();
         const v = validateSegment(new Uint8Array(ab));
@@ -3543,10 +3561,18 @@ async function player(u,P) {
   const strict264=u.searchParams.get("strict264")==="1";
   const d=parseInt(u.searchParams.get('d')||'0',10);
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
-  const a=chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'));
-  const sd=(a&&a.segDur)?a.segDur:6;
-  const sync=Math.max(1,Math.round(sd-5));  // v10.44: sync 1s
-  const maxLat=sync+6;  // v10.44: era sync+9
+  // v13.8: la durata vera del pezzo puo' essere nota per QUALSIASI provider
+  // fisso del canale (prima si guardavano solo ntv e vavoo).
+  const a=chAdapt.get(adaptKey(c.slug,'scz'))||chAdapt.get(adaptKey(c.slug,'s4u'))||
+          chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'))||
+          chAdapt.get(adaptKey(c.slug,'daddy'));
+  const sd=(a&&a.segDur)?a.segDur:9;
+  // v13.8: il player sta ~2 pezzi DIETRO il bordo del live (era 1s).
+  // Prima chiedeva subito l'ultimo pezzo, appena pubblicato e ancora freddo:
+  // 12 MB da scaricare mentre il pezzo dura 10s -> buffer a zero -> BLOCCATO.
+  // Con 2 pezzi di margine i pezzi che chiede sono gia' in cache nel worker.
+  const sync=Math.max(8,Math.min(24,Math.round(sd*2)));
+  const maxLat=sync+40;
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -3555,7 +3581,7 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s | buffer 20s | cache ${SEG_CACHE_TTL}s</div>
+<div>${VER} | sync ${sync}s (2 pezzi dietro il live) | buffer 45s | cache ${SEG_CACHE_TTL}s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -3565,11 +3591,11 @@ ur=document.getElementById('ur'),dc=document.getElementById('dc');
 var src='${P}/live?ch=${qs}';
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
-  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:30,
+  var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:60,
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.2,
-    maxBufferLength:10,  // v13.7: era 3. Con 10s il player supera i piccoli vuoti senza fermarsi
-    maxMaxBufferLength:${MAX_BUFFER_SECS},
-    maxBufferSize:60000000,maxBufferHole:0.5,capLevelToPlayerSize:false,autoStartLoad:true,
+    maxBufferLength:20,  // v13.8: era 10. Venti secondi coprono 2 pezzi
+    maxMaxBufferLength:45,
+    maxBufferSize:200000000,maxBufferHole:0.3,capLevelToPlayerSize:false,autoStartLoad:true,
     manifestLoadingTimeOut:40000,manifestLoadingMaxRetry:6,manifestLoadingRetryDelay:800,
     levelLoadingTimeOut:40000,levelLoadingMaxRetry:6,levelLoadingRetryDelay:800,
     fragLoadingTimeOut:45000,fragLoadingMaxRetry:8,fragLoadingRetryDelay:800,
@@ -3577,8 +3603,11 @@ if(Hls.isSupported()){
   var t0=performance.now();
   h.loadSource(src);h.attachMedia(v);
   h.on(Hls.Events.MANIFEST_PARSED,function(e,dd){st.textContent='Caricato';st.className='ok';v.play().catch(function(){});
-    if(dd.levels&&dd.levels.length){var bi=0;dd.levels.forEach(function(l,i){if((l.bitrate||0)>(dd.levels[bi].bitrate||0))bi=i});
-    h.currentLevel=bi;var l=dd.levels[bi];q.textContent=l.width+'x'+l.height+' @'+Math.round((l.bitrate||0)/1000)+'kbps';}});
+    // v13.8: NON si forza piu' il livello piu' alto. Era la causa degli
+    // stalli: il player poteva prendere solo il pezzo da 12 MB. Ora sceglie
+    // hls.js in base alla banda disponibile.
+    if(dd.levels&&dd.levels.length){var l=dd.levels[dd.levels.length-1];
+      q.textContent=l.width+'x'+l.height+(l.bitrate?' @'+Math.round(l.bitrate/1000)+'kbps':'');}});
   h.on(Hls.Events.FRAG_CHANGED,function(){ if(tFirst<0){tFirst=Math.round(performance.now()-t0);
     st.textContent='Primo frame in '+tFirst+'ms';st.className=tFirst>5000?'load':'ok';} });
   h.on(Hls.Events.FRAG_LOADED,function(e,dd){ frags++;
@@ -3595,12 +3624,26 @@ if(Hls.isSupported()){
     if(dd.type===Hls.ErrorTypes.NETWORK_ERROR){st.textContent='Rete retry';st.className='load';setTimeout(function(){h.startLoad()},800);}
     else if(dd.type===Hls.ErrorTypes.MEDIA_ERROR){st.textContent='Media recovery '+dd.details;st.className='load';h.recoverMediaError();}
     else{st.textContent='Errore '+dd.type+' '+dd.details;st.className='err';h.destroy();}}});
+  var fixed=0,lastFix=0;
   setInterval(function(){var b=0;
     if(v.buffered.length){b=v.buffered.end(v.buffered.length-1)-v.currentTime;bf.textContent='Buffer: '+b.toFixed(1)+'s';}
     var t=v.currentTime;
     if(t===lastTime&&t>0)tStalls++;else{tStalls=0;lastTime=t}
     pt.textContent='Playhead: '+t.toFixed(1)+'s'+(tStalls>3?' BLOCCATO x'+tStalls:' avanza');
-    pt.className=tStalls>3?'err':'ok';},1000);
+    pt.className=tStalls>3?'err':'ok';
+    // v13.8: se il video resta fermo 8s il player si riprende da solo
+    // (prima restava fermo per sempre). Ordine: salta nel buffer che c'e',
+    // poi ricarica i pezzi, poi ricarica la pagina.
+    if(!isFinite(t)||t>86400){location.reload();return;}
+    if(tStalls>8&&Date.now()-lastFix>20000){
+      lastFix=Date.now();fixed++;
+      var be=v.buffered.length?v.buffered.end(v.buffered.length-1):0;
+      if(be>t+2){v.currentTime=be-1.5;st.textContent='Salto al buffer';st.className='load';}
+      else if(fixed>2){location.reload();return;}
+      else{st.textContent='Recupero automatico '+fixed;st.className='load';
+        try{h.stopLoad();h.startLoad();}catch(e){location.reload();}}
+      v.play().catch(function(){});
+    }},1000);
 }else if(v.canPlayType('application/vnd.apple.mpegurl')){st.textContent='Safari';st.className='ok';v.src=src;}
 else{st.textContent='Non supportato';st.className='err';}
 <\/script></body></html>`;
