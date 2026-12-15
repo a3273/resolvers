@@ -1,4 +1,22 @@
 // ============================================================================
+// TVNOW-CF v14.0 - CRON KEEPALIVE OGNI 5 MINUTI PER TUTTI I CANALI DI OGNI PROVIDER
+// v14.0 (15/12/2026):
+//   1) NUOVO HANDLER scheduled(): il cron trigger di Cloudflare (ogni 5 minuti,
+//      */5 * * * * in wrangler.toml / Triggers > Cron) tiene vivi, funzionanti e
+//      veloci TUTTI i canali di OGNI provider (scz, s4u, ntv, vavoo, daddy).
+//      Per ogni coppia canale+provider rinnova token/URL e scarica la playlist
+//      per confermare che il canale risponde; misura i millisecondi.
+//   2) BUDGET E ROTAZIONE: il cron parte dal cursore salvato e consuma al
+//      massimo KA_FETCH_BUDGET fetch per giro (default 40, sotto il limite
+//      Cloudflare di 50 subrequest per invocazione del piano Free). Chi resta
+//      fuori passa al giro dopo (5 minuti): in pochi giri tutti i canali sono
+//      coperti. Sul piano a pagamento imposta la variabile KA_FETCH_BUDGET=900
+//      e ogni giro copre tutti i canali.
+//   3) NUOVE ROTTE: /cron (ultimo esito del cron, anche da un'altra isolate
+//      grazie a Cache API), /cron?run=1 (giro manuale subito), /cron?run=1&p=scz
+//      (un solo provider).
+//
+// ============================================================================
 // TVNOW-CF v13.9 - AVVIO VIDEO RITENTATO; 24/MAX/F1 SPOSTATI SU NTV
 // v13.9 (14/12/2026, dopo i test della v13.8):
 //   1) AVVIO VIDEO RITENTATO NEL PLAYER: se il buffer e' pronto ma il playhead
@@ -346,6 +364,7 @@ export default { async fetch(req, env, ctx) {
         case '/grep':  return await grepEp(u, env);
         case '/player': return await player(u, P);
         case '/warm':  return await warm();
+        case '/cron':  return R(await cronEp(u, env), 200, TXT());
         case '/rawu':  return await rawu(u, env);
         case '/vmap':  return R(await vmap(), 200, TXT());
         case '/ch':    return R(elencoCanali(), 200, TXT());
@@ -376,7 +395,15 @@ export default { async fetch(req, env, ctx) {
       return R('ERRORE: ' + msg, 200, TXT());
     }
   },
-  async scheduled(event, env, ctx) { ctx.waitUntil(warm()); }
+  // v14.0: cron trigger ogni 5 minuti -> keepalive di tutti i canali di tutti i provider
+  async scheduled(event, env, ctx) {
+    MODULE_CTX = ctx || null;
+    SUB_BUDGET = 45; DADDY_FETCHES = 0;
+    const p = keepAlive({ env: env || {}, trigger: 'cron' })
+      .catch(e => { try { log('KEEPALIVE FATAL ' + (e && e.message ? e.message : String(e))); } catch (e2) {} return null; });
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+    return p;
+  }
 };
 
 // --- CONFIGURAZIONE --------------------------------------------------------
@@ -439,7 +466,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v13.9';
+const VER = 'TVNOW-CF v14.0';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -3750,6 +3777,201 @@ async function checkseg(u) {
   L.push(...(await checksegOne(source,ch)),'');
   return R(L.join('\n'),200,TXT());
 }
+// --- KEEPALIVE CRON (v14.0) --------------------------------------------------
+// Cron trigger ogni 5 minuti: tiene vivi, funzionanti e veloci tutti i canali
+// di ogni provider. Per ogni coppia canale+provider:
+//   1) rinnova il materiale di accesso (token ntv/scz, biglietto s4u, URL
+//      vavoo/daddy) sfruttando le cache gia' presenti nel worker;
+//   2) scarica la playlist dalla sorgente e verifica #EXTM3U (canale vivo);
+//   3) misura i millisecondi (canale veloce/lento).
+// Il lavoro e' limitato da un budget di fetch per invocazione e da una
+// scadenza; un cursore fa ripartire il giro dopo dal punto in cui si e'
+// fermato, cosi' in pochi giri (5 minuti l'uno) passano tutti.
+const KA_CRON = '*/5 * * * *';
+const KA_DEFAULT_BUDGET = 40;          // piano Free: 50 subrequest per invocazione
+const KA_CRON_DEADLINE_MS = 240000;     // 4 minuti (il cron ha 15 minuti)
+const KA_MANUAL_DEADLINE_MS = 80000;    // giro manuale via /cron?run=1
+const KA_PROV_ORDER = ['scz', 's4u', 'ntv', 'vavoo', 'daddy'];
+const KA_PACE_MS = { scz: 350, s4u: 1200, ntv: 120, vavoo: 120, daddy: 120 };
+const KA_REPORT_URL = 'https://keepalive.internal/last-report';
+const KA = { runs: 0, cursor: 0, last: null, byProv: new Map() };
+function kaHas(c, p) {
+  return p === 'scz' ? !!(c.scz || c.sczb) : p === 's4u' ? !!c.s4u : p === 'ntv' ? !!c.ntv :
+    p === 'daddy' ? !!c.daddy : !!(c.vv || c.vavoo || c.vid6 || c.vid7);
+}
+// Elenco delle coppie canale+provider: prima quelle col provider FISSO del
+// canale (sono quelle che il player usa davvero), poi tutte le altre.
+function kaPairs() {
+  const fixed = [], other = [];
+  for (const c of CHANNELS) for (const p of KA_PROV_ORDER) {
+    if (!kaHas(c, p)) continue;
+    (c.prov === p ? fixed : other).push({ p, slug: c.slug });
+  }
+  return fixed.concat(other);
+}
+async function kaSaveReport(rep) {
+  try { await caches.default.put(new Request(KA_REPORT_URL), new Response(JSON.stringify(rep), {
+    headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3600' } })); } catch (e) {}
+}
+async function kaLoadReport() {
+  try { const r = await caches.default.match(new Request(KA_REPORT_URL)); return r ? await r.json() : null; } catch (e) { return null; }
+}
+// Controlla una coppia canale+provider: rinnova l'accesso e verifica la playlist.
+async function kaCheckPair(c, prov, ctx) {
+  const t0 = Date.now();
+  const out = { p: prov, ch: c.slug, ok: false, ms: 0, segs: 0, err: '' };
+  try {
+    let url = '', headers = null, txt = '';
+    if (prov === 'scz') {
+      const id = c.scz || c.sczb;
+      if (!id) throw new Error('nessun id scz');
+      const e = await sczPlayback(id);
+      ctx.spent++;                       // POST playback (0 se il token e' in cache)
+      url = e.url; headers = sczHeaders({ 'Accept': '*/*' });
+    } else if (prov === 's4u') {
+      if (s4uBlocked()) throw new Error('s4u in pausa anti-burst');
+      ctx.spent++;                       // feed (spesso in cache) + watch
+      const feeds = await s4uStreams(c.s4u);
+      if (!feeds || !feeds.length) throw new Error('s4u nessun feed');
+      const feed = feeds.find(f => !f.hevc && (!f.health || !/bad/i.test(f.health))) || feeds[0];
+      const playRef = S4U_BASE + '/play/channel/' + encodeURIComponent(c.s4u) + '?copy=' + encodeURIComponent(feed.streamId);
+      const tk = await s4uWatchGate(feed.ref, playRef);
+      const abs = s4uAbsUrls(tk.url);
+      const maxTry = Math.min(abs.length, 2);
+      let lastE = null;
+      for (let i = 0; i < maxTry; i++) {
+        try {
+          ctx.spent++;
+          const r0 = await fetchT(abs[i], { headers: s4uEdgeHeaders(playRef), cf: S4U_NO_CF, redirect: 'follow' }, S4U_T_PL);
+          if (!r0.ok) throw new Error('s4u playlist HTTP ' + r0.status);
+          txt = await r0.text(); lastE = null; break;
+        } catch (e) {
+          lastE = e;
+          if (/HTTP 403|HTTP 429/.test(String(e && e.message))) { s4uNoteBlock(); break; }
+        }
+      }
+      if (lastE) throw lastE;
+      if (txt.indexOf('#EXTM3U') < 0) throw new Error('s4u playlist non valida');
+      out.ok = true; out.ms = Date.now() - t0; out.segs = (txt.match(/#EXTINF/g) || []).length;
+      return out;
+    } else if (prov === 'ntv') {
+      ctx.spent++;
+      const tk = await ntvToken(c.ntv, c.slug);
+      url = tk.m3u8; headers = getBrowserHeaders(tk.ref, c.slug + '|ntv');
+    } else if (prov === 'vavoo') {
+      ctx.spent++;
+      const vu = await vavooResolveCh(c, c.vavoo || '');
+      if (!vu) throw new Error('vavoo non risolto');
+      url = vu; headers = vavooHeaders({ 'User-Agent': 'VAVOO/1.0' });
+    } else if (prov === 'daddy') {
+      ctx.spent++;
+      DADDY_FETCHES = 0;                 // nel cron il budget vero e' quello del keepalive
+      const du = await daddyResolve(c.daddy, c.slug, true);
+      if (!du) throw new Error('daddy non risolto');
+      const dr = daddyRefOf(c.daddy);
+      url = du; headers = getBrowserHeaders(dr.ref, c.slug + '|daddy');
+    }
+    if (!txt) {
+      ctx.spent++;
+      const r0 = await fetchT(url, { headers, cf: { cacheTtl: 0, cacheEverything: false }, redirect: 'follow' }, prov === 'scz' ? 12000 : 8000);
+      if (!r0.ok) throw new Error(prov + ' playlist HTTP ' + r0.status);
+      txt = await r0.text();
+      if (txt.indexOf('#EXTM3U') < 0) throw new Error(prov + ' playlist non valida');
+      out.segs = (txt.match(/#EXTINF/g) || []).length;
+    }
+    out.ok = true; out.ms = Date.now() - t0;
+  } catch (e) {
+    out.ms = Date.now() - t0;
+    out.err = String((e && e.message) || e).slice(0, 120);
+    if (prov === 'scz') { try { const id = c.scz || c.sczb; if (id) sczInvalidate(id); } catch (e2) {} }
+  }
+  return out;
+}
+async function keepAlive(opts) {
+  opts = opts || {};
+  const env = opts.env || {};
+  const trigger = opts.trigger || 'cron';
+  const envBudget = parseInt(env.KA_FETCH_BUDGET || '', 10);
+  const budget = Math.max(2, parseInt(opts.budget || '', 10) || envBudget || KA_DEFAULT_BUDGET);
+  const deadline = Date.now() + (opts.deadlineMs || (trigger === 'cron' ? KA_CRON_DEADLINE_MS : KA_MANUAL_DEADLINE_MS));
+  const t0 = Date.now();
+  const onlyP = String(opts.prov || '').toLowerCase();
+  let pairs = kaPairs();
+  if (onlyP) pairs = pairs.filter(x => x.p === onlyP);
+  const total = pairs.length;
+  const ctx = { spent: 0, budget, deadline };
+  const rows = [];
+  let cursor = onlyP ? 0 : (total ? KA.cursor % total : 0);
+  let i = 0;
+  while (i < total) {
+    if (Date.now() >= deadline) break;
+    if (ctx.spent + 2 > budget) break;
+    const pair = pairs[(cursor + i) % total];
+    const c = findCh(pair.slug);
+    if (!c) { i++; continue; }
+    const gap = KA_PACE_MS[pair.p] || 0;
+    if (gap) await new Promise(r => setTimeout(r, gap));
+    const out = await kaCheckPair(c, pair.p, ctx);
+    rows.push(out);
+    KA.byProv.set(pair.p + '|' + pair.slug, { ok: out.ok, ms: out.ms, t: Date.now(), segs: out.segs, err: out.err });
+    i++;
+  }
+  if (!onlyP && total) KA.cursor = (cursor + i) % total;
+  const durMs = Date.now() - t0;
+  const prov = {};
+  for (const r of rows) {
+    const s = prov[r.p] || (prov[r.p] = { ok: 0, ko: 0, ms: [] });
+    if (r.ok) { s.ok++; s.ms.push(r.ms); } else s.ko++;
+  }
+  KA.runs++;
+  const report = { v: VER, t: Date.now(), trigger, durMs, budget, spent: ctx.spent, runs: KA.runs,
+    cursor: onlyP ? ((cursor + i) % Math.max(1, total)) : KA.cursor, total: total, deadlineHit: Date.now() >= deadline, prov, rows, known: KA.byProv.size };
+  KA.last = report;
+  await kaSaveReport(report);
+  log('KEEPALIVE ' + trigger + ' ok=' + rows.filter(x => x.ok).length + ' ko=' + rows.filter(x => !x.ok).length + ' fetch=' + ctx.spent + '/' + budget + ' (' + durMs + 'ms)');
+  return report;
+}
+function kaReportText(rep) {
+  if (!rep) return 'Nessun giro del cron registrato in questa isolate.\nCron trigger: ogni 5 minuti (' + KA_CRON + ').\nProva subito: /cron?run=1 (aggiungi &p=scz per un solo provider).';
+  const L = ['=== KEEPALIVE CRON (' + KA_CRON + ') ===',
+    'versione: ' + rep.v + ' | giri registrati: ' + rep.runs + ' | coppie canale/provider: ' + rep.total,
+    'ultimo giro: ' + new Date(rep.t).toISOString() + ' (' + rep.trigger + ') in ' + rep.durMs + 'ms',
+    'fetch usati: ' + rep.spent + '/' + rep.budget + ' | cursore: ' + rep.cursor + '/' + rep.total +
+      (rep.deadlineHit ? ' | TEMPO SCADUTO: il resto al prossimo giro' : ''),
+    '', 'per provider:'];
+  let any = false;
+  for (const p of KA_PROV_ORDER) {
+    const s = rep.prov && rep.prov[p];
+    if (!s) continue;
+    any = true;
+    const avg = s.ms.length ? Math.round(s.ms.reduce((a, b) => a + b, 0) / s.ms.length) + 'ms' : '-';
+    const max = s.ms.length ? Math.max.apply(null, s.ms) + 'ms' : '-';
+    L.push('  ' + p.padEnd(6) + ' ok=' + s.ok + ' ko=' + s.ko + ' | media ' + avg + ' | max ' + max);
+  }
+  if (!any) L.push('  (nessun controllo in questo giro)');
+  L.push('', 'canali controllati in questo giro (' + rep.rows.length + '):');
+  for (const r of rep.rows) L.push('  ' + (r.ok ? 'OK' : 'KO') + ' ' + r.p.padEnd(6) + ' ' + r.ch.padEnd(22) + ' ' + String(r.ms).padStart(5) + 'ms ' + (r.ok ? (r.segs + ' seg') : r.err));
+  const known = Array.from(KA.byProv.entries());
+  if (known.length) {
+    const bad = known.filter(([, e]) => !e.ok);
+    const now = Date.now();
+    L.push('', 'stato noto in questa isolate: ' + known.length + ' coppie | KO: ' + bad.length);
+    for (const [k, e] of bad.slice(0, 25)) L.push('  KO ' + k + ' (' + Math.round((now - e.t) / 1000) + 's fa) ' + e.err);
+  }
+  return L.join('\n');
+}
+async function cronEp(u, env) {
+  const run = u.searchParams.get('run') === '1';
+  if (run) {
+    if (!diagOk(u, env)) return 'token richiesto: aggiungi &k=<ADMIN_TOKEN>';
+    const rep = await keepAlive({ env: env || {}, trigger: 'manuale', prov: u.searchParams.get('p') || '', budget: u.searchParams.get('b') || '' });
+    return kaReportText(rep);
+  }
+  let rep = null;
+  try { rep = await kaLoadReport(); } catch (e) {}
+  if (!rep) rep = KA.last;
+  return kaReportText(rep);
+}
 async function warm() { const t0=Date.now();
   let ok=0,err=0;
   // v13.0: warm solo dei canali il cui provider FISSO e' daddy/ntv/vavoo
@@ -3863,6 +4085,7 @@ function debug() {
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
+    'KEEPALIVE cron: giri='+KA.runs+' | ultimo='+(KA.last?('('+KA.last.trigger+') '+KA.last.rows.filter(x=>x.ok).length+' ok / '+KA.last.rows.filter(x=>!x.ok).length+' ko, fetch '+KA.last.spent+'/'+KA.last.budget+', '+new Date(KA.last.t).toISOString()):'nessuno ancora')+' | cursore '+KA.cursor+' | noti '+KA.byProv.size,
     'Log:','  '+(logs.slice(-20).join('\n  ')||'(vuoti)')
   ].join('\n'); }
 // --- ROTTA /m3u (v12.1) ------------------------------------------------------
@@ -3986,6 +4209,8 @@ function uso(P) { return [VER,'',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
     '  /probe?ch=<slug>               stato plState (lastSeq, clamp)',
+    '  /cron                          v14.0: ultimo esito del cron keepalive (tutti i canali, tutti i provider)',
+    '  /cron?run=1                    v14.0: giro keepalive manuale subito (?p=<provider> per uno solo)',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     '',
