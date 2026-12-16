@@ -1,4 +1,43 @@
 // ============================================================================
+// TVNOW-CF v14.2 - EUROSPORT 2 E SKY SPORT MAX SU SCOREZONE
+// v14.2 (16/12/2026, richiesta utente):
+//   - eurosport-2: prov 'ntv' -> 'scz' (scz e22aa453a72488fe88052ee4,
+//     sczb b7b60feb24f24f0c2a47dcdb; ID dal catalogo ScoreZone 16/12/2026).
+//     Verificato: playlist 200, primo pezzo 200 (5,79 MB, TS valido).
+//   - sky-sport-max: prov 'ntv' -> 'scz' (ID storico 1a658b391e310ae94b33658c).
+//     ATTENZIONE: ScoreZone non ha piu' questo canale nel catalogo del
+//     16/12/2026: il playback risponde 404 'Channel unavailable'. Il canale
+//     resta mappato su ScoreZone; se il canale torna (stesso ID) riparte.
+//   - Lo stringa di versione vera e' la riga 'const VER' piu' sotto:
+//     TVNOW-CF v14.2. Il blocco v14.1 sotto e' la base.
+//
+// ============================================================================
+// TVNOW-CF v14.1 - SCOREZONE PARTE VELOCE (NIENTE WARM IN LINEA, TOKEN CONDIVISO)
+// v14.1 (15/12/2026, dopo il test in produzione della v14.0):
+//   CAUSA DELL'AVVIO LENTO DI SCOREZONE (misurata sul player vero):
+//   - Ogni nuovo isolate, alla prima /live, lanciava in background warm() per
+//     daddy/ntv/vavoo: 30-45 secondi di fetch (ntv va in timeout a 10s ogni
+//     canale) CHE CONSUMANO LE CONNESSIONI E IL BUDGET SUBREQUEST DELLA STESSA
+//     INVOCAZIONE. La playlist scz che il player aspetta arrivava cosi' dopo
+//     10-12 secondi invece di 0,3-2,5s (visto: /live rai-2 11,3s, canale-5
+//     11,6s, mentre /why dava playlist scz in 0,7-1,8s).
+//   - Il token playback scz stava solo in memoria dell'isolate: ogni isolate
+//     nuovo rifaceva il POST playback, e il cron keepalive non poteva aiutare
+//     gli isolate del player.
+//   - Alla prima playlist scz il worker scaricava in parallelo 4 pezzi da
+//     4-13 MB (anche i 2 vecchi che il player non chiede).
+//   FIX:
+//   1) AUTO-WARM RIMOSSO da /live e da /player (heartbeat): niente piu' raffica
+//      daddy/ntv/vavoo in background durante l'avvio di un canale scz. /warm
+//      manuale e il cron /cron restano.
+//   2) TOKEN SCZ CONDIVISO tra isolate con Cache API (https://scz-token.internal):
+//      un token ottenuto da keepalive o da un'altra richiesta si riusa subito,
+//      niente POST playback ripetuto a ogni isolate nuovo.
+//   3) SCZ: si preparano solo gli ULTIMI 2 pezzi (quelli che il player chiede
+//      per partire); niente previsione del pezzo dopo (gli URL scz sono token
+//      casuali, non numerici: la previsione falliva sempre).
+//
+// ============================================================================
 // TVNOW-CF v14.0 - CRON KEEPALIVE OGNI 5 MINUTI PER TUTTI I CANALI DI OGNI PROVIDER
 // v14.0 (15/12/2026):
 //   1) NUOVO HANDLER scheduled(): il cron trigger di Cloudflare (ogni 5 minuti,
@@ -466,7 +505,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.0';
+const VER = 'TVNOW-CF v14.2';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -559,24 +598,26 @@ function diagOk(u, env) {
 // ScoreZone: varianti FHD/HD sono canali CNCverse con ID diversi
 // (es. SKY SPORT 24 FHD a115fe814981b4169e20953a / HD 140dbd2160e3e93377d95491).
 const CHANNELS = [
-  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404 su FHD e HD)
-  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'ntv', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'scz', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
   { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'scz', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
   { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'scz', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
-  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'ntv', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
+  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'s4u', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
   { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
-  { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'ntv', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
+  { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'s4u', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
   // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
-  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404)
-  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'ntv', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
-  // v13.9: prov ntv (ScoreZone non ha piu' il canale: playback 404 su FHD e HD)
-  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'ntv', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
+  // v14.2: prov scz come richiesto (prima ntv). L'ID 1a658b... non e' piu'
+  // nel catalogo ScoreZone del 16/12/2026 (playback 404): resta mappato per
+  // riprenderlo in automatico se ScoreZone rimette il canale.
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'scz', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
+  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
   // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
-  { slug:'dazn-1', name:'DAZN 1', prov:'ntv', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'dazn-1', name:'DAZN 1', prov:'scz', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-4', name:'DAZN 4', prov:'scz', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -585,7 +626,8 @@ const CHANNELS = [
   { slug:'dazn-zona', name:'DAZN Zona', prov:'scz', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', prov:'scz', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
+  // v14.2: prov scz come richiesto (prima ntv). ID dal catalogo ScoreZone 16/12/2026.
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'scz', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
   { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -1362,8 +1404,13 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
   // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
   if (published.length && prov!=='s4u') {
-    const first=published[0];
-    const rest=published.slice(1);
+    // v14.1: per scz si preparano SOLO gli ultimi 2 pezzi pubblicati (quelli che
+    // il player chiede per partire: sta 2 pezzi dietro il live). Prima si
+    // scaricavano in parallelo anche i 2 pezzi vecchi da 4-13 MB: il primo
+    // pezzo utile arrivava piu' tardi.
+    const toWarm = (prov==='scz' && published.length>2) ? published.slice(-2) : published;
+    const first=toWarm[0];
+    const rest=toWarm.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
     // (worker attendeva 2.5s il primo segmento prima di rispondere).
     // Ora solo bg warm: la playlist torna subito al player, il primo segmento
@@ -1376,7 +1423,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     try {
       // v13.7: il worker PREVEDE i segmenti successivi e li mette in cache
       // prima che il player li chieda (scz: +1, +2, +3 = ~30s di vantaggio).
-      const chainN = prov==='scz' ? 3 : (prov==='s4u' ? 2 : 1);
+      const chainN = prov==='scz' ? 0 : 1;   // v14.1: URL scz a token casuale, la previsione non puo' funzionare
       let cur = published[published.length-1].url;
       for (let k=0;k<chainN;k++) {
         const nx=predictNextSeg(cur,baseUrl);
@@ -1438,9 +1485,11 @@ async function warmSeg(abs,ctx,force) {
 const HEARTBEAT_MS=5*60*1000;
 let lastHeartbeat=0;
 function heartbeat() {
-  const now=Date.now();
+  const now = Date.now();
   if (now-lastHeartbeat<HEARTBEAT_MS) return;
-  lastHeartbeat=now; warmNext(4,20);
+  lastHeartbeat=now;
+  // v14.1: niente warmNext qui: la raffica ntv/daddy/vavoo in background
+  // rallentava l'avvio dei canali scz nella stessa invocazione.
 }
 const WARM_BATCH=2;
 let warmCursor=0, lastWarm=0;
@@ -2047,10 +2096,34 @@ const SCZ_MAX_RETRY = 2;               // v13.3: era 3. Il player aspetta: max ~
 const sczPlCache = new Map();            // channelId -> {url, exp}
 const sczRefreshBusy = new Set();        // v13.2: rinnovo token in corso
 const sczStat = { playback: 0, ok: 0, fail: 0, rotate: 0, retry: 0 };
+// v14.1: cache del token playback CONDIVISA tra isolate (Cache API, stesso
+// datacenter). Il cron keepalive e le altre richieste la riempiono: un isolate
+// nuovo trova il token pronto e non rifa' il POST playback.
+const SCZ_TOK_KEY = 'https://scz-token.internal/tok/';
+async function sczTokRead(id) {
+  try {
+    if (typeof caches === 'undefined' || !caches.default) return null;
+    const r = await caches.default.match(new Request(SCZ_TOK_KEY + id));
+    if (!r) return null;
+    const j = await r.json().catch(() => null);
+    return (j && j.url && j.exp - 60000 > Date.now()) ? { url: j.url, exp: j.exp } : null;
+  } catch (e) { return null; }
+}
+async function sczTokWrite(id, ent) {
+  try {
+    if (typeof caches === 'undefined' || !caches.default) return;
+    const ttl = Math.max(60, Math.floor((ent.exp - Date.now() - 60000) / 1000));
+    await caches.default.put(new Request(SCZ_TOK_KEY + id), new Response(JSON.stringify(ent), {
+      headers: { 'content-type': 'application/json', 'cache-control': 'max-age=' + ttl } }));
+  } catch (e) {}
+}
 function sczHeaders(extra) { return Object.assign({
   'User-Agent': SCZ_UA, 'Accept': 'application/json',
   'Referer': SCZ_REF, 'Origin': SCZ_ORIGIN }, extra || {}); }
-function sczInvalidate(id) { sczPlCache.delete(id); }
+function sczInvalidate(id) {
+  sczPlCache.delete(id);
+  try { if (typeof caches !== 'undefined' && caches.default) caches.default.delete(new Request(SCZ_TOK_KEY + id)); } catch (e) {}
+}
 // POST playback con cache + retry sui 403/429 (rate limit transitorio)
 // v13.2: RINNOVO IN ANTICIPO del token playback (nessuna attesa del player).
 // Quando al token restano meno di 2 minuti, si chiede quello nuovo in
@@ -2067,7 +2140,9 @@ async function sczRefreshBg(id) {
         const j = await r.json().catch(() => null);
         if (!j || !j.url) return;
         const exp = (j.expiresAt && j.expiresAt > Date.now() + 60000) ? j.expiresAt : Date.now() + 5 * 60 * 1000;
-        sczPlCache.set(id, { url: j.url, exp });
+        const ent = { url: j.url, exp };
+        sczPlCache.set(id, ent);
+        sczTokWrite(id, ent);
         log('scz ' + id.slice(0, 8) + ' token rinnovato in anticipo');
       } catch (e) {} finally { sczRefreshBusy.delete(id); }
     });
@@ -2079,6 +2154,13 @@ async function sczPlayback(id) {
   if (e && e.exp - 60000 > now) {
     if (e.exp - now < 120000) sczRefreshBg(id);   // v13.2: scade tra poco
     return e;
+  }
+  // v14.1: token condiviso tra isolate (lasciato dal cron o da un'altra richiesta)
+  const ce = await sczTokRead(id);
+  if (ce) {
+    sczPlCache.set(id, ce);
+    if (ce.exp - Date.now() < 120000) sczRefreshBg(id);
+    return ce;
   }
   for (let i = 0; i < SCZ_MAX_RETRY; i++) {
     if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 700 + 400 * i)); }  // v12.2: backoff 700/1100/1500
@@ -2094,6 +2176,7 @@ async function sczPlayback(id) {
       const exp = (j.expiresAt && j.expiresAt > now + 60000) ? j.expiresAt : now + 5 * 60 * 1000;
       const ent = { url, exp };
       sczPlCache.set(id, ent);
+      await sczTokWrite(id, ent);   // v14.1: condiviso con gli altri isolate
       sczStat.playback++;
       return ent;
     }
@@ -2715,9 +2798,10 @@ async function vavooResolve(query,vid) {
 // --- ROTTA /live -----------------------------------------------------------
 async function live(u,P,env,legacy) {
   countReq('live');
-  // v10.42: auto-warm ogni 3 min
-  const _nowAw=Date.now();
-  if (_nowAw-lastAutoWarm>AUTO_WARM_INTERVAL_MS) { lastAutoWarm=_nowAw; bg(()=>warm().catch(()=>{})); }
+  // v14.1: AUTO-WARM RIMOSSO da /live. Era partito a ogni nuovo isolate e
+  // teneva occupate connessioni e subrequest per 30-45s (ntv in timeout a 10s
+  // per canale) proprio mentre il player aspettava la playlist scz: l'avvio
+  // passava da 0,3-2,5s a 10-12s. Restano il cron /cron e il /warm manuale.
   const t0Live=Date.now();
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
