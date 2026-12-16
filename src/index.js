@@ -1,5 +1,6 @@
 // ============================================================================
-// TVNOW-CF v14.7 - SPORTS4U: PONTE A IP FISSO (S4U_BRIDGE)
+// TVNOW-CF v14.8 - SPORTS4U: PONTE A IP FISSO (S4U_BRIDGE)
+// v14.8 (16/12/2026): Max ScoreZone -> Sports4U (prov s4u, passa dal ponte)
 // v14.7 (16/12/2026):
 //   - Nuova costante S4U_BRIDGE (in alto, vicino a S4U_BASE). Se contiene
 //     l'indirizzo del ponte (ponte-s4u.php o ponte-s4u.js), per i canali s4u
@@ -7,6 +8,419 @@
 //     passano tutti dallo stesso IP fisso -> niente piu' 403 a tratti.
 //     La playlist del ponte ha gia' i segmenti puntati al ponte.
 //   - Se S4U_BRIDGE e' vuoto, il worker si comporta come la v14.6.
+//
+// ============================================================================
+// TVNOW-CF v14.6 - SPORTS4U: MENO WATCH (RIUSO BIGLIETTO IN CACHE + RINNOVO SU 403)
+// v14.6 (16/12/2026, dopo i test in produzione della v14.5):
+//   - La v14.5 faceva un /api/watch per OGNI segmento: Sports4U lo prende per
+//     raffica (403 'fuck off') e l'isolate resta in pausa 90s -> /s4u 503
+//     's4u: null' a tratti. Ora /seg riusa il biglietto in cache dell'isolate
+//     (valido 50s, >15s) e prende un biglietto NUOVO solo se l'edge risponde
+//     403 (refreshSegUrl, force=true) o se la cache e' scaduta.
+//   - Pausa anti-burst ridotta: 45s (gate/429) e 30s (watch 403).
+//
+// ============================================================================
+// TVNOW-CF v14.5 - SPORTS4U: BIGLIETTO SEMPRE NUOVO PER OGNI SEGMENTO + RETRY 410
+// v14.5 (16/12/2026, test in produzione della v14.4):
+//   - In /seg il biglietto in cache dell'isolate NON si riusa piu': ogni
+//     richiesta /seg prende un biglietto nuovo (watch + segmento nella stessa
+//     richiesta). Riusare quello di un'altra richiesta dava 403 perche'
+//     Cloudflare puo' uscire da un IP diverso.
+//   - refreshSegUrl s4u: biglietto forzato nuovo (prima poteva riusare la cache).
+//   - Playlist s4u: se l'edge risponde 410 'the provider ended this channel'
+//     si prende un biglietto nuovo (altro edge) e si riprova, fino a 3 volte.
+//
+// ============================================================================
+// TVNOW-CF v14.4 - SPORTS4U: BIGLIETTO FRESCO IN LINEA + URL SEGMENTO CORRETTA
+// v14.4 (16/12/2026, richiesta utente: Sports4U da' 403/410 sui segmenti a
+// Tennis, Basket e Max):
+//   CAUSA (misurata dal vivo): il biglietto edge di Sports4U (/p/<biglietto>/
+//   <ref>/...) vale SOLO per l'IP e per l'edge (edge1..edge10) che l'hanno
+//   chiesto con /api/watch. Il worker fa /s4u in una richiesta (watch +
+//   playlist, stesso IP) e /seg in un'altra richiesta: se Cloudflare esce da
+//   un altro IP l'edge risponde 403 'fuck off dont scrape me'. In piu' il
+//   vecchio refreshSegUrl toglieva 'seg/' dall'URL del segmento (baseOf del
+//   segmento invece di baseOf della playlist) -> dopo il rinnovo sempre 404.
+//   FIX: in /seg (s4u) si prende un biglietto NUOVO dentro la stessa
+//   richiesta del segmento (watch + segmento = stesso IP, come fa il player
+//   ufficiale) e si ricostruisce la URL tenendo 'seg/<file>.ts'. refreshSegUrl
+//   s4u usa la stessa ricostruzione. I 403 dell'edge (biglietto di un altro
+//   IP/host) non mettono piu' in pausa il provider per 90s. Candidati edge
+//   estesi a edge1..edge10 per streamUrl relativi.
+//
+// ============================================================================
+// TVNOW-CF v14.3 - EUROSPORT 2: PLAYLIST STABILE PER LE APP IPTV
+// v14.3 (16/12/2026, richiesta utente: Eurosport 2 nero nell'app IPTV):
+//   CAUSA: la fonte ScoreZone di Eurosport 2 alterna playlist da 6 pezzi a
+//   playlist da 1-2 pezzi (MEDIA-SEQUENCE fermo, #EXT-X-DISCONTINUITY).
+//   hls.js nel browser parte lo stesso, ma le app IPTV (VLC, TiviMate,
+//   IPTV Smarters) vogliono almeno 3 pezzi nella lista e restano nere.
+//   FIX: stabilizzatore per scz (shortPlHist/sczStableWindow): si ricordano
+//   gli ultimi pezzi visti per canale e la playlist esce SEMPRE con almeno 4
+//   pezzi e MEDIA-SEQUENCE che avanza. Se la fonte ne manda meno di 4 si
+//   usano i pezzi visti poco prima; se non bastano si ripete l'ultimo pezzo
+//   con numero precedente (stesso URL) finche' la lista ha 4 voci.
+//   Vale solo per scz; gli altri provider e il resto del worker sono uguali
+//   alla v14.2.
+//
+// ============================================================================
+// TVNOW-CF v14.2 - EUROSPORT 2 E SKY SPORT MAX SU SCOREZONE
+// v14.2 (16/12/2026, richiesta utente):
+//   - eurosport-2: prov 'ntv' -> 'scz' (scz e22aa453a72488fe88052ee4,
+//     sczb b7b60feb24f24f0c2a47dcdb; ID dal catalogo ScoreZone 16/12/2026).
+//     Verificato: playlist 200, primo pezzo 200 (5,79 MB, TS valido).
+//   - sky-sport-max: prov 'ntv' -> 'scz' (ID storico 1a658b391e310ae94b33658c).
+//     ATTENZIONE: ScoreZone non ha piu' questo canale nel catalogo del
+//     16/12/2026: il playback risponde 404 'Channel unavailable'. Il canale
+//     resta mappato su ScoreZone; se il canale torna (stesso ID) riparte.
+//   - Lo stringa di versione vera e' la riga 'const VER' piu' sotto:
+//     TVNOW-CF v14.2. Il blocco v14.1 sotto e' la base.
+//
+// ============================================================================
+// TVNOW-CF v14.1 - SCOREZONE PARTE VELOCE (NIENTE WARM IN LINEA, TOKEN CONDIVISO)
+// v14.1 (15/12/2026, dopo il test in produzione della v14.0):
+//   CAUSA DELL'AVVIO LENTO DI SCOREZONE (misurata sul player vero):
+//   - Ogni nuovo isolate, alla prima /live, lanciava in background warm() per
+//     daddy/ntv/vavoo: 30-45 secondi di fetch (ntv va in timeout a 10s ogni
+//     canale) CHE CONSUMANO LE CONNESSIONI E IL BUDGET SUBREQUEST DELLA STESSA
+//     INVOCAZIONE. La playlist scz che il player aspetta arrivava cosi' dopo
+//     10-12 secondi invece di 0,3-2,5s (visto: /live rai-2 11,3s, canale-5
+//     11,6s, mentre /why dava playlist scz in 0,7-1,8s).
+//   - Il token playback scz stava solo in memoria dell'isolate: ogni isolate
+//     nuovo rifaceva il POST playback, e il cron keepalive non poteva aiutare
+//     gli isolate del player.
+//   - Alla prima playlist scz il worker scaricava in parallelo 4 pezzi da
+//     4-13 MB (anche i 2 vecchi che il player non chiede).
+//   FIX:
+//   1) AUTO-WARM RIMOSSO da /live e da /player (heartbeat): niente piu' raffica
+//      daddy/ntv/vavoo in background durante l'avvio di un canale scz. /warm
+//      manuale e il cron /cron restano.
+//   2) TOKEN SCZ CONDIVISO tra isolate con Cache API (https://scz-token.internal):
+//      un token ottenuto da keepalive o da un'altra richiesta si riusa subito,
+//      niente POST playback ripetuto a ogni isolate nuovo.
+//   3) SCZ: si preparano solo gli ULTIMI 2 pezzi (quelli che il player chiede
+//      per partire); niente previsione del pezzo dopo (gli URL scz sono token
+//      casuali, non numerici: la previsione falliva sempre).
+//
+// ============================================================================
+// TVNOW-CF v14.0 - CRON KEEPALIVE OGNI 5 MINUTI PER TUTTI I CANALI DI OGNI PROVIDER
+// v14.0 (15/12/2026):
+//   1) NUOVO HANDLER scheduled(): il cron trigger di Cloudflare (ogni 5 minuti,
+//      */5 * * * * in wrangler.toml / Triggers > Cron) tiene vivi, funzionanti e
+//      veloci TUTTI i canali di OGNI provider (scz, s4u, ntv, vavoo, daddy).
+//      Per ogni coppia canale+provider rinnova token/URL e scarica la playlist
+//      per confermare che il canale risponde; misura i millisecondi.
+//   2) BUDGET E ROTAZIONE: il cron parte dal cursore salvato e consuma al
+//      massimo KA_FETCH_BUDGET fetch per giro (default 40, sotto il limite
+//      Cloudflare di 50 subrequest per invocazione del piano Free). Chi resta
+//      fuori passa al giro dopo (5 minuti): in pochi giri tutti i canali sono
+//      coperti. Sul piano a pagamento imposta la variabile KA_FETCH_BUDGET=900
+//      e ogni giro copre tutti i canali.
+//   3) NUOVE ROTTE: /cron (ultimo esito del cron, anche da un'altra isolate
+//      grazie a Cache API), /cron?run=1 (giro manuale subito), /cron?run=1&p=scz
+//      (un solo provider).
+//
+// ============================================================================
+// TVNOW-CF v13.9 - AVVIO VIDEO RITENTATO; 24/MAX/F1 SPOSTATI SU NTV
+// v13.9 (14/12/2026, dopo i test della v13.8):
+//   1) AVVIO VIDEO RITENTATO NEL PLAYER: se il buffer e' pronto ma il playhead
+//      resta a 0 (play() rifiutato dal browser) il player riprova da solo ogni
+//      1,5s, poi salta nel buffer e in ultima istanza ricarica la pagina.
+//      Prima il controllo "video fermo" ignorava t=0: restava a 0 per sempre
+//      (visto su dazn-1, buffer 21s pieno e playhead 0).
+//   2) SKY SPORT 24, SKY SPORT MAX e SKY SPORT F1 passano dal provider
+//      ScoreZone a NTV. ScoreZone NON ha piu' questi tre canali nel suo
+//      catalogo (GET /api/tv/channels, 3870 voci, nessun IT: SKY SPORT 24 /
+//      MAX / F1): il POST playback risponde sempre 404 "Channel unavailable"
+//      sia sulla variante FHD sia su quella HD (verificato il 14/12/2026).
+//      Con NTV i tre canali rispondono 200 e servono pezzi da 4s.
+//   3) Etichetta "BLOCCATO" solo se il buffer e' davvero vuoto.
+//
+// TVNOW-CF v13.8 - PLAYER 2 PEZZI DIETRO IL LIVE, AUTO-RECUPERO, PEZZI GROSSI CONTROLLATI
+// v13.8 (14/12/2026, dopo i test della v13.7):
+//   1) SYNC = 2 x durata pezzo (8-24s): il player sta 2 pezzi dietro il live e
+//      non chiede piu' subito l'ultimo pezzo freddo da 10-13 MB. Era questa la
+//      causa dei buffer a zero e degli scatti su golf, f1, calcio, 24.
+//   2) AUTO-RECUPERO nel player: se il playhead si ferma o va fuori scala,
+//      salta al buffer, ricarica i pezzi e in ultima istanza ricarica la
+//      pagina. Non resta piu' fermo sullo schermo nero.
+//   3) NIENTE FORZATURA del livello massimo: decide hls.js in base alla banda.
+//   4) PEZZI GROSSI: soglia buffer 8 MB -> 24 MB, con controllo TS e cache
+//      anche sopra gli 8 MB (prima passavano non verificati e davano
+//      fragParsingError / mediaSourceRequiresReset su 24, arena, basket).
+//   5) segsMin scz/s4u 3 -> 4.
+//
+// TVNOW-CF v13.7 - MIX E LEGEND FUORI; STREAM FLUIDO SENZA BUCHI SU SCZ E S4U
+// v13.7 (14/12/2026):
+//   1) SKY SPORT MIX e SKY SPORT LEGEND RIMOSSI dal worker. Il fornitore lega
+//      il link del video a chi lo chiede, quindi partivano a intermittenza.
+//      Non sono piu' in CHANNELS: /live risponde 'canale non mappato'.
+//   2) NIENTE BUCHI: il worker prepara i segmenti PRIMA che il player li
+//      chieda. A ogni playlist: pubblica almeno 3 segmenti (era 2), scarica in
+//      cache il primo e poi i SUCCESSIVI prevedendone il nome (+1, +2, +3 per
+//      scz) dentro la stessa richiesta; per s4u scarica in linea gli ultimi 2
+//      con lo stesso biglietto, cosi' il player li trova gia' pronti.
+//   3) Per s4u i tentativi per segmento passano da 2 a 3 e la pausa del
+//      fornitore da 25s a 12s: un rifiuto singolo non ferma il canale.
+//
+// TVNOW-CF v13.6 - SPORTS4U MIX/LEGEND: SEGMENTI DIRETTI, STESSO PROFILO DELLA PLAYLIST
+// v13.6 (14/12/2026, dopo i test della v13.5):
+//   - Sky Sport Mix ora trova il feed (ID corretto) e la playlist arriva 200.
+//   - Sky Sport Tennis e Basket partono; Mix e Legend restano su 'Rete retry'
+//     perche' i SEGMENTI ricevono 403 'fuck off dont scrape me'.
+//   - Prova: lo stesso link del segmento, chiesto da un altro indirizzo (o dal
+//     browser), risponde 403: il biglietto vale solo per chi lo ha chiesto.
+//     Quindi il segmento deve uscire dalla STESSA strada della playlist.
+//   v13.6 cambia per s4u:
+//     1) niente tier cache di Cloudflare sui segmenti (cacheTtl off): il tier
+//        esce da un altro indirizzo e l'edge risponde 'fuck off';
+//     2) stesso User-Agent della playlist (S4U_UA): prima per Legend usciva
+//        un Firefox mentre la playlist usava Chrome;
+//     3) 403: nuovo biglietto + secondo tentativo diretto prima di mollare,
+//        e pausa breve (25s) invece di 90s.
+//
+// TVNOW-CF v13.5 - SPORTS4U SISTEMATO (MIX, LEGEND, 403 NON SEMPRE UN BLOCCO)
+// v13.5 (14/12/2026, dopo i test del player): i due canali sports4u del repo
+// (Sky Sport Mix, Sky Sport Legend) non partivano. Cause trovate:
+//   1) SKY SPORT MIX: l'ID del canale era sbagliato ('SkySportMix.it'),
+//      quindi /api/streams/channels rispondeva vuoto e il worker diceva
+//      's4u: null'. L'ID giusto (dalla guida del sito) e'
+//      'skyit.sky-sport-mix.it'. Ora il feed RAW 1562625 si trova.
+//   2) 403 SCAMBIATO PER BLOCCO: ogni 403 dell'edge sports4u metteva tutto il
+//      provider in pausa 90s, anche quando era solo un biglietto (ticket)
+//      scaduto. Cosi' un segmento sbagliato fermava TUTTI i canali s4u per 90s.
+//      Ora: pausa solo se il corpo dice 'fuck off/dont scrape' (blocco vero);
+//      altrimenti rinnova il biglietto e riprova una volta.
+//   3) RINNOVO BIGLIETTO: refreshSegUrl per s4u scartava il biglietto nuovo se
+//      l'edge era lo stesso. Ora lo accetta (il percorso /p/<ticket>/... cambia).
+//
+// TVNOW-CF v13.4 - 16 CANALI DEL REPO, MAX SU SCOREZONE, NIENTE FALSO FREEZE
+// v13.4 (14/12/2026, dopo il test nel browser della v13.3 sui 16 canali):
+//   1) SKY SPORT MAX andava su Vavoo anche nel player (/live) mentre il repo
+//      usa ScoreZone: /scz?ch=sky-sport-max funziona, /live dava 503 vavoo.
+//      FIX: prov 'vavoo' -> 'scz' per sky-sport-max.
+//   2) FALSO FREEZE: il controllo 'segnale fermo' guardava solo il numero di
+//      sequenza. Se la fonte ruota i segmenti senza cambiare MEDIA-SEQUENCE,
+//      dopo 48s il worker dava 503 (visto: 'FREEZE 50s' con scz che rispondeva
+//      in 170ms). FIX: fingerprint = seq + URL ultimo segmento, minimo 60s, e
+//      una playlist arrivata dal fallback 'prevTxt' (fetch fallita) non fa
+//      scattare il freeze.
+//
+// v13.3 (dopo il test nel browser del 13/12): il player restava su
+// "Caricamento..." perche' hls.js chiudeva la playlist a 12s e il worker
+// teneva in vita una fetch a meta' (inflight senza scadenza) che bloccava
+// tutte le richieste dopo. Ora: inflight con scadenza + timeout duro, e il
+// player aspetta 40s la playlist e 45s il segmento (i segmenti scz sono
+// 6-12 MB e possono metterci 16s).
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v13.2 (13/12/2026) - Test chiuso sui 16 canali di channels.json del repo
+// scorezone-channels, con le URL esatte della playlist (/scz?ch=.. /s4u?ch=..).
+//   1) S4U PLAYLIST SCADUTA (causa dei segmenti 404 su Sky Sport Basket):
+//      la playlist riscritta contiene /p/<ticket>/..., il ticket vive 150s.
+//      Due strade la rendevano vecchia: plCache (fino a 500s) e il fallback
+//      'prevTxt' di fetchUpstreamPl che, se la fetch fresca falliva, restituiva
+//      la playlist precedente (vista di 173s con MEDIA-SEQUENCE fermo).
+//      FIX: per s4u niente plCache e niente fallback prevTxt -> playlist
+//      sempre viva o errore pulito (feed 120s + ticket 50s restano in cache).
+//   2) DEADLINE SCZ 45s (era 28s): scorezone risponde in 6-30s e la stanza
+//      veniva tagliata mentre la CDN stava ancora servendo (RAI 3/4, 20
+//      Mediaset, Mediaset Extra visti a 26-30s).
+//   3) ERRORI CHIARI: prima 'Ultimo: scz: null'. Ora la causa vera
+//      ('scz fhd: upstream 502', 'scz retry: ...', 's4u: ...').
+//   4) EUROSPORT 2: i due ID scorezone (e22aa453.., b7b60feb..) rispondono
+//      404 'Channel unavailable' da due prove dirette: il canale NON esiste
+//      piu' su scorezone (il catalogo ha solo EUROSPORT 1). passato a ntv 879.
+//      La voce del repo usa /scz?ch=eurosport-2: per farla partire va cambiato
+//      il provider in channels.json (ntv) o usata l'URL /live?ch=eurosport-2.
+//   5) RINNOVO CHIRURGICO (niente piu' interruzioni quando qualcosa scade):
+//      - token scorezone: rinnovato in BACKGROUND quando mancano < 2 minuti
+//        (il player usa sempre un token valido, non aspetta mai);
+//      - ticket sports4u: rinnovato in background quando mancano < 20s;
+//      - clearance sports4u (gate): riguadagnata in background a < 3 minuti;
+//      - /seg: se un segmento torna 401/403/404/410 (token o ticket scaduto)
+//        il worker prende il nuovo, ricostruisce la STESSA url del segmento e
+//        la riprova una volta. Il player non riparte da capo.
+//   6) NESSUN altro canale toccato: pin e ID restano quelli della v13.1.
+//
+// TVNOW-CF v13.1 - S4U GATE GLOBALE + RETRY WATCH 401 + TIMEOUT REALI SCZ
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v13.1 (14/12/2026) - FIX SPORTS4U (era: "s4u: null" / abort sul deploy v13.0)
+//   1) GATE GLOBALE: il browser tiene UNA clearance in sessionStorage
+//      ('floodlit:gate', testato dal bundle Player-Dv_oUHnR.js del sito) e la
+//      riusa per TUTTI i canali; v13.0 invece guadagnava UN gate per ogni
+//      playRef -> raffica di challenge/verify -> blocklist 'fuck off dont
+//      scrape me' -> canali s4u KO. Ora: UNA clearance per isolate, ttl server
+//      (default 1800s), riusata per ogni canale/watch.
+//   2) WATCH 401 gate_required -> drop gate + re-earn + retry UNA volta
+//      (identico al browser: He() fa drop/earn/retry su 401).
+//   3) TIMEOUT REALI: sports4u oggi risponde in 8-20s; v13.0 usava 9-12s =
+//      'The operation was aborted' (log worker). Ora: feeds 18s, gate 22s,
+//      watch 20s, playlist edge 12s. Deadline /live: s4u 70s, altri 30s.
+//   4) BASE EDGE RELATIVE: streamUrl relativi (/p/..) risolti provando edge1..
+//      edge6.sports4u.st con ordine round-robin (la base vincente resta
+//      memorizzata 10'); sports4u.st/p/ provata per ULTIMA (risponde 410
+//      'the provider ended this channel' in 18s = trappola lenta).
+//   5) SCZ: playlist fetch 9->14s, playback POST 9->12s (CDN testata lenta:
+//      3.7-13.7s); su fallimento dell'ULTIMA variante rinnova il token
+//      playback e riprova UNA volta (stesso provider, NON e' cascata).
+//   6) VERIFICATO: dazn-2/3/4/10/11 + dazn-zona SONO KO A MONTE su scorezone
+//      (CDN /hls risponde 502 - 14/12); ID canale tutti corretti nel catalogo;
+//      restituiscono 503 pulito finche' upstream non li ripristina.
+//
+// v13.0 (14/12/2026) - NESSUNA CASCATA: provider fisso per canale + errori 503
+//   1) OGNI canale ha un provider FISSO (campo prov in CHANNELS, testato dal
+//      vivo il 14/12: m3u8 + segmento + ffprobe). /live?ch=<slug> usa SOLO il
+//      provider fissato; se e' KO il canale resta KO (nessun salto provider).
+//      ?p=<prov> puo' solo scegliere UN provider gia' mappato del canale.
+//   2) ERRORI PULITI: provider KO -> HTTP 503 (prima: 200 + testo = il player
+//      apriva e restava NERO). Canale non mappato -> 404. Zero schermi neri.
+//   3) Sky Sport Bar (PrimeVideo) RIMOSSO da mappa e playlist (richiesta).
+//   4) SWR / graceful retry / prewarm ristretti al SOLO provider del canale
+//      (prima giravano su tutti = mini-cascata nascosta). Prewarm bg MAI su
+//      scz/s4u (rate limit / anti-burst).
+//   5) m3uGen emette /live?ch=<slug>&p=<prov fisso> (+ &sq=hd su rai-2).
+//   6) warm() solo canali con prov fisso daddy/ntv/vavoo.
+//   Pin effettivi del 14/12 (m3u8+seg+ffprobe OK): Sky 24/Uno/Arena/Calcio/
+//   F1/MotoGP/Football/Golf + DAZN Zona/ZonaSerieA/2/3/4/10/11 + Eurosport 1/2
+//   + RAI/Mediaset/TV8/Nove/LA7/CacciaPesca -> scz (h264); Max -> vavoo
+//   (su scz e' solo HEVC 720p = rischio nero, vavoo h264 1080p); Basket/Tennis/
+//   DAZN 1 -> ntv (scz KO testato piu' volte, s4u KO da bug URL relativo su
+//   v12.2 deployata); Mix/Legend -> s4u (unico provider; richiede QUESTA
+//   v13 per il fix s4uAbsUrls).
+// ============================================================================
+// TVNOW-CF v12.3 - ANTI-BURST S4U + ROTAZIONE SCZ SU SEG-FAIL + PLAYLIST /live
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v12.3 (14/12/2026) - Risoluzione "parte ma schermo nero, no video no audio":
+//   DIAGNOSI LIVE (47 URL playlist testati con ffprobe sui segmenti):
+//   il nero arrivava da 3 cause distinte:
+//   (a) STANZA ESCLUSIVA /scz|/s4u: se il provider e' KO la risposta e' testo
+//       (non m3u8) -> il player apre, non errore, resta NERO. Righe doppie
+//       scz+s4u della playlist: la riga s4u era testo di errore per i canali
+//       senza stream s4u (24, F1, MotoGP, Golf, Mix, Legend, DAZN 1).
+//       FIX PLAYLIST: ogni canale ora punta a /live?ch=<slug> (cascade auto
+//       scz->s4u->ntv->vavoo->daddy + graceful retry). Nessuna stanza
+//       esclusiva nel percorso utente.
+//   (b) S4U ANTI-BURST: sports4u mette l'IP in blocklist ('fuck off dont
+//       scrape me') dopo raffiche di gate/playlist/segmenti. Sintomo: la
+//       playlist ARRIVA ma TUTTI i segmenti edge rispondono 403 (23B body).
+//       FIX: (1) cooldown globale 90s: dopo un 'fuck off' le stanze s4u non
+//       fanno traffico (fail-fast -> cascade su altro provider), il blocco
+//       non viene piu' esteso; (2) MUTEX sul PoW: un solo challenge/verify
+//       per volta (canali diversi in parallelo = raffica = blocco);
+//       (3) niente warm/prefetch bg verso sports4u (ogni playlist generava
+//       3-4 richieste segmento in bg che alimentavano il burst);
+//       (4) /seg: 403 sports4u -> nessun retry, nota blocco, 403 subito.
+//   (c) FEED S4U HEVC: la stanza sceglieva feeds[0] anche quando HEVC -> su
+//       TV senza HEVC = nero. FIX: senza ?sf= preferisce il feed H264 sano.
+//   PLUS: SCZ variante FHD ha segmenti morti con playlist valida (visto su
+//       Zona DAZN 504): se seg-fail accumulati >= SEGFAIL_EARLY e c.sczb,
+//       la stanza prova PRIMA la variante HD (rotazione su seg-fail, non
+//       solo su fetch-fail).
+//
+// v12.2 (14/12/2026) - Diagnosi "PERCHE' Sky Sport 24" + "S4U KO Tennis":
+//   1) ROTTA /sz (ALIAS SCZ): la playlist del repo usa /sz?ch=<nome> su TUTTE
+//      le righe scorezonetv, ma il worker non aveva la rotta /sz -> 404 su
+//      ogni riga sz (Sky Sport 24 "non parte" nel player). Aggiunta
+//      case '/sz' = stanza scz (alias all'indietro, nessuna modifica alla
+//      playlist gia' importata).
+//   2) S4U STREAMURL RELATIVO: /api/watch a volte risponde streamUrl RELATIVO
+//      "/p/<ticket>/<ref>/live.m3u8?_b=.." (visto su Tennis feed RAW); fetch()
+//      nel worker esplode con "Fetch API cannot load: /p/.." -> stanza s4u KO
+//      con "s4u: null". FIX: s4uAbsUrls() risolve il path su base candidate
+//      (cache ultima base OK 10', poi pagina play sports4u.st, poi
+//      edge1..edge6.sports4u.st - il pattern assoluto visto e' edge6).
+//      Prima base che serve #EXTM3U vince e viene ricordata.
+//   3) s4uStreams RETRY: su risposta non-ok / fetch KO senza cache, un
+//      secondo tentativo dopo 1.2s (i feed a vuoto momentanei - visti su
+//      Golf/Mix/dazn.dazn.it off-air e Tennis a intermittenza - non devono
+//      affondare la stanza al primo colpo).
+//   4) SCZ 503: upstream a raffica ha dato playlist HTTP 503 su Sky Sport 24
+//      (transitorio, poi ripartito). sczPlayback: retry 2->3 con backoff
+//      progressivo 700/1100/1500ms su 403/429/502/503 + rotazione variante.
+//   5) NUOVO CANALE dazn-zona-serie-a: nel catalogo SCZ (4369 canali,
+//      verificato 14/12) "IT: DAZN : ZONA DAZN SERIE A" = dfc66efa384282b363233bff
+//      e' un canale SEPARATO, NON la variante HD di "IT: Zona DAZN HD"
+//      (5db98a4c...). Era mappato come sczb di dazn-zona -> la riga playlist
+//      "Zona DAZN Serie A" non risolveva (canale non mappato). Ora canale
+//      proprio + alias 'dazn-zona-dazn-serie-a' per il nome playlist storico.
+//      dazn-zona perde il falso sczb (nel catalogo esiste solo l'HD).
+// ============================================================================
+// TVNOW-CF v12.1 - COMPLETAMENTO RILASCIO SCOREZONE (fix della v12.0 WIP)
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v12.1 (13/12/2026) - La v12.0 aveva le librerie scz/s4u ma NON le aveva
+//   cablate nel router live (allProvs era ancora ['kaizu',...] e il map
+//   provs non aveva le stanze scz/s4u: /scz cadeva nella cascade ntv).
+//   FIX:
+//   1) CASCADE COMPLETA: allProvs=['scz','s4u','ntv','vavoo','daddy'],
+//      stanze provs.scz (varianti ?sq=fhd|hd, rotazione scz->sczb) e
+//      provs.s4u (feed ?sf=N, gate PoW via s4uEarn, ticket s4uWatch).
+//   2) RIMOSSO kaizu (helper kz* gia' assenti: stanza era dead-code).
+//   3) NUOVA MAPPA: +Sky Sport Football (FHD/HD), +Sky Sport Legend (s4u),
+//      dazn-1 scz 9ac57... + s4u dazn.dazn.it, +dazn-10, +dazn-11,
+//      +Mediaset Extra, +Caccia e Pesca (ID dal catalogo verificato
+//      testscore.pxxl.pro 13/12/2026, 4365 canali).
+//   4) IMPLEMENTATA m3uGen (la rotta /m3u della v12.0 crashava: ReferenceError).
+//      /m3u?g=gruppo&p=provider&scz=1&fmt=two
+//   5) why()/probe()/resolveForDiag/elencoCanali/uso() aggiornati ai 5 provider.
+//   6) warm(): rimosso blocco kzFetchList (helper inesistente).
+//   7) sczStat.ok++ ora contato davvero nella stanza scz.
+// ============================================================================
+// TVNOW-CF v12.0 - PROVIDER SCOREZONE + SPORTS4U (BASKET) + VAVOO + DADDY
+// Deploy: https://resolvers.simone-scorrano-2011.workers.dev
+//
+// v12.0 - Il rilascio ScoreZone (kaizu ABBANDONATO, verificato in diretta il
+//         13/12/2026 su scorezonetv.cv e sports4u.st):
+//   1) NUOVO PROVIDER "scz" (ScoreZone / CNCverse, scorezonetv.cv):
+//      API reale https://testscore.pxxl.pro. Flusso: catalogo canali
+//      GET /api/tv/channels (4281 canali, gruppo "IT:" per l'Italia) ->
+//      POST /api/tv/channels/<id>/playback -> {url /hls/<token>/index.m3u8,
+//      expiresAt ~7-10min} -> playlist HLS con segmenti /hls/<token>/media.ts.
+//      Segmenti RICHIEDONO Origin/Referer scorezonetv.cv (403 senza).
+//      Ogni canale ha varianti FHD+HD separate (ID diversi): campi scz (FHD)
+//      e sczb (HD/secondaria). Selezione: ?sq=fhd|hd. Rotazione scz->sczb
+//      su errore. Token playback cachato fino a expiresAt-60s. Rate limit
+//      upstream transitorio (403 a raffica): retry interno + rotazione.
+//      Canali: Sky Sport 24/Uno/Calcio/Arena/F1/MotoGP(PPV)/Golf/Max/Bar
+//      (PrimeVideo), DAZN 2/3/4/Zona, Eurosport 1/2, RAI 1/2/3/4K/4/5,
+//      LA7/LA7d, Italia 1, Canale 5, 20 Mediaset, Rete 4, TV8, NOVE, RSI.
+//   2) NUOVO PROVIDER "s4u" (sports4u.st - BASKET e fallback Sky):
+//      Verifica basket dalla guide https://sports4u.st/guide: il canale che
+//      manca su ScoreZone e' SkySportBasket.it (NBA/Eurolega in diretta).
+//      Flusso verificato end-to-end con HTTP 200 su playlist+segmenti:
+//        a. GET /api/streams/channels/<channelId> -> feed {ref,streamId,
+//           name,quality,health} (nessun gate; 3 feed basket: NBA HD/SD/HEVC).
+//        b. GATE PoW: POST /api/gate/challenge (salt,cost=1000,max=400,
+//           prefix,probe,token) -> PBKDF2-SHA256(password=salt b64url,
+//           salt=uint32BE(counter), iter=cost, 256bit) finche' hex(primi 16B)
+//           == prefix -> POST /api/gate/verify {token,c,key(b64url),lay,
+//           sty,calc,sig=0,ms,proof(HMAC-SHA256)} -> clearance ttl 1800s.
+//           IMPORTANTE: challenge+verify+watch DEVONO avere Referer = pagina
+//           play (https://sports4u.st/play/channel/<id>?copy=<streamId>):
+//           il clearance e' vincolato a quel Referer.
+//        c. POST /api/watch {ref, gate} -> {streamUrl edge*.sports4u.st/p/
+//           <ticket>/<ref>/live.m3u8, ticket ttl 150s refresh 60s}.
+//        d. GET streamUrl con Referer pagina play + Origin sports4u.st ->
+//           HLS live 200 con segmenti seg/<ms>.ts (3.6MB, TS valido).
+//      Cache: feed-list 120s, clearance 25min (rinnovo 1500s), ticket 50s.
+//      Rate limit gate: max 3 tentativi con backoff 3s, poi cascade.
+//      Mappato su: sky-sport-basket (PRIORITA', solo s4u lo ha live) e come
+//      fallback su Uno/Arena/Calcio/24/F1/MotoGP/Tennis/Max.
+//   3) VAVOO e DADDY: invariati da v11.0 (gia' sistemati col pattern addon
+//      rajhodedara/live-sport-plugin: vavoo full-id + firma vypn, daddy
+//      fastpath wideiptv.top/hdm1).
+//   4) NUOVA ROTTA /m3u: playlist M3U completa dei canali del worker, con
+//      gruppi, tvg-id/logo e URL /live?ch=<slug>. Filtri: ?g=sport|rai|...
+//      ?p=<provider> (fissa il provider nell'URL), ?scz=1 (URL stanze scz/s4u).
+//      Base per i file del Repo (playlist.m3u / playlist-sport.m3u).
+//   5 provider: scz, s4u, ntv, vavoo, daddy. Cascade: scz -> s4u -> ntv ->
+//   vavoo -> daddy (per basket: s4u primo, scz assente).
+//
+// EREDITA DA v11.0: ProviderRoom, subrequest budget 45, STALE_FACTOR 4, runway 0.
+// EREDITA DA v10.46: ProviderRoom, awaitFirst RIMOSSO, no clamp.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -156,7 +570,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.75';
+const VER = 'TVNOW-CF v14.8';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -257,10 +671,9 @@ const CHANNELS = [
   { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
   { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'s4u', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
   // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
-  // v14.2: prov scz come richiesto (prima ntv). L'ID 1a658b... non e' piu'
-  // nel catalogo ScoreZone del 16/12/2026 (playback 404): resta mappato per
-  // riprenderlo in automatico se ScoreZone rimette il canale.
-  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'scz', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  // v14.8: prov scz -> s4u (passa dal ponte a IP fisso, come Tennis e Basket).
+  // L'ID ScoreZone 1a658b... resta mappato ma non si usa piu' (nessun fallback).
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'s4u', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
   // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
   { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
