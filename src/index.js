@@ -1,20 +1,13 @@
 // ============================================================================
-// TVNOW-CF v14.4 - SPORTS4U: BIGLIETTO FRESCO IN LINEA + URL SEGMENTO CORRETTA
-// v14.4 (16/12/2026, richiesta utente: Sports4U da' 403/410 sui segmenti a
-// Tennis, Basket e Max):
-//   CAUSA (misurata dal vivo): il biglietto edge di Sports4U (/p/<biglietto>/
-//   <ref>/...) vale SOLO per l'IP e per l'edge (edge1..edge10) che l'hanno
-//   chiesto con /api/watch. Il worker fa /s4u in una richiesta (watch +
-//   playlist, stesso IP) e /seg in un'altra richiesta: se Cloudflare esce da
-//   un altro IP l'edge risponde 403 'fuck off dont scrape me'. In piu' il
-//   vecchio refreshSegUrl toglieva 'seg/' dall'URL del segmento (baseOf del
-//   segmento invece di baseOf della playlist) -> dopo il rinnovo sempre 404.
-//   FIX: in /seg (s4u) si prende un biglietto NUOVO dentro la stessa
-//   richiesta del segmento (watch + segmento = stesso IP, come fa il player
-//   ufficiale) e si ricostruisce la URL tenendo 'seg/<file>.ts'. refreshSegUrl
-//   s4u usa la stessa ricostruzione. I 403 dell'edge (biglietto di un altro
-//   IP/host) non mettono piu' in pausa il provider per 90s. Candidati edge
-//   estesi a edge1..edge10 per streamUrl relativi.
+// TVNOW-CF v14.5 - SPORTS4U: BIGLIETTO SEMPRE NUOVO PER OGNI SEGMENTO + RETRY 410
+// v14.5 (16/12/2026, test in produzione della v14.4):
+//   - In /seg il biglietto in cache dell'isolate NON si riusa piu': ogni
+//     richiesta /seg prende un biglietto nuovo (watch + segmento nella stessa
+//     richiesta). Riusare quello di un'altra richiesta dava 403 perche'
+//     Cloudflare puo' uscire da un IP diverso.
+//   - refreshSegUrl s4u: biglietto forzato nuovo (prima poteva riusare la cache).
+//   - Playlist s4u: se l'edge risponde 410 'the provider ended this channel'
+//     si prende un biglietto nuovo (altro edge) e si riprova, fino a 3 volte.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -164,7 +157,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.4';
+const VER = 'TVNOW-CF v14.5';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -2188,9 +2181,9 @@ function s4uSegUrlWithTicket(target, tkUrl) {
 // v14.4: un solo watch per ref alla volta (il player chiede piu' segmenti in
 // parallelo: senza questo sarebbero N /api/watch in raffica).
 const s4uTicketInflight = new Map();
-function s4uFreshTicket(refId, playRef) {
+function s4uFreshTicket(refId, playRef, force) {
   const e = s4uTicketCache.get(refId);
-  if (e && e.until - Date.now() >= 15000) return Promise.resolve(e);
+  if (!force && e && e.until - Date.now() >= 15000) return Promise.resolve(e);
   const cur = s4uTicketInflight.get(refId);
   if (cur) return cur;
   const p = (async () => {
@@ -2614,44 +2607,54 @@ async function live(u,P,env,legacy) {
           if (h264&&h264!==feed) { log('s4u '+c.slug+' feed h264 preferito: '+h264.streamId); feed=h264; }
         }
         const playRef=S4U_BASE+'/play/channel/'+encodeURIComponent(c.s4u)+'?copy='+encodeURIComponent(feed.streamId);
-        // v13.1: watch con retry 401 (drop+re-earn+retry, come il browser)
-        const tk=await s4uWatchGate(feed.ref,playRef);
         // v12.2: streamUrl a volte RELATIVO (/p/<ticket>/<ref>/live.m3u8):
         // prova le basi candidate; la prima che serve #EXTM3U vince e viene
         // ricordata (s4uRelBase) per le chiamate successive.
         // v13.1: max S4U_PL_MAX_BASES tentativi, timeout 12s per base,
         // ordine [cached, edge round-robin, sports4u.st per ultima].
-        const absList=s4uAbsUrls(tk.url);
-        if (absList[0]!==tk.url) s4uStat.rel++;
+        // v14.5: se l'edge risponde 410 'the provider ended this channel' si
+        // prende un biglietto nuovo (altro edge) e si riprova, fino a 3 volte.
         let lastE=null;
-        const maxTry=Math.min(absList.length,S4U_PL_MAX_BASES);
-        for (let i=0;i<maxTry;i++) {
-          try {
-            const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),S4U_T_PL);
-            if (absList[i]!==tk.url) {
-              s4uStat.relOk++;
-              s4uRelBase.host=absList[i].replace(/^(https?:\/\/[^\/]+).*$/i,'$1');
-              s4uRelBase.t=Date.now();
+        for (let t=0;t<2;t++) {
+          // v13.1: watch con retry 401 (drop+re-earn+retry, come il browser)
+          const tk = t===0 ? await s4uWatchGate(feed.ref,playRef) : await s4uFreshTicket(feed.ref,playRef,true);
+          const absList=s4uAbsUrls(tk.url);
+          if (absList[0]!==tk.url) s4uStat.rel++;
+          const maxTry=Math.min(absList.length,S4U_PL_MAX_BASES);
+          let retryTicket=false;
+          for (let i=0;i<maxTry;i++) {
+            try {
+              const txt=await fetchUpstreamPl('s4u|'+c.slug,absList[i],s4uEdgeHeaders(playRef),S4U_T_PL);
+              if (absList[i]!==tk.url) {
+                s4uStat.relOk++;
+                s4uRelBase.host=absList[i].replace(/^(https?:\/\/[^\/]+).*$/i,'$1');
+                s4uRelBase.t=Date.now();
+              }
+              log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK'+(absList[i]!==tk.url?' (rel->'+absList[i].slice(0,44)+')':''));
+              return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,absList[i],
+                Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
+            } catch (e) {
+              lastE=e;
+              const msg=String(e && e.message);
+              // v14.4: 403 = base/biglietto sbagliato (edge diverso da quello
+              // del watch): si prova la base successiva, NIENTE pausa 90s.
+              if (/upstream 429/.test(msg)) {
+                s4uNoteBlock();
+                log('s4u '+c.slug+' base '+absList[i].slice(0,40)+' 429: pausa 90s');
+                break;
+              }
+              if (/upstream 403/.test(msg)) {
+                log('s4u '+c.slug+' base '+absList[i].slice(0,40)+' 403 (base sbagliata), provo prossima');
+              }
+              if (/upstream 410/.test(msg)) {
+                retryTicket=true;
+                log('s4u '+c.slug+' 410 provider ended su '+absList[i].slice(0,40)+': nuovo biglietto');
+                break;
+              }
+              if (i<maxTry-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+msg+'), provo prossima');
             }
-            log('s4u '+c.slug+' feed '+feed.streamId+' '+(feed.quality||'')+' OK'+(absList[i]!==tk.url?' (rel->'+absList[i].slice(0,44)+')':''));
-            return await emitPlaylist(ckOf('s4u'),c.slug,'s4u',txt,absList[i],
-              Object.assign({},baseCtx,ctxIn||{},{prov:'s4u',ref:playRef,origin:S4U_BASE}));
-          } catch (e) {
-            lastE=e;
-            // v13.1: 403/429 dal edge = anti-burst: ogni richiesta estende il
-            // blocco -> stop immediato, niente altre basi (v12.3 insegna)
-            // v14.4: 403 = base/biglietto sbagliato (edge diverso da quello
-            // del watch): si prova la base successiva, NIENTE pausa 90s.
-            if (/upstream 429/.test(String(e && e.message))) {
-              s4uNoteBlock();
-              log('s4u '+c.slug+' base '+absList[i].slice(0,40)+' 429: pausa 90s');
-              break;
-            }
-            if (/upstream 403/.test(String(e && e.message))) {
-              log('s4u '+c.slug+' base '+absList[i].slice(0,40)+' 403 (base sbagliata), provo prossima');
-            }
-            if (i<maxTry-1) log('s4u '+c.slug+' base '+absList[i].slice(0,44)+' KO ('+(e&&e.message)+'), provo prossima');
           }
+          if (!retryTicket) break;
         }
         throw (lastE||new Error('s4u nessuna base ha servito la playlist'));
       } catch (e) {
@@ -3062,7 +3065,7 @@ async function refreshSegUrl(ch, prov, target, ref) {
       const feed = (feeds && (feeds.find(f => f.ref === refId) || feeds[0])) || null;
       if (!feed) return null;
       const playRef = S4U_BASE + '/play/channel/' + encodeURIComponent(c.s4u) + '?copy=' + encodeURIComponent(feed.streamId);
-      const tk = await s4uFreshTicket(feed.ref, playRef);
+      const tk = await s4uFreshTicket(feed.ref, playRef, true);
       // v14.4: si tiene 'seg/<file>.ts' (prima veniva tolto -> 404 garantito).
       const nu = s4uSegUrlWithTicket(target, tk.url);
       if (nu && nu !== target) { log('refresh s4u ' + ch + ': ticket nuovo, segmento riprovato'); return nu; }
@@ -3123,7 +3126,9 @@ async function seg(u,req,env) { countReq('seg');
         const feed0 = feeds0 && (feeds0.find(f=>f.ref===refId) || feeds0[0]);
         if (feed0) {
           const playRef0 = S4U_BASE + '/play/channel/' + encodeURIComponent(c0.s4u) + '?copy=' + encodeURIComponent(feed0.streamId);
-          const tk0 = await s4uFreshTicket(feed0.ref, playRef0);
+          // v14.5: SEMPRE biglietto nuovo in questa richiesta (niente cache:
+          // un biglietto preso in un'altra richiesta puo' essere di un altro IP).
+          const tk0 = await s4uFreshTicket(feed0.ref, playRef0, true);
           const nu0 = s4uSegUrlWithTicket(effTarget, tk0.url);
           if (nu0 && nu0 !== effTarget) {
             log('seg s4u biglietto fresco in linea ' + ch);
