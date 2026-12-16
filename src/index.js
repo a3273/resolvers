@@ -1,13 +1,12 @@
 // ============================================================================
-// TVNOW-CF v14.5 - SPORTS4U: BIGLIETTO SEMPRE NUOVO PER OGNI SEGMENTO + RETRY 410
-// v14.5 (16/12/2026, test in produzione della v14.4):
-//   - In /seg il biglietto in cache dell'isolate NON si riusa piu': ogni
-//     richiesta /seg prende un biglietto nuovo (watch + segmento nella stessa
-//     richiesta). Riusare quello di un'altra richiesta dava 403 perche'
-//     Cloudflare puo' uscire da un IP diverso.
-//   - refreshSegUrl s4u: biglietto forzato nuovo (prima poteva riusare la cache).
-//   - Playlist s4u: se l'edge risponde 410 'the provider ended this channel'
-//     si prende un biglietto nuovo (altro edge) e si riprova, fino a 3 volte.
+// TVNOW-CF v14.6 - SPORTS4U: MENO WATCH (RIUSO BIGLIETTO IN CACHE + RINNOVO SU 403)
+// v14.6 (16/12/2026, dopo i test in produzione della v14.5):
+//   - La v14.5 faceva un /api/watch per OGNI segmento: Sports4U lo prende per
+//     raffica (403 'fuck off') e l'isolate resta in pausa 90s -> /s4u 503
+//     's4u: null' a tratti. Ora /seg riusa il biglietto in cache dell'isolate
+//     (valido 50s, >15s) e prende un biglietto NUOVO solo se l'edge risponde
+//     403 (refreshSegUrl, force=true) o se la cache e' scaduta.
+//   - Pausa anti-burst ridotta: 45s (gate/429) e 30s (watch 403).
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -157,7 +156,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.5';
+const VER = 'TVNOW-CF v14.6';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1937,7 +1936,7 @@ function s4uEdgeHeaders(playRef) { return {
 let s4uBlockedUntil = 0;
 function s4uBlocked() { return Date.now() < s4uBlockedUntil; }
 function s4uNoteBlock(ms) {
-  const until = Date.now() + (ms || 90 * 1000);
+  const until = Date.now() + (ms || 45 * 1000);
   if (until > s4uBlockedUntil) s4uBlockedUntil = until;
   s4uStat.blocked = (s4uStat.blocked || 0) + 1;
 }
@@ -2104,7 +2103,7 @@ async function s4uWatch(refId, playRef, clearance) {
   if (r.status === 401) { s4uStat.fail++; throw new Error('s4u watch gate_required'); }
   if (r.status === 403) {
     const tb = await r.text().catch(() => '');
-    if (s4uIsFuckOff(tb)) s4uNoteBlock();
+    if (s4uIsFuckOff(tb)) s4uNoteBlock(30000);
     s4uStat.fail++; throw new Error('s4u watch 403' + (s4uIsFuckOff(tb) ? ' (anti-burst)' : ''));
   }
   if (!r.ok) { s4uStat.fail++; throw new Error('s4u watch ' + r.status); }
@@ -3126,9 +3125,10 @@ async function seg(u,req,env) { countReq('seg');
         const feed0 = feeds0 && (feeds0.find(f=>f.ref===refId) || feeds0[0]);
         if (feed0) {
           const playRef0 = S4U_BASE + '/play/channel/' + encodeURIComponent(c0.s4u) + '?copy=' + encodeURIComponent(feed0.streamId);
-          // v14.5: SEMPRE biglietto nuovo in questa richiesta (niente cache:
-          // un biglietto preso in un'altra richiesta puo' essere di un altro IP).
-          const tk0 = await s4uFreshTicket(feed0.ref, playRef0, true);
+          // v14.6: si riusa il biglietto in cache dell'isolate (valido 50s, >15s)
+          // per non fare un watch a ogni segmento; se l'edge risponde 403 il
+          // refreshSegUrl prende un biglietto nuovo (force=true) e riprova.
+          const tk0 = await s4uFreshTicket(feed0.ref, playRef0, false);
           const nu0 = s4uSegUrlWithTicket(effTarget, tk0.url);
           if (nu0 && nu0 !== effTarget) {
             log('seg s4u biglietto fresco in linea ' + ch);
