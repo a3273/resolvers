@@ -1,12 +1,12 @@
 // ============================================================================
-// TVNOW-CF v14.6 - SPORTS4U: MENO WATCH (RIUSO BIGLIETTO IN CACHE + RINNOVO SU 403)
-// v14.6 (16/12/2026, dopo i test in produzione della v14.5):
-//   - La v14.5 faceva un /api/watch per OGNI segmento: Sports4U lo prende per
-//     raffica (403 'fuck off') e l'isolate resta in pausa 90s -> /s4u 503
-//     's4u: null' a tratti. Ora /seg riusa il biglietto in cache dell'isolate
-//     (valido 50s, >15s) e prende un biglietto NUOVO solo se l'edge risponde
-//     403 (refreshSegUrl, force=true) o se la cache e' scaduta.
-//   - Pausa anti-burst ridotta: 45s (gate/429) e 30s (watch 403).
+// TVNOW-CF v14.7 - SPORTS4U: PONTE A IP FISSO (S4U_BRIDGE)
+// v14.7 (16/12/2026):
+//   - Nuova costante S4U_BRIDGE (in alto, vicino a S4U_BASE). Se contiene
+//     l'indirizzo del ponte (ponte-s4u.php o ponte-s4u.js), per i canali s4u
+//     la playlist arriva dal ponte: gate + watch + playlist + segmenti
+//     passano tutti dallo stesso IP fisso -> niente piu' 403 a tratti.
+//     La playlist del ponte ha gia' i segmenti puntati al ponte.
+//   - Se S4U_BRIDGE e' vuoto, il worker si comporta come la v14.6.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -156,7 +156,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.6';
+const VER = 'TVNOW-CF v14.75';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1889,6 +1889,10 @@ async function sczFeedsReport(u) {
 // max 3 tentativi earn con backoff 3s; clearance cachata 25 min (rinnovo a
 // 1500s) riduce il costo a 1 PoW ogni ~25 minuti per isolate.
 const S4U_BASE = 'https://sports4u.st';
+// v14.7: indirizzo del PONTE Sports4U a IP fisso (ponte-s4u.php o ponte-s4u.js).
+// Esempio: 'https://tuo-sito.epizy.com/ponte-s4u.php' oppure 'https://tuo-ponte.deno.dev/'.
+// Vuoto = nessun ponte (comportamento v14.6).
+const S4U_BRIDGE = 'https://channels-bridge.hostless.app/';
 const S4U_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const S4U_NO_CF = { cacheTtl: 0, cacheEverything: false };
 const S4U_FEEDS_TTL = 120 * 1000;      // feed-list
@@ -2593,6 +2597,24 @@ async function live(u,P,env,legacy) {
     // Referer = pagina play.
     s4u: async (ctxIn) => {
       if (!c.s4u) return null;
+      // v14.7: PONTE a IP fisso. Se configurato, il ponte fa gate + watch +
+      // playlist + segmenti sempre dallo stesso IP; la playlist che torna ha
+      // gia' i segmenti puntati al ponte (nessun /seg del worker per s4u).
+      if (S4U_BRIDGE) {
+        try {
+          const bu=S4U_BRIDGE+(S4U_BRIDGE.indexOf('?')>=0?'&':'?')+'ch='+encodeURIComponent(c.s4u);
+          const r=await fetchT(bu,{headers:{'User-Agent':S4U_UA,'Accept':'*/*'},cf:S4U_NO_CF},25000);
+          const txt=await r.text();
+          if (!r.ok||txt.indexOf('#EXTM3U')<0) throw new Error('ponte s4u HTTP '+r.status+' '+String(txt||'').replace(/\s+/g,' ').slice(0,160));
+          log('s4u '+c.slug+' playlist dal ponte');
+          return R(txt,200,HLS_NO_CACHE());
+        } catch (e) {
+          whyMsg='s4u ponte: '+(e&&e.message);
+          log('s4u '+c.slug+' ponte fallito ('+(e&&e.message)+')');
+          cbRecordFail(c.slug,'s4u');
+          return null;
+        }
+      }
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
         const feeds=await s4uStreams(c.s4u);
