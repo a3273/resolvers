@@ -1,4 +1,19 @@
 // ============================================================================
+// TVNOW-CF v14.3 - EUROSPORT 2: PLAYLIST STABILE PER LE APP IPTV
+// v14.3 (16/12/2026, richiesta utente: Eurosport 2 nero nell'app IPTV):
+//   CAUSA: la fonte ScoreZone di Eurosport 2 alterna playlist da 6 pezzi a
+//   playlist da 1-2 pezzi (MEDIA-SEQUENCE fermo, #EXT-X-DISCONTINUITY).
+//   hls.js nel browser parte lo stesso, ma le app IPTV (VLC, TiviMate,
+//   IPTV Smarters) vogliono almeno 3 pezzi nella lista e restano nere.
+//   FIX: stabilizzatore per scz (shortPlHist/sczStableWindow): si ricordano
+//   gli ultimi pezzi visti per canale e la playlist esce SEMPRE con almeno 4
+//   pezzi e MEDIA-SEQUENCE che avanza. Se la fonte ne manda meno di 4 si
+//   usano i pezzi visti poco prima; se non bastano si ripete l'ultimo pezzo
+//   con numero precedente (stesso URL) finche' la lista ha 4 voci.
+//   Vale solo per scz; gli altri provider e il resto del worker sono uguali
+//   alla v14.2.
+//
+// ============================================================================
 // TVNOW-CF v14.2 - EUROSPORT 2 E SKY SPORT MAX SU SCOREZONE
 // v14.2 (16/12/2026, richiesta utente):
 //   - eurosport-2: prov 'ntv' -> 'scz' (scz e22aa453a72488fe88052ee4,
@@ -505,7 +520,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.2';
+const VER = 'TVNOW-CF v14.3';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -3261,12 +3276,45 @@ function noteSrcLag(key,lagS) {
   lagMemo.set(key,e); }
 const lagBad = key => { const e=lagMemo.get(key); return !!(e&&Date.now()-e.t<LAG_TTL_MS&&e.lag>=LAG_BAD_S); };
 
+// v14.3: STABILIZZATORE PLAYLIST CORTE (Eurosport 2 ScoreZone)
+const shortPlHist = new Map();
+const SHORT_PL_HIST_MAX = 8, SHORT_PL_HIST_TTL = 90000, SHORT_PL_MIN = 4;
+function sczStableWindow(key, p, baseUrl, plan) {
+  const now = Date.now();
+  let h = shortPlHist.get(key);
+  if (!h || h.base !== baseUrl) h = { base: baseUrl, items: [], nextSeq: p.upSeq };
+  h.items = h.items.filter(it => now - it.t < SHORT_PL_HIST_TTL).slice(-SHORT_PL_HIST_MAX);
+  if (h.nextSeq == null) h.nextSeq = p.upSeq;
+  for (const s of p.segs) {
+    const u = absSegUrl(s.url, baseUrl);
+    let it = h.items.find(x => x.urlAbs === u);
+    if (!it) {
+      it = { urlAbs: u, extinf: s.extinf, dur: s.dur || p.upTarget, disc: !!s.disc, pdt: s.pdt || null, brange: s.brange || null, seq: h.nextSeq, t: now };
+      h.nextSeq++;
+      h.items.push(it);
+    } else {
+      it.extinf = s.extinf; it.dur = s.dur || p.upTarget; it.disc = !!s.disc;
+      it.pdt = s.pdt || null; it.brange = s.brange || null; it.t = now;
+    }
+  }
+  h.items = h.items.slice(-SHORT_PL_HIST_MAX);
+  shortPlHist.set(key, h);
+  const want = Math.max(SHORT_PL_MIN, plan.count || 0);
+  const kept = h.items.slice(-want).map(it => Object.assign({}, it, { url: it.urlAbs }));
+  const pre = [];
+  const firstSeq = kept.length ? kept[0].seq : p.upSeq;
+  while (kept.length + pre.length < want) {
+    pre.unshift(Object.assign({}, kept[0], { seq: firstSeq - pre.length - 1, disc: false }));
+  }
+  const all = pre.concat(kept);
+  return { kept: all, seq: all[0].seq };
+}
 function rewriteMediaPl(txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
   if (p.isMaster||!p.segs.length) return rewriteMaster(txt,baseUrl,ctx);
   const durs=p.segs.map(s=>s.dur||p.upTarget);
   const plan=pickWindow(durs,ctx&&ctx.prov,ctx&&ctx.ch,ctx&&ctx.forceSegs,ctx&&ctx.wide);
-  const kept=p.segs.slice(-plan.count);
+  let kept=p.segs.slice(-plan.count);
   const dropped=p.segs.length-kept.length;
   let seq=p.upSeq+dropped; let discontTop=false;
   const st=ctx&&ctx.stateKey?getPlState(ctx.stateKey):null;
@@ -3278,6 +3326,10 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
     st.clampAt=0;
     st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.t=Date.now();
     if (st.discont&&kept.length) { discontTop=true; st.discont=false; segStat.discont++; }
+  }
+  // v14.3: playlist corta (scz): almeno 4 pezzi e sequenza che avanza
+  if (ctx&&ctx.prov==='scz'&&ctx.ch&&!String(ctx.stateKey||'').startsWith('m|')) {
+    try { const sw=sczStableWindow(ctx.ch+'|'+ctx.prov,p,baseUrl,plan); kept=sw.kept; seq=sw.seq; } catch (e) {}
   }
   noteServedSeq(ctx&&ctx.ch,ctx&&ctx.prov,seq);
   let version=p.upVersion||1;
