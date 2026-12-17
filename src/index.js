@@ -1,9 +1,8 @@
 // ============================================================================
-// TVNOW-CF v14.10 - PONTE ANCHE PER DADDY (DADDY_BRIDGE)
-//   - DADDY_BRIDGE (env): se impostata (es. https://channels-bridge.hostless.app/),
-//     il worker chiede playlist e segmenti Daddy al ponte (stesso IP per tutto).
-//     Se vuota, il worker usa il flusso daddy interno come prima.
-//   - Usa la stessa BRIDGE_TOKEN del ponte, se impostata.
+// TVNOW-CF v14.13 - DADDY: PLAYER 1 e 3 MISURATI IN TEMPO REALE. Si provano
+//   entrambi, vince il piu' veloce che funziona; l'altro e' la riserva
+//   (passaggio immediato se il vincitore smette di rispondere).
+//   Rimisura in background ogni 45s.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -153,7 +152,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.10';
+const VER = 'TVNOW-CF v14.13';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1572,129 +1571,137 @@ async function daddyResolveDirect(id, slug) {
   log('daddy-direct ' + id + ': nessun server valido (sk=' + (sk || '-') + ')');
   return null; }
 
+// v14.13: PLAYER 1 e PLAYER 3 di Daddy, scelti in tempo reale.
+// Catena: watch.php -> pulsanti player (data-url[0]=player 1, data-url[2]=player 3)
+// -> pagina player -> iframe premumtv/dembed.st -> const SRC =
+// "https://edge.wedd48c.top/premium<id>/index.m3u8".
+// Si provano entrambi, si misura il tempo totale (watch+pagina+iframe+playlist)
+// e si sceglie il piu' veloce che risponde #EXTM3U. L'altro resta di riserva e
+// si usa subito se il vincitore smette di funzionare. Ogni 45s, in background,
+// si rimisura chi e' piu' veloce.
+const DADDY_PLAYER_IDX = [0, 2];     // 0 = player 1, 2 = player 3
+const DADDY_PROBE_TTL = 45 * 1000;   // ogni 45s rimisura in background
+function daddyCf() { return { cacheTtl: 0, cacheEverything: false }; }
+
+async function daddyProbe(id, slug) {
+  const sk2 = (slug || '') + '|daddy';
+  const cf = daddyCf();
+  const now = Date.now();
+  // 1) elenco player da watch.php (una sola richiesta)
+  let players = null, baseUsed = '';
+  for (const base of DADDY_WATCH_BASES) {
+    try {
+      if (DADDY_FETCHES >= DADDY_FETCH_MAX - 5) break;
+      const wr = await fetchD(base + '/watch.php?id=' + id, { headers: getNavHeaders(base + '/', sk2), cf }, 8000);
+      if (!wr.ok) { log('daddy watch HTTP ' + wr.status + ' su ' + base); continue; }
+      const html = dlhdCleanHtml(await wr.text());
+      const list = [];
+      for (const m of html.matchAll(/data-url=["']([^"']+)["']/gi)) list.push(m[1]);
+      players = list.length ? list : ['/stream/stream-' + id + '.php', '/cast/stream-' + id + '.php', '/watch/stream-' + id + '.php'];
+      baseUsed = base;
+      break;
+    } catch (e) { log('daddy watch err: ' + (e && e.message)); }
+  }
+  if (!players) return [];
+  const watchMs = Date.now() - now;
+  // 2) pagina di ogni player (1 e 3) -> iframe
+  const pages = [];
+  for (const idx of DADDY_PLAYER_IDX) {
+    const raw = players[idx];
+    if (!raw) continue;
+    if (DADDY_FETCHES >= DADDY_FETCH_MAX - 2) break;
+    const pageUrl = dlhdAbsUrl(raw, baseUsed + '/');
+    const t0 = Date.now();
+    try {
+      const pr = await fetchD(pageUrl, { headers: getNavHeaders(baseUsed + '/', sk2), cf }, 8000);
+      if (!pr.ok) { log('daddy p' + (idx + 1) + ' pagina HTTP ' + pr.status); continue; }
+      const ph = await pr.text();
+      let iu = (dlhdCleanHtml(ph).match(/https?:\/\/[^"'\s)]+\/premiumtv\/daddy\d*\.php\?id=\d+/i) || [])[0] || null;
+      if (!iu) { const ifm = dlhdIframes(ph)[0]; if (ifm) iu = dlhdAbsUrl(ifm.src, pageUrl); }
+      if (!iu) continue;
+      pages.push({ idx, pageUrl, iframe: iu, ms: watchMs + (Date.now() - t0) });
+    } catch (e) { log('daddy p' + (idx + 1) + ' err: ' + (e && e.message)); }
+  }
+  if (!pages.length) return [];
+  // 3) iframe -> const SRC, verificato con #EXTM3U (una volta per iframe uguale)
+  const cacheIf = new Map();
+  const cands = [];
+  for (const pg of pages) {
+    if (DADDY_FETCHES >= DADDY_FETCH_MAX) break;
+    let got = cacheIf.get(pg.iframe);
+    if (got === undefined) {
+      got = null;
+      const po = dlhdOriginOf(pg.iframe) + '/';
+      const t1 = Date.now();
+      try {
+        let ir = await fetchD(pg.iframe, { headers: getNavHeaders(pg.pageUrl, sk2), cf }, 8000);
+        if (!ir.ok && ir.status === 403) ir = await fetchD(pg.iframe, { headers: getBrowserHeaders(po, sk2), cf }, 8000);
+        if (!ir.ok) { log('daddy embed HTTP ' + ir.status + ' ' + po); }
+        else {
+          const mu = extractMasterFromPlayer(dlhdCleanHtml(await ir.text()));
+          if (!mu) { log('daddy: nessun master in ' + po); }
+          else {
+            const vr = await fetchD(mu, { headers: getBrowserHeaders(po, sk2), cf }, 8000);
+            const vt = vr.ok ? await vr.text() : '';
+            if (vt.includes('#EXTM3U')) got = { url: mu, ref: po, origin: dlhdOriginOf(pg.iframe), ms: Date.now() - t1 };
+            else log('daddy master HTTP ' + vr.status + ' ' + dlhdOriginOf(mu));
+          }
+        }
+      } catch (e) { log('daddy embed err: ' + (e && e.message)); }
+      cacheIf.set(pg.iframe, got);
+    }
+    if (got) cands.push({ idx: pg.idx, url: got.url, ref: got.ref, origin: got.origin, ms: pg.ms + got.ms });
+  }
+  cands.sort((a, b) => a.ms - b.ms);
+  return cands;
+}
+function daddyEntry(cands) {
+  const now = Date.now();
+  const a = cands[0];
+  let alt = null;
+  for (const c of cands.slice(1)) {
+    if (c.url !== a.url) { alt = { idx: c.idx, url: c.url, ref: c.ref, origin: c.origin, ms: c.ms }; break; }
+  }
+  return { url: a.url, ref: a.ref, origin: a.origin, idx: a.idx, ms: a.ms, alt, exp: now + DADDY_WATCH_TTL, probeAt: now };
+}
 // v10.59: Daddy SEMPLIFICATO. La catena v10.49-v10.56 era troppo complessa
 // (30+ fetch, 8 strategie, 7 player) e bruciava tutto il budget subrequest.
 // Ora: 3 strategie semplici, max 5 fetch totali.
 async function daddyResolve(id,slug,noWatch) {
   if (!id) return null; const now=Date.now();
   const cached=daddyCache.get(id);
-  if (cached&&cached.exp>now) return cached.url;
+  if (cached&&cached.exp>now) {
+    // v14.13: in background rimisura chi tra player 1 e 3 e' piu' veloce.
+    if (!cached.probing && now-(cached.probeAt||0)>DADDY_PROBE_TTL) {
+      cached.probing=true;
+      try {
+        bg(async()=>{
+          const keep=DADDY_FETCHES; DADDY_FETCHES=0;
+          try {
+            const cands=await daddyProbe(id,slug);
+            if (cands&&cands.length) {
+              const ent=daddyEntry(cands);
+              daddyCache.set(id,ent);
+              log('daddy '+id+' rimisurato: player '+(ent.idx+1)+' ('+ent.ms+'ms)'+(ent.alt?' riserva player '+(ent.alt.idx+1)+' ('+ent.alt.ms+'ms)':''));
+            }
+          } catch(e){} finally { DADDY_FETCHES=keep; }
+        });
+      } catch(e){}
+    }
+    return cached.url;
+  }
+  if (DADDY_FETCHES > DADDY_FETCH_MAX - 7) return null;
+  const cands=await daddyProbe(id,slug);
+  if (!cands||!cands.length) return null;
+  const ent=daddyEntry(cands);
   if (daddyCache.size>MAX_DADDY_CACHE) {
     const ks=Array.from(daddyCache.keys());
     for (let i=0;i<ks.length-MAX_DADDY_CACHE;i++) daddyCache.delete(ks[i]);
   }
-  // v11.0: STRATEGIA 0 - FASTPATH HDM1 (pattern addon _hdm1SlugFor):
-  // wideiptv.top/player/<slug> (~10KB) contiene l'm3u8 cdn.hdm1.net con token.
-  // 1 solo fetch. Verificato in diretta su tutti gli slug IT (12/12/2026):
-  // player 200, master 200, variante 200, segmenti 200 video/MP2T sync 0x47.
-  const fastSlug = DL_HDM1_SLUGS[String(id)];
-  if (fastSlug && DADDY_FETCHES < DADDY_FETCH_MAX - 1) {
-    try {
-      const r = await fetchT(DADDY_FAST_BASE + '/player/' + fastSlug, {
-        headers: getNavHeaders(DADDY_FAST_REF, (slug || fastSlug) + '|daddy'),
-        cf: { cacheTtl: 0, cacheEverything: false } }, 8000);
-      DADDY_FETCHES++;
-      if (r.ok) {
-        const html = await r.text();
-        let mu = html.match(/(https?:\\\/\\\/[^\"'\s<>]+?\.m3u8[^\"'\s<>]*)/);
-        if (!mu) mu = html.match(/(https?:\/\/[^\"'\s<>]+?\.m3u8[^\"'\s<>]*)/);
-        if (mu) {
-          const url = mu[1].replace(/\\\//g, '/');
-          // token hdm1: base64(Slug|no_check_ip|<exp-epoch>).<hash> -> rispetta l'expiry
-          let exp = now + DADDY_FAST_TTL;
-          const tm = url.match(/[?&]token=([A-Za-z0-9_=+\-]+)\.[0-9a-f]+/);
-          if (tm) {
-            try {
-              const b64 = tm[1].replace(/-/g, '+').replace(/_/g, '/');
-              const dec = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
-              const ts = parseInt(dec.split('|').pop(), 10) * 1000;
-              if (ts > now) exp = Math.min(exp, ts - 120000);  // 2' di margine
-            } catch (e) {}
-          }
-          if (exp > now + 30000) {
-            daddyCache.set(id, { url, ref: DADDY_FAST_REF, origin: 'https://wideiptv.top', exp });
-            log('daddy fast ' + id + ' OK (' + fastSlug + ') exp=' + Math.round((exp - now) / 60000) + 'm');
-            return url;
-          }
-        }
-      }
-    } catch (e) { log('daddy fast ' + id + ' err: ' + (e && e.message)); }
-  }
-  if (DADDY_EDGE_IDS.indexOf(String(id))>=0) {
-    const failedAt=daddyEdgeFail.get(String(id))||0;
-    if (Date.now()-failedAt<=DADDY_EDGE_FAIL_TTL) return null;
-    // Strategia 1: edge relay (max 2 fetch, le 2 basi più promettenti)
-    const bases = DADDY_EDGE_BASES.slice(0,2);
-    const h = getBrowserHeaders('https://dembed.st/', (slug||'')+'|daddy');
-    for (const base of bases) {
-      const eu = base + '/premium' + id + '/index.m3u8';
-      try {
-        const r = await fetchD(eu, {headers:h, cf:{cacheTtl:0,cacheEverything:false}}, 4000);
-        if (r.status === 200) {
-          const ct = r.headers.get('content-type')||'';
-          if (/mpegurl|mp2t|octet-stream|video\//.test(ct)) {
-            daddyEdgeWorking.set(base, now);
-            daddyCache.set(id,{url:eu,ref:'https://dembed.st/',origin:'https://dembed.st',exp:now+DADDY_TTL});
-            log('daddy edge '+id+' OK: '+base);
-            return eu;
-          }
-          continue;
-        }
-      } catch (e) {}
-    }
-    // Strategia 2: watch.php semplice → iframe → m3u8 (max 3 fetch)
-    if (!noWatch && DADDY_FETCHES < DADDY_FETCH_MAX - 3) {
-      for (const base of DADDY_WATCH_BASES) {
-        if (DADDY_FETCHES >= DADDY_FETCH_MAX - 2) break;
-        try {
-          const wr = await fetchD(base+'/watch.php?id='+id,
-            {headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}}, 7000);
-          if (!wr.ok) continue;
-          const html = await wr.text();
-          // Cerca m3u8 diretto nell'HTML
-          const m3u8m = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/);
-          if (m3u8m) {
-            const url = m3u8m[0];
-            daddyCache.set(id,{url,ref:base+'/',origin:base,exp:now+DADDY_WATCH_TTL});
-            log('daddy watch '+id+' OK (m3u8 diretto): '+url.slice(0,80));
-            return url;
-          }
-          // Cerca iframe → fetch iframe → cerca m3u8
-          const ifm = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
-          if (ifm) {
-            let iframeUrl = ifm[1];
-            if (iframeUrl.startsWith('//')) iframeUrl = 'https:'+iframeUrl;
-            else if (iframeUrl.startsWith('/')) iframeUrl = base+iframeUrl;
-            if (/^https?:/i.test(iframeUrl) && DADDY_FETCHES < DADDY_FETCH_MAX - 1) {
-              const ir = await fetchD(iframeUrl,
-                {headers:getNavHeaders(base+'/',(slug||id||'')+'|daddy'),cf:{cacheTtl:0,cacheEverything:false}}, 6000);
-              if (ir.ok) {
-                const ihtml = await ir.text();
-                const im3 = ihtml.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/);
-                if (im3) {
-                  const url = im3[0];
-                  const iframeOrigin = iframeUrl.split('/').slice(0,3).join('/');
-                  daddyCache.set(id,{url,ref:iframeOrigin+'/',origin:iframeOrigin,exp:now+DADDY_WATCH_TTL});
-                  log('daddy watch '+id+' OK (iframe): '+url.slice(0,80));
-                  return url;
-                }
-                // Cerca const SRC = "https://...m3u8"
-                const srcm = ihtml.match(/(?:const|var|let)\s+SRC\s*=\s*["']([^"']+\.m3u8[^"']*)["']/i);
-                if (srcm) {
-                  const url = srcm[1];
-                  daddyCache.set(id,{url,ref:iframeOrigin+'/',origin:iframeOrigin,exp:now+DADDY_WATCH_TTL});
-                  log('daddy watch '+id+' OK (const SRC): '+url.slice(0,80));
-                  return url;
-                }
-              }
-            }
-          }
-        } catch (e) { log('daddy watch '+base+' err: '+(e&&e.message)); }
-      }
-    }
-    daddyEdgeFail.set(String(id), now);
-  }
-  return null; }
+  daddyCache.set(id,ent);
+  log('daddy '+id+' scelto player '+(ent.idx+1)+' ('+ent.ms+'ms)'+(ent.alt?' riserva player '+(ent.alt.idx+1)+' ('+ent.alt.ms+'ms)':' (stesso URL)'));
+  return ent.url;
+}
 // v10.49: referer/origin per famiglia dalla cache (iosplayer -> ilovetoplay.xyz)
 function daddyRefOf(id) {
   const e=daddyCache.get(id);
@@ -2747,21 +2754,33 @@ async function live(u,P,env,legacy) {
           return null;
         }
       }
-      // v10.49: referer/origin per famiglia dalla cache del resolve
-      const du=await daddyResolve(c.daddy,c.slug);
-      const dr=daddyRefOf(c.daddy);
-      const dh=getBrowserHeaders(dr.ref,c.slug+'|daddy');
+      // v14.13: player 1/3 scelti in tempo reale. Se il preferito non
+      // risponde, si passa subito all'altro senza dare errore al player.
+      let du=await daddyResolve(c.daddy,c.slug);
+      let dr=daddyRefOf(c.daddy);
       let txt=null;
       if (du&&/\.m3u8/i.test(du)) {
-        try { txt=await fetchUpstreamPl('daddy|'+c.daddy,du,dh,8000); }
-        catch (e) {
-          if (/wedd48c|edge\./i.test(du)) {
-            daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy);
+        try { txt=await fetchUpstreamPl('daddy|'+c.daddy,du,getBrowserHeaders(dr.ref,c.slug+'|daddy'),8000); }
+        catch (e) { log('daddy '+c.slug+' playlist err: '+(e&&e.message)); }
+        if (!txt||txt.indexOf('#EXTM3U')<0) {
+          const ent=daddyCache.get(c.daddy);
+          if (ent&&ent.alt&&ent.alt.url&&ent.alt.url!==du) {
+            const a=ent.alt;
+            daddyCache.set(c.daddy,{url:a.url,ref:a.ref,origin:a.origin,idx:a.idx,ms:a.ms,alt:null,exp:Date.now()+DADDY_WATCH_TTL,probeAt:0});
+            try {
+              const t2=await fetchUpstreamPl('daddy|'+c.daddy+'|alt',a.url,getBrowserHeaders(a.ref,c.slug+'|daddy'),8000);
+              if (t2&&t2.indexOf('#EXTM3U')>=0) {
+                txt=t2; du=a.url; dr=daddyRefOf(c.daddy);
+                log('daddy '+c.slug+' passato al player '+(a.idx+1));
+              }
+            } catch (e) { log('daddy '+c.slug+' riserva err: '+(e&&e.message)); }
           }
-          cbRecordFail(c.slug,'daddy'); return null;
         }
       }
-      if (!du||!txt) { cbRecordFail(c.slug,'daddy'); return null; }
+      if (!du||!txt||txt.indexOf('#EXTM3U')<0) {
+        if (/wedd48c|edge\./i.test(du||'')) { daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy); }
+        cbRecordFail(c.slug,'daddy'); return null;
+      }
       const pchk=parseMediaPl(txt);
       if (!pchk.isMaster&&pchk.segs.length) {
         checkFreshOrThrow(c.slug+'|daddy',pchk.upSeq,pchk.upTarget,'daddy',c.slug,(pchk.segs[pchk.segs.length-1]||{}).url,
