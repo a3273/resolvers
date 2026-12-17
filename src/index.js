@@ -1,6 +1,7 @@
 // ============================================================================
-// TVNOW-CF v14.14 - NTV: retry sugli errori transitori dell'API (429/5xx) e
-//   NTV tolto dal keepalive cron (causava "too many channel switches").
+// TVNOW-CF v14.15 - VAVOO: gli URL risolti su IP:8008 (bloccati da Cloudflare)
+//   vengono riscritti sul CDN sunshine https://*.fu8oefd4v2dvlmaarur6crfp.com.
+//   L'host CDN si impara dalle risposte https di Vavoo (lista con fallback)
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -150,7 +151,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.14';
+const VER = 'TVNOW-CF v14.15';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -2400,7 +2401,7 @@ async function vavooResolveFull(fullId, playBase) {
         if (refreshed) { sig = refreshed; out = await tryOnce(sig); }
       } catch (e) {}
     }
-    if (out.url) { vavooFixIpUrl(out.url); return out.url; }
+    if (out.url) { return vavooFixIpUrl(out.url); }
     if (out.status && [451, 500, 502, 503, 504].indexOf(out.status) >= 0) { lastErr = new Error('HTTP ' + out.status + ' ' + base); continue; }
     if (out.j && out.j.error && /not found|no resolver/i.test(String(out.j.error))) return null;  // id non esiste: inutile ruotare
     lastErr = new Error('HTTP ' + out.status + ' ' + base + (out.j && out.j.error ? ' ' + out.j.error : ''));
@@ -2442,14 +2443,36 @@ async function vavooLiveFind(base,query) {
 // Il Worker può fetchare HTTP direttamente. Gli IP Vavoo vengono aggiunti
 // dinamicamente alla whitelist.
 const vavooKnownIps = new Set();  // IP dinamici risolti da Vavoo
+// v14.15: Cloudflare non raggiunge http://IP:8008 (403 in 1ms). Lo stesso
+// percorso /sunshine/... funziona sul CDN https *.fu8oefd4v2dvlmaarur6crfp.com.
+const VAVOO_CDN_SUFFIX = 'fu8oefd4v2dvlmaarur6crfp.com';
+const vavooCdnHosts = ['dh1d0x4vhplnwwy.'+VAVOO_CDN_SUFFIX, 'ysahwcw3awufuoc.'+VAVOO_CDN_SUFFIX];
+function vavooLearnCdnHost(u) {
+  try {
+    const h = new URL(u).hostname;
+    if (!h.endsWith('.'+VAVOO_CDN_SUFFIX)) return;
+    const i = vavooCdnHosts.indexOf(h);
+    if (i === 0) return;
+    if (i > 0) vavooCdnHosts.splice(i,1);
+    vavooCdnHosts.unshift(h);
+    if (vavooCdnHosts.length > 6) vavooCdnHosts.length = 6;
+  } catch (e) {}
+}
 function vavooFixIpUrl(u) { const s=String(u||'');
-  // v10.59: non convertire più in vavooGoodHost (morto). Ritorna l'URL originale.
-  // Ma estrai l'IP per aggiungerlo alla whitelist dinamica.
   const m = s.match(/^http:\/\/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)\//);
   if (m) {
     vavooKnownIps.add(m[1]+':'+m[2]);
+    return 'https://'+vavooCdnHosts[0]+s.replace(/^http:\/\/[^/]+/,'');
   }
+  vavooLearnCdnHost(s);
   return s;
+}
+function vavooCdnVariants(u) { const s=String(u||'');
+  let path = null;
+  if (/^http:\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+\//.test(s)) path = s.replace(/^http:\/\/[^/]+/,'');
+  else { try { if (new URL(s).hostname.endsWith('.'+VAVOO_CDN_SUFFIX)) path = s.replace(/^https?:\/\/[^/]+/,''); } catch (e) {} }
+  if (!path) return [s];
+  return vavooCdnHosts.map(h=>'https://'+h+path);
 }
 // v10.59: noteVavooGoodHost e noteVavooHostResult non più necessari
 // (vavooGoodHost rimosso, usiamo IP diretti)
@@ -2735,15 +2758,19 @@ async function live(u,P,env,legacy) {
       const vu=await vavooResolveCh(c);
       if (!vu) return null;
       if (/\.m3u8(\?|$)/i.test(vu)) {
-        let txt;
-        try {
-          txt=await fetchUpstreamPl('vavoo|'+c.slug,vu,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
-          noteVavooHostResult(true);
-        } catch (e) {
+        let txt=null, used=vu;
+        for (const cand of vavooCdnVariants(vu)) {
+          try {
+            const t=await fetchUpstreamPl('vavoo|'+c.slug,cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
+            if (t && t.indexOf('#EXTM3U')>=0) { txt=t; used=cand; vavooLearnCdnHost(cand); break; }
+          } catch (e) {}
+        }
+        if (!txt) {
           noteVavooHostResult(false);
           vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo'); return null;
         }
-        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',txt,vu,
+        noteVavooHostResult(true);
+        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',txt,used,
           Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
       }
       return R('redirect vavoo',302,{Location:vu,...CORS()});
