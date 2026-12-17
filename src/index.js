@@ -1,8 +1,6 @@
 // ============================================================================
-// TVNOW-CF v14.13 - DADDY: PLAYER 1 e 3 MISURATI IN TEMPO REALE. Si provano
-//   entrambi, vince il piu' veloce che funziona; l'altro e' la riserva
-//   (passaggio immediato se il vincitore smette di rispondere).
-//   Rimisura in background ogni 45s.
+// TVNOW-CF v14.14 - NTV: retry sugli errori transitori dell'API (429/5xx) e
+//   NTV tolto dal keepalive cron (causava "too many channel switches").
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -152,7 +150,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.13';
+const VER = 'TVNOW-CF v14.14';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -1168,6 +1166,7 @@ async function preWarmProv(p,c) {
 
 // --- PROVIDER NTV ----------------------------------------------------------
 const NTV_API='https://chat.cfbu247.sbs/api/resolve-dlstream/';
+const ntvApiFlight = new Map();   // v14.14: id -> promessa in corso (niente doppie chiamate)
 async function ntvToken(id,slug) {
   const now=Date.now()/1000;
   const c=tokenCache.get(id);
@@ -1184,20 +1183,43 @@ async function ntvTokenRefresh(id,slug) {
     const ks=Array.from(tokenCache.keys());
     for (let i=0;i<ks.length-MAX_TOKEN_CACHE;i++) tokenCache.delete(ks[i]);
   }
-  ntvStats.resolve++;
-  const r=await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);  // v10.45: 10s
-  if (r.status===401 || r.status===403 || r.status===429) {
-    ntvStats.err++; throw new Error('ntv transient '+r.status);
+  if (ntvApiFlight.has(id)) { try { return await ntvApiFlight.get(id); } catch (e) {} }
+  const p = ntvApiCall(id, slug, now);
+  ntvApiFlight.set(id, p);
+  try { return await p; } finally { ntvApiFlight.delete(id); }
+}
+// v14.14: l'API NTV risponde spesso 429/502/503 (rate limit e "stream resolve
+// failed"). Prima si arrendeva al primo errore. Ora riprova fino a 3 volte con
+// pausa (900ms, 1800ms) e messaggio chiaro nel 503.
+async function ntvApiCall(id,slug,now) {
+  let lastErr = null;
+  for (let a = 0; a < 3; a++) {
+    if (a) await new Promise(r => setTimeout(r, a === 1 ? 900 : 1800));
+    ntvStats.resolve++;
+    let r = null;
+    try {
+      r = await fetchT(NTV_API+id,{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},10000);  // v10.45: 10s
+    } catch (e) { lastErr = e; continue; }
+    if (!r.ok) {
+      const body = await r.text().catch(() => '');
+      let msg = ''; try { msg = (JSON.parse(body)||{}).error || ''; } catch (e) {}
+      if (r.status===401 || r.status===403) { ntvStats.err++; throw new Error('ntv transient '+r.status); }
+      lastErr = new Error('ntv api '+r.status+(msg?' ('+msg+')':''));
+      if (r.status===429 || r.status>=500) { ntvStats.err++; continue; }
+      ntvStats.err++; cbRecordFail(slug,'ntv'); throw lastErr;
+    }
+    const j=await r.json().catch(() => null);
+    const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
+    if (!m3u8) { lastErr = new Error('ntv senza m3u8'); continue; }
+    let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
+    if (exp-now < 120) exp = now + 120;
+    const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
+    tokenCache.set(id,entry); cbClear(slug,'ntv');
+    return entry;
   }
-  if (!r.ok) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv api '+r.status); }
-  const j=await r.json().catch(() => null);
-  const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
-  if (!m3u8) { ntvStats.err++; cbRecordFail(slug,'ntv'); throw new Error('ntv senza m3u8'); }
-  let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
-  if (exp-now < 120) exp = now + 120;
-  const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
-  tokenCache.set(id,entry); cbClear(slug,'ntv');
-  return entry;
+  ntvStats.err++;
+  if (lastErr) throw lastErr;
+  throw new Error('ntv api errore');
 }
 async function ntvPlaylist(id,slug) {
   let tk=await ntvToken(id,slug);
@@ -3720,6 +3742,11 @@ function kaPairs() {
   const fixed = [], other = [];
   for (const c of CHANNELS) for (const p of KA_PROV_ORDER) {
     if (!kaHas(c, p)) continue;
+    // v14.14: NTV FUORI dal keepalive. L'API NTV conta i cambi canale
+    // ("too many channel switches" 429) e il cron ne cambiava decine ogni
+    // 5 minuti, bloccando anche chi stava guardando. NTV si risolve al volo
+    // alla prima richiesta e il token resta in cache.
+    if (p === 'ntv') continue;
     (c.prov === p ? fixed : other).push({ p, slug: c.slug });
   }
   return fixed.concat(other);
