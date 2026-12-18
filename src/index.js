@@ -1,10 +1,7 @@
 // ============================================================================
-// TVNOW-CF v14.16 - DADDY: PLAYER 2 (cast) COME VIA PRINCIPALE.
-//   Player 1 e 3 ora puntano a dembed.st, protetto da Cloudflare Turnstile +
-//   token dell'edge (edge.wedd48c.top): senza un browser vero che risolve
-//   Turnstile non possono partire dal Worker. Player 2 (cast) usa il flusso
-//   _econfig (embed reportswop.net) e da' HLS diretto con Referer dell'embed.
-//   Verificato su 25/26 canali Daddy (Sky Cinema Comedy 862 offline).
+// TVNOW-CF v14.20 - DADDY: per i canali Daddy col flusso sorgente rotto senza
+//   alternativa pulita su hdm1 (860, 861, 864, 865) si usa PRIMA NTV; il ponte
+//   Daddy resta la riserva. Vavoo non si usa per i canali Daddy.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -154,7 +151,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.16';
+const VER = 'TVNOW-CF v14.20';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -190,8 +187,18 @@ const DADDY_FAST_TTL = 30 * 60 * 1000;  // token hdm1: ~1-2h; 30' con margine
 const DL_HDM1_SLUGS = {
   '855':'LA7','869':'SkySport24IT','870':'SkySportCalcioIT','878':'euro1it','879':'euro2it',
   '882':'RAISportIT','461':'SkySportUnoIT','462':'SkySportArenaIT','574':'SkySportGolfIT',
-  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT'
+  '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT',
+  '460':'SkySportMaxIT','875':'SkySportNBAIT','877':'ZonaDAZN'
 };
+// v14.20: canali Daddy col flusso sorgente rotto (player 2) e senza fonte
+// pulita hdm1. Per questi si usa PRIMA NTV; Daddy resta la riserva.
+const DADDY_NTV_PREFER = {
+  '860': 1,  // Sky Cinema Uno
+  '861': 1,  // Sky Cinema Action
+  '864': 1,  // Sky Cinema Romance
+  '865': 1   // Sky Cinema Family
+};
+const daddyFastCache = new Map();
 const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
 const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (con e senza porta)
 function daddyNoteCastHost(u) {
@@ -1678,7 +1685,54 @@ async function daddyCastResolve(id, slug) {
   return null;
 }
 
+// v14.17: fastpath wideiptv -> cdn.hdm1.net. Legge la pagina player (10KB),
+// estrae streamUrl (token hdm1 con scadenza) e verifica la playlist. Cache
+// separata lunga (token ~2h) cosi' i probe periodici non rifanno la fetch.
+async function daddyFastResolve(id, slug) {
+  const key = String(id || '');
+  const s = DL_HDM1_SLUGS[key];
+  if (!s) return null;
+  const now = Date.now();
+  const c = daddyFastCache.get(key);
+  if (c && c.exp > now + 5000) return Object.assign({}, c.cand);
+  const sk2 = (slug || key) + '|daddy';
+  try {
+    if (DADDY_FETCHES >= DADDY_FETCH_MAX - 2) return null;
+    const pr = await fetchD(DADDY_FAST_BASE + '/player/' + encodeURIComponent(s),
+      { headers: getNavHeaders(DADDY_FAST_REF, sk2), cf: daddyCf() }, 8000);
+    if (!pr.ok) { log('daddy fast pagina HTTP ' + pr.status + ' ' + s); return null; }
+    const html = await pr.text();
+    const m = html.match(/streamUrl:\s*"((?:\\\/|[^"])+)"/);
+    if (!m) { log('daddy fast: streamUrl assente ' + s); return null; }
+    const u = m[1].replace(/\\\//g, '/');
+    if (!/^https?:\/\//i.test(u)) return null;
+    let ttl = DADDY_FAST_TTL;
+    try {
+      const tok = decodeURIComponent((u.match(/[?&]token=([^&]+)/) || [])[1] || '');
+      const payload = atob(tok.split('.')[0] || '');
+      const raw = payload.split('|').pop();
+      if (/^\d{10}$/.test(raw)) {
+        const ms = (+raw * 1000) - now - 120000;
+        if (ms > 60000) ttl = Math.min(ttl, ms);
+      }
+    } catch (e) {}
+    const vr = await fetchD(u, { headers: getBrowserHeaders(DADDY_FAST_REF, sk2), cf: daddyCf() }, 8000);
+    const vt = vr.ok ? await vr.text() : '';
+    if (!vt.includes('#EXTM3U')) { log('daddy fast playlist HTTP ' + vr.status + ' ' + s); return null; }
+    const cand = { idx: 5, url: u, ref: DADDY_FAST_REF, origin: 'https://wideiptv.top', ms: 0 };
+    if (daddyFastCache.size > MAX_DADDY_CACHE) {
+      const ks = Array.from(daddyFastCache.keys());
+      for (let i = 0; i < ks.length - MAX_DADDY_CACHE; i++) daddyFastCache.delete(ks[i]);
+    }
+    daddyFastCache.set(key, { cand, exp: now + Math.max(60000, ttl) });
+    log('daddy fast ' + key + ' OK wideiptv ' + s);
+    return Object.assign({}, cand);
+  } catch (e) { log('daddy fast err: ' + (e && e.message)); return null; }
+}
+
 async function daddyProbe(id, slug) {
+  const fast = await daddyFastResolve(id, slug);
+  if (fast) return [fast];
   const cast = await daddyCastResolve(id, slug);
   if (cast) return [cast];
   const sk2 = (slug || '') + '|daddy';
@@ -2857,11 +2911,46 @@ async function live(u,P,env,legacy) {
     },
     daddy: async (ctxIn) => {
       if (!c.daddy) return null;
+      // Daddy resta il provider di questi canali. NTV e' solo una riserva se
+      // Daddy non risponde. Vavoo non si usa per i canali Daddy.
+      const altOrder = ['ntv'];
+      const tryAltDaddy = async () => {
+        for (const alt of altOrder) {
+          if (alt === 'ntv' && !c.ntv) continue;
+          if (alt === 'vavoo') continue;
+          try {
+            const res = await provs[alt]({});
+            if (res) { log('daddy ' + c.slug + ' fallback ' + alt); return res; }
+          } catch (e) { log('daddy ' + c.slug + ' fallback ' + alt + ' err: ' + (e && e.message)); }
+        }
+        return null;
+      };
       // v14.10: PONTE a IP fisso (come s4u). Il ponte risolve il canale, prende
       // la playlist e serve i segmenti sempre dallo stesso IP; la playlist che
       // torna ha gia' i segmenti puntati al ponte.
       const daddBridge = daddyBridgeOf(env);
-      if (daddBridge) {
+      // v14.20: canali Daddy rotti alla fonte -> prima NTV, poi Daddy.
+      if (DADDY_NTV_PREFER[String(c.daddy)]) {
+        const alt = await tryAltDaddy();
+        if (alt) return alt;
+      }
+      // v14.19: canali con sorgente pulita su wideiptv/hdm1 (stessa fonte Daddy):
+      // si prova PRIMA il flusso diretto hdm1; il ponte resta la riserva.
+      let fastOk = false;
+      if (daddBridge && DL_HDM1_SLUGS[String(c.daddy)]) {
+        try {
+          const fc = await daddyFastResolve(c.daddy, c.slug);
+          if (fc) {
+            const ft = await fetchUpstreamPl('daddy|'+c.daddy, fc.url, getBrowserHeaders(fc.ref, c.slug+'|daddy'), 8000);
+            if (ft && ft.indexOf('#EXTM3U')>=0) {
+              daddyCache.set(String(c.daddy), { url: fc.url, ref: fc.ref, origin: fc.origin, idx: fc.idx, ms: fc.ms, alt: null, exp: Date.now()+DADDY_WATCH_TTL, probeAt: Date.now() });
+              fastOk = true;
+              log('daddy '+c.slug+' fastpath hdm1');
+            }
+          }
+        } catch (e) { log('daddy '+c.slug+' fastpath err: '+(e&&e.message)); }
+      }
+      if (daddBridge && !fastOk) {
         try {
           const bridgeTok=(env&&env.BRIDGE_TOKEN)?('&k='+encodeURIComponent(env.BRIDGE_TOKEN)):'';
           const bu=daddBridge+(daddBridge.indexOf('?')>=0?'&':'?')+'p=daddy&ch='+encodeURIComponent(c.daddy)+bridgeTok;
@@ -2876,6 +2965,10 @@ async function live(u,P,env,legacy) {
           cbRecordFail(c.slug,'daddy');
           return null;
         }
+      }
+      if (!DL_HDM1_SLUGS[String(c.daddy)]) {
+        const alt = await tryAltDaddy();
+        if (alt) return alt;
       }
       // v14.13: player 1/3 scelti in tempo reale. Se il preferito non
       // risponde, si passa subito all'altro senza dare errore al player.
@@ -2902,6 +2995,8 @@ async function live(u,P,env,legacy) {
       }
       if (!du||!txt||txt.indexOf('#EXTM3U')<0) {
         if (/wedd48c|edge\./i.test(du||'')) { daddyEdgeFail.set(String(c.daddy),Date.now()); daddyCache.delete(c.daddy); }
+        const alt = await tryAltDaddy();
+        if (alt) return alt;
         cbRecordFail(c.slug,'daddy'); return null;
       }
       const pchk=parseMediaPl(txt);
