@@ -1,7 +1,10 @@
 // ============================================================================
-// TVNOW-CF v14.15 - VAVOO: gli URL risolti su IP:8008 (bloccati da Cloudflare)
-//   vengono riscritti sul CDN sunshine https://*.fu8oefd4v2dvlmaarur6crfp.com.
-//   L'host CDN si impara dalle risposte https di Vavoo (lista con fallback)
+// TVNOW-CF v14.16 - DADDY: PLAYER 2 (cast) COME VIA PRINCIPALE.
+//   Player 1 e 3 ora puntano a dembed.st, protetto da Cloudflare Turnstile +
+//   token dell'edge (edge.wedd48c.top): senza un browser vero che risolve
+//   Turnstile non possono partire dal Worker. Player 2 (cast) usa il flusso
+//   _econfig (embed reportswop.net) e da' HLS diretto con Referer dell'embed.
+//   Verificato su 25/26 canali Daddy (Sky Cinema Comedy 862 offline).
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -151,7 +154,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.15';
+const VER = 'TVNOW-CF v14.16';
 // v10.49: catena DLHD completa (vedi commento in testa). v10.50: dlive.sx
 //    rimosso (DNS morto 1016, brucia subrequest); thedaddy.li resta mirror.
 const DADDY_EDGE_BASE = 'https://edge.wedd48c.top';
@@ -162,6 +165,7 @@ const DADDY_EDGE_BASES = [
   'https://thedaddy.pk'
 ];
 const DADDY_WATCH_BASES = [
+  'https://dlstreams.pk',
   'https://thedaddy.pk',
   'https://thedaddy.li'
 ];
@@ -189,6 +193,10 @@ const DL_HDM1_SLUGS = {
   '575':'SkySportMotoGPIT','576':'SkySportTennisIT','577':'SkySportF1IT'
 };
 const daddyEdgeWorking = new Map();  // v10.47: base -> lastOk timestamp
+const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (con e senza porta)
+function daddyNoteCastHost(u) {
+  try { const x=new URL(u); daddyCastHosts.add(x.host.toLowerCase()); daddyCastHosts.add(x.hostname.toLowerCase()); } catch (e) {}
+}
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
 const PROV_CFG = {
@@ -208,6 +216,7 @@ const HOST_WHITELIST = [
   'huhu.to','oha.to','voltop.net',
   'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // v11.0: CDN sunshine Vavoo (qualsiasi sottodominio) + ping firma
   'dembed.st','thedaddy.li','thedaddy.pk','dlive.sx','daddylive.app','wedd48c.top','edge.wedd48c.top',
+  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',  // v14.16: Daddy player 2 (cast/_econfig)
   'wideiptv.top','hdm1.net',  // v11.0: fastpath DaddyLive (player -> cdn.hdm1.net)
   'nuviosports.xyz','stream.nuviosports.xyz',  // v11.0: provider kaizu (catalogo + manifest/segmenti 307)
   'iosplayer.ru','ilovetoplay.xyz',
@@ -225,6 +234,9 @@ const UA_LIST = [
 ];
 function uaFor(key) {
   const s = String(key || 'default');
+  // v14.16: Daddy player 2 (embed reportswop) rifiuta con 403 lo UA Chrome/124
+  // Windows: usa Chrome 138 solo per Daddy.
+  if (s.endsWith('|daddy')) return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return UA_LIST[h % UA_LIST.length];
@@ -369,11 +381,15 @@ function contentFingerprint(b) {
 function strHash(s) { let h=5381; for (let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))>>>0; return h; }
 function hostAllowed(urlStr) {
   try {
-    const h = String(urlStr||'').split('/')[2] || '';
-    if (!h) return false;
-    for (const w of HOST_WHITELIST) if (h===w || h.endsWith('.'+w)) return true;
+    const raw = String(urlStr||'').split('/')[2] || '';
+    if (!raw) return false;
+    const h = raw.toLowerCase();
+    const hn = h.replace(/:\d+$/, '');
+    for (const w of HOST_WHITELIST) if (h===w || hn===w || hn.endsWith('.'+w)) return true;
     // v10.59: permetti IP Vavoo risolti dinamicamente
     if (typeof vavooKnownIps !== 'undefined' && vavooKnownIps.has(h)) return true;
+    // v14.16: host CDN Daddy appresi dal player 2 (porta 8443 inclusa)
+    if (typeof daddyCastHosts !== 'undefined' && (daddyCastHosts.has(h) || daddyCastHosts.has(hn))) return true;
     return false;
   } catch (e) { return false; }
 }
@@ -1294,9 +1310,17 @@ function econfigDecode(b64) {
       parts[ORDER[i]]=dec;
     }
     const bin=parts.join('');
-    const bytes=new Uint8Array(bin.length);
+    let bytes=new Uint8Array(bin.length);
     for (let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i)&255;
-    const cfg=JSON.parse(new TextDecoder().decode(bytes));
+    let cfg=null;
+    try { cfg=JSON.parse(new TextDecoder().decode(bytes)); }
+    catch (e1) {
+      // v14.16: il player 2 attuale fa un base64 in piu' sul blocco unito.
+      const raw2=atob(bin);
+      bytes=new Uint8Array(raw2.length);
+      for (let i=0;i<raw2.length;i++) bytes[i]=raw2.charCodeAt(i)&255;
+      cfg=JSON.parse(new TextDecoder().decode(bytes));
+    }
     if (cfg&&(cfg.stream_url||cfg.stream_url_nop2p))
       return (cfg.p2p===false||cfg.url_nop2p)?(cfg.stream_url_nop2p||cfg.stream_url):(cfg.stream_url||cfg.stream_url_nop2p);
     return null;
@@ -1606,7 +1630,57 @@ const DADDY_PLAYER_IDX = [0, 2];     // 0 = player 1, 2 = player 3
 const DADDY_PROBE_TTL = 45 * 1000;   // ogni 45s rimisura in background
 function daddyCf() { return { cacheTtl: 0, cacheEverything: false }; }
 
+// v14.16: PLAYER 2 (cast) di Daddy -> _econfig -> HLS diretto su CDN.
+// Catena: watch.php -> data-url cast/stream-ID.php -> iframe embed
+// (reportswop.net) -> window._econfig -> stream_url. I segmenti vogliono il
+// Referer dell'embed (es. https://reportswop.net/).
+async function daddyCastResolve(id, slug) {
+  const sk2 = (slug || id || '') + '|daddy';
+  const cf = daddyCf();
+  const t0 = Date.now();
+  for (const base of DADDY_WATCH_BASES) {
+    try {
+      if (DADDY_FETCHES >= DADDY_FETCH_MAX - 3) break;
+      const wr = await fetchD(base + '/watch.php?id=' + id, { headers: getNavHeaders(base + '/', sk2), cf }, 8000);
+      if (!wr.ok) { log('daddy cast watch HTTP ' + wr.status + ' su ' + base); continue; }
+      const origin = dlhdOriginOf(wr.url || (base + '/')) || base;
+      const wh = dlhdCleanHtml(await wr.text());
+      let castUrl = null;
+      for (const m of wh.matchAll(/data-url=["']([^"']+)["']/gi)) {
+        if (/\/cast\/stream-\d+\.php/i.test(m[1])) { castUrl = dlhdAbsUrl(m[1], origin + '/'); break; }
+      }
+      if (!castUrl) castUrl = origin + '/cast/stream-' + id + '.php';
+      const cr = await fetchD(castUrl, { headers: getNavHeaders(base + '/', sk2), cf }, 8000);
+      if (!cr.ok) { log('daddy cast pagina HTTP ' + cr.status); continue; }
+      const ch = await cr.text();
+      const frames = dlhdIframes(ch);
+      let iu = frames.length ? dlhdAbsUrl(frames[0].src, cr.url || castUrl) : '';
+      if (!iu) { const im = ch.match(/<iframe[^>]+src=["']([^"']+)["']/i); if (im) iu = dlhdAbsUrl(im[1], cr.url || castUrl); }
+      if (!/^https?:/i.test(iu)) { log('daddy cast: nessun iframe player 2'); continue; }
+      if (DADDY_FETCHES >= DADDY_FETCH_MAX - 1) break;
+      const fr = await fetchD(iu, { headers: getNavHeaders(cr.url || castUrl, sk2), cf }, 8000);
+      if (!fr.ok) { log('daddy cast embed HTTP ' + fr.status + ' su ' + dlhdOriginOf(iu)); continue; }
+      const fh = await fr.text();
+      const em = fh.match(/window\._econfig\s*=\s*["']([^"']+)["']/);
+      if (!em) { log('daddy cast: _econfig assente su ' + dlhdOriginOf(iu)); continue; }
+      const u = econfigDecode(em[1]);
+      if (!u || !/^https?:\/\//i.test(u)) { log('daddy cast: stream_url non decodificato'); continue; }
+      const refOrigin = dlhdOriginOf(iu);
+      const ref = refOrigin + '/';
+      daddyNoteCastHost(u);
+      const vr = await fetchD(u, { headers: getBrowserHeaders(ref, sk2), cf }, 8000);
+      const vt = vr.ok ? await vr.text() : '';
+      if (!vt.includes('#EXTM3U')) { log('daddy cast playlist HTTP ' + vr.status + ' su ' + dlhdOriginOf(u)); continue; }
+      log('daddy cast ' + id + ' OK (player 2, ' + refOrigin + ')');
+      return { url: u, ref, origin: refOrigin, idx: 1, ms: Date.now() - t0 };
+    } catch (e) { log('daddy cast err: ' + (e && e.message)); }
+  }
+  return null;
+}
+
 async function daddyProbe(id, slug) {
+  const cast = await daddyCastResolve(id, slug);
+  if (cast) return [cast];
   const sk2 = (slug || '') + '|daddy';
   const cf = daddyCf();
   const now = Date.now();
@@ -2880,7 +2954,7 @@ async function live(u,P,env,legacy) {
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
   // v13.0: solo il provider FISSO del canale; MAI su scz/s4u (rate limit /
   // anti-burst: il prefetch bg alimenta i blocchi upstream).
-  if (!lw && chosen!=='scz' && chosen!=='s4u') {
+  if (!lw && chosen!=='scz' && chosen!=='s4u' && chosen!=='daddy') {
     const k=cbKey(c.slug,chosen);
     const st=plState.get(k);
     const needsWarm=!st||Date.now()-st.t>1500;
