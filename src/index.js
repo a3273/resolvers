@@ -1,4 +1,30 @@
 // ============================================================================
+// TVNOW-CF v15.0 - VAVOO VIA PLAY3 (CATALOGO UFFICIALE) + NTV FALLBACK DIRETTO:
+//   - DIAGNOSTICA 19/12/2026 (repo vavoo-channels 10/15 OK, 5 KO su 503):
+//     i canali KO risolvevano su token sunshine NASCITI MORTI ('Unavailable 1'
+//     su http://IP:8008 e su entrambi gli host CDN). La via GIUSTA e' il
+//     percorso del catalogo ufficiale: GET vavoo.to/live2/play3/<id>.m3u8 ->
+//     302 -> URL sunshine con token VIVO (i segmenti .ts relativi funzionano).
+//     L'indirizzo del catalogo e' www2.vavoo.to/live2/index?countries=all&
+//     output=json (fonte degli index_Italy.m3u della community, ma PIU' FRESCO:
+//     da qui il nuovo id SKY SPORTS GOLF 2717740015 mentre il vecchio 3897711086
+//     e' morto). Cloudflare non raggiunge http://IP:8008: il Location viene
+//     convertito sugli host CDN (stesso path /sunshine, token valido: testato).
+//   - vavooResolveDual riscritta: catena candidati = [URL in cache che
+//     funziona, play3(catalogo), play3(vid7), play3(vid6), legacy full-id,
+//     legacy numerico] e OGNI candidato viene VALIDATO (playlist #EXTM3U)
+//     prima di essere accettato. Bug v14: il resolve full-id tornava un URL
+//     (anche morto) e quello VINCEVA, i numerici non venivano mai provati.
+//   - sky-sport-golf: vid7 2717740015 (nuova generazione catalogo). F1 e RSI
+//     La 1 si riprendono via play3 (2289038972 / 2290395046).
+//   - NTV: se il ponte e' in pausa ban ('too many channel switches', ban
+//     cumulativi sull'IP Hostless) si prova la catena DIRETTA dal worker: NTV
+//     resta NTV (stessa API, stessa fonte), cambia solo l'IP di uscita.
+//     Daddy resta via ponte, vavoo resta worker-direct.
+//   - Nessun cambio provider: un canale vavoo morto resta vavoo (503 pulito
+//     se la fonte non ha proprio il canale: SKY SPORT MAX rimosso dal
+//     catalogo vavoo, DAZN 1 solo id (6) morto).
+// ============================================================================
 // TVNOW-CF v14.23 - FIX AVVELENAMENTO PONTE + SCZ FUORI CATALOGO:
 //   - il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma il
 //     canale e' KO alla fonte (410 provider ended, 503 loro, ban NTV): prima
@@ -177,7 +203,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.23';
+const VER = 'TVNOW-CF v15.0';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -267,7 +293,8 @@ const CHANNELS = [
   // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
   { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'daddy', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
   { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'vavoo', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
-  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
+  // v15.0: golf vid7 = generazione attuale del catalogo (SKY SPORTS GOLF (7) 2717740015; il vecchio 3897711086 e' morto, vid6 729945219 resta riserva)
+  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'2717740015' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
   // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
@@ -2054,9 +2081,32 @@ const VAVOO_BASE_SITES=['https://vavoo.to','https://kool.to','https://vavoo.net'
 const VAVOO_SOURCES=['https://raw.githubusercontent.com/aphrodite747/VvOo/main/index_Italy.m3u','https://raw.githubusercontent.com/BontAce/VVOOITV/main/index_Italy.m3u'];
 let vavooMap={map:null,t:0,src:''};
 const vavooMapGet = () => (vavooMap.map&&Date.now()-vavooMap.t<VAVOO_MAP_TTL)?vavooMap.map:null;
+// v15.0: CATALOGO UFFICIALE vavoo (e' la fonte da cui nascono gli index_Italy.m3u
+// della community, ma e' live). items: {group, name, logo, tvg_id, url:
+// https://vavoo.to/live2/play3/<id>.m3u8}. Da qui gli id della generazione
+// attuale (il vecchio 3897711086 di golf e' morto, qui c'e' il 2717740015).
+const VAVOO_CAT_URL='https://www2.vavoo.to/live2/index?countries=all&output=json';
 async function ensureVavooMap(force) {
   const cached=vavooMapGet();
   if (cached&&!force) return cached;
+  // 1) catalogo ufficiale (JSON, ~350 voci Italy + storie estere)
+  try {
+    const r=await fetchT(VAVOO_CAT_URL,{headers:{'User-Agent':'VAVOO/1.0'}},10000);
+    if (r.ok) {
+      const j=await r.json().catch(()=>null);
+      const items=(Array.isArray(j)?j:(j&&j.items)||[]);
+      if (items.length>200) {
+        const m=new Map();
+        for (const it of items) {
+          const nm=it&&(it.name||it.title);
+          const id=(String((it&&it.url)||'').match(/play3\/(\d+)\.m3u8/)||[])[1];
+          if (nm&&id) { const k=norm(nm.replace(/\s*\(\d+\)\s*$/,'')); if (k&&!m.has(k)) m.set(k,id); }
+        }
+        if (m.size>200) { vavooMap={map:m,t:Date.now(),src:'catalogo-ufficiale'}; return m; }
+      }
+    }
+  } catch (e) {}
+  // 2) liste community (fallback: il catalogo e' giu' o cambiato formato)
   for (const src of VAVOO_SOURCES) {
     try {
       const r=await fetchT(src,{headers:{'User-Agent':'VAVOO/1.0'}},8000);
@@ -2076,10 +2126,13 @@ function vavooMapFind(query,m) {
   const q=norm(query);
   if (m.has(q)) return m.get(q);
   const qTok=q.split('-').filter(Boolean);
+  // v15.0: match tollerante sui plurali (il catalogo scrive 'SKY SPORTS GOLF',
+  // la query e' 'sky sport golf': sport/sports, channel/channels...).
+  const tokEq=(a,b)=>a===b||(a+'s')===b||a===(b+'s');
   let best=null,bestScore=-1;
   for (const [k,id] of m) {
     const kTok=k.split('-').filter(Boolean);
-    if (qTok.every(w=>kTok.includes(w))) {
+    if (qTok.every(w=>kTok.some(x=>tokEq(w,x)))) {
       const score=qTok.length-(kTok.length-qTok.length);
       if (score>bestScore) { bestScore=score; best=id; }
     }
@@ -2272,51 +2325,97 @@ async function tryVavooId(id) {
     try { const u=await vavooResolveId(base,id); if (u) return u; } catch (e) {}
   }
   return null; }
-// v11.0: firma estesa: (slug, query, vid6, vid7, vvFull).
-// Ordine candidati: 1) play ID COMPLETO c.vv (pattern addon, verificato 200),
-// 2) vid6/vid7 numerici via /live/resolve (legacy, ancora 200), 3) mappa catalogo.
+// v15.0: PERCORSO PLAY3 (catalogo ufficiale). GET /live2/play3/<id>.m3u8 ->
+// 302 -> URL sunshine con token VIVO (verificato 19/12/2026: i token del
+// mediahubmx-resolve.json nascono morti su alcuni canali, 'Unavailable 1';
+// quelli del 302 play3 funzionano, playlist + segmenti .ts relativi OK).
+// Cloudflare non raggiunge http://IP:8008: il Location viene convertito sugli
+// host CDN (vavooFixIpUrl, stesso path /sunshine, token valido su tutti gli
+// host: testato). redirect:'manual' per leggere il Location senza seguire
+// l'IP: se il runtime segue comunque, si usa l'URL finale della risposta.
+async function vavooPlay3Url(id) {
+  if (!id) return null;
+  const src='https://vavoo.to/live2/play3/'+encodeURIComponent(id)+'.m3u8';
+  try {
+    const r=await fetchT(src,{headers:vavooHeaders({'User-Agent':'VAVOO/1.0'}),redirect:'manual'},7000);
+    if (r&&r.status>=300&&r.status<400) {
+      const loc=r.headers&&r.headers.get&&r.headers.get('location');
+      if (loc) return vavooFixIpUrl(loc);
+    }
+    if (r&&r.status===200&&r.url&&/\/sunshine\//.test(r.url)) return vavooFixIpUrl(r.url);
+  } catch (e) {}
+  return null;
+}
+// v15.0: firma estesa (slug, query, vid6, vid7, vvFull). Catena candidati:
+//   1) URL in cache che FUNZIONA (TTL 120s, ri-validato al volo)
+//   2) play3 con l'id del CATALOGO UFFICIALE (ruota da solo: golf 2717740015)
+//   3) play3 con vid7 / vid6 (generazione (7) attuale / (6) riserva)
+//   4) legacy full-id c.vv (mediahubmx-resolve.json, rotazione mirror)
+//   5) legacy numerico /live/resolve (mapId/vid6/vid7)
+// OGNI candidato viene VALIDATO (fetch playlist, #EXTM3U) prima di essere
+// accettato. Bug v14: il full-id morto tornava come 'successo' e bloccava
+// tutta la catena (503 anche con vid7 vivo: F1, RSI La 1).
+// I backend vavoo FLAPPANO minuto per minuto (stesso id: 302 su backend
+// vivo o morto): dopo un candidato invalido si chiede un redirect PLAY3
+// NUOVO (token fresco, spesso un altro backend) prima di passare oltre.
 async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   const t0=Date.now();
+  const overBudget=()=>Date.now()-t0>RESOLVE_BUDGET*2;
   const cacheKey=slug||('q:'+norm(query));
+  const plKey='vavoo|'+(slug||norm(query));
+  const vH=vavooHeaders({'User-Agent':'VAVOO/1.0'});
+  const tryAndValidate=async u=>{
+    if (!u) return null;
+    for (const cand of vavooCdnVariants(u)) {
+      try {
+        const t=await fetchUpstreamPl(plKey,cand,vH,6000);
+        if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); return cand; }
+      } catch (e) {}
+      if (overBudget()) return null;
+    }
+    return null;
+  };
+  // 1) cache: l'URL che funzionava, ri-validato (i token sunshine muoiono)
   const cachedUrl=vavooURLCache.get(cacheKey);
-  if (cachedUrl&&cachedUrl.exp>t0) return cachedUrl.url;
-  const healthKey=slug||norm(query);
-  const health=getVavooHealth(healthKey);
-  // 1) FULL-ID (pattern addon): la via principale v11.0
-  if (vvFull) {
+  if (cachedUrl&&cachedUrl.exp>t0) {
+    const ok=await tryAndValidate(cachedUrl.url);
+    if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
+    vavooURLCache.delete(cacheKey);
+  }
+  // 2-3) play3: catalogo ufficiale + id noti; fino a 2 redirect FRESCHI per id
+  const m=await ensureVavooMap();
+  const catId=m?vavooMapFind(query||'',m):null;
+  const play3Ids=[];
+  if (catId) play3Ids.push(String(catId));
+  if (vid7&&String(vid7)!==String(catId)) play3Ids.push(String(vid7));
+  if (vid6&&String(vid6)!==String(catId)) play3Ids.push(String(vid6));
+  for (const id of play3Ids.slice(0,3)) {
+    for (let att=0; att<2; att++) {
+      if (overBudget()) break;
+      let u=null;
+      try { u=vavooFixIpUrl(await vavooPlay3Url(id)); } catch (e) {}
+      if (!u) break;                       // id senza redirect: inutile riprovare
+      const ok=await tryAndValidate(u);
+      if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
+    }
+  }
+  // 4) legacy full-id (utile per i canali senza id play3 noti)
+  if (vvFull&&!overBudget()) {
     try {
-      const full=vavooFixIpUrl(await vavooResolveFull(vvFull));
-      if (full) {
-        vavooURLCache.set(cacheKey,{url:full,exp:Date.now()+VAVOO_URL_TTL});
-        cbClear(slug,'vavoo'); return full;
-      }
-    } catch (e) { log('vavoo vv full err: '+(e&&e.message)); }
+      const u=vavooFixIpUrl(await vavooResolveFull(vvFull));
+      const ok=await tryAndValidate(u);
+      if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
+    } catch (e) {}
   }
-  const m=(vid6||vid7)?null:await ensureVavooMap();
-  const mapId=m?vavooMapFind(query||'',m):null;
-  const cands=[];
-  if (mapId) cands.push({id:mapId,num:0});
-  const rest=[];
-  if (vid6&&vid6!==mapId) rest.push({id:vid6,num:6});
-  if (vid7&&vid7!==mapId) rest.push({id:vid7,num:7});
-  if (health.prefer7) rest.reverse();
-  cands.push(...rest);
-  if (!cands.length&&query) {
-    for (const base of VAVOO_MIRRORS.slice(0,2)) {
-      if (Date.now()-t0>RESOLVE_BUDGET) break;
-      try { const id2=await vavooLiveFind(base,query); if (id2) { cands.push({id:id2,num:0}); break; } } catch (e) {}
-    }
-  }
-  for (const cand of cands.slice(0,3)) {
-    if (Date.now()-t0>RESOLVE_BUDGET) break;
-    const url=vavooFixIpUrl(await tryVavooId(cand.id));
-    noteVavooGoodHost(url);
-    if (url) {
-      updateVavooHealth(healthKey,cand.num);
-      vavooURLCache.set(cacheKey,{url,exp:Date.now()+VAVOO_URL_TTL});
-      cbClear(slug,'vavoo'); return url;
-    }
-    if (cand.num) recordVavooFail(healthKey,cand.num);
+  // 5) legacy numerico: mappa catalogo + vid6/vid7
+  const numIds=[catId,vid7,vid6].filter(Boolean);
+  for (const id of numIds.slice(0,3)) {
+    if (overBudget()) break;
+    try {
+      const u=vavooFixIpUrl(await tryVavooId(id));
+      const ok=await tryAndValidate(u);
+      if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
+    } catch (e) {}
   }
   cbRecordFail(slug,'vavoo'); return null;
 }
@@ -2621,6 +2720,22 @@ async function live(u,P,env,legacy) {
               bridgeNote(base,true);
               whyMsg='ntv '+c.slug+' fonte KO: '+(e&&e.message);
               log('ntv '+c.slug+' canale KO alla fonte via ponte ('+(e&&e.message)+')');
+              // v15.0: PONTE IN BAN NTV ('too many channel switches' cumulativi
+              // sull'IP Hostless, ban ripetuti in loop). NTV resta NTV: si prova
+              // la catena DIRETTA dal worker (IP di uscita Cloudflare, contatore
+              // switch separato, cache token Worker 15 min). Niente cambio provider.
+              if (/pausa ban|temporarily banned|coda switch/.test(String(e&&e.message))) {
+                try {
+                  const pl=await ntvPlaylist(c.ntv,c.slug);
+                  bridgeNote(base,true);
+                  log('ntv '+c.slug+' ponte in ban: risolto DIRETTO dal worker');
+                  return await emitPlaylist(ckOf('ntv'),c.slug,'ntv',pl.txt,pl.base,
+                    Object.assign({},baseCtx,ctxIn||{},{prov:'ntv',ref:pl.ref,origin:''}));
+                } catch (e2) {
+                  whyMsg='ntv '+c.slug+' diretto (ponte in ban): '+(e2&&e2.message);
+                  log('ntv '+c.slug+' diretto fallito ('+(e2&&e2.message)+')');
+                }
+              }
             } else {
               bridgeNote(base,false);
               whyMsg='ntv ponte '+bridgeHostOf(base)+': '+(e&&e.message);
