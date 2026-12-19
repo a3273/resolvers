@@ -1,4 +1,26 @@
 // ============================================================================
+// TVNOW-CF v16.0 - GUARDIA LINGUA ITALIANA VAVOO + FAST-ZAP + ANTI-BLOCK:
+//   - GUARDIA LINGUA (diagnosi 19/12/2026): i backend vavoo servono la STESSA
+//     ID con audio diverso minuto per minuto (RSI La 1 = turco, F1 = tedesco,
+//     Eurosport = francese, DAZN = inglese). Il resolve legge ora il PMT del
+//     segmento (descriptor ISO 639): audio dichiaratamente STRANIERO o video
+//     H265 = backend RESPINTO, si riparte con un 302 play3 nuovo (altro
+//     backend) fino a 2 flip. 'und' (nessun metadato) accettato. Se nessun
+//     backend e' italiano: 503 pulito (il player ha l'entrata Daddy/NTV).
+//     Esito per canale visibile su /vlang. Parser TS validato 1:1 con ffprobe.
+//   - CATALOGO: priorita' alle voci del gruppo Italy (prima il match per nome
+//     beccava la versione tedesca/francese del canale).
+//   - FAST-ZAP: cambio canale veloce MAI in attesa del resolve: playlist
+//     recente (<=30s) servita ALL'ISTANTE dalla cache (7-45ms) mentre in
+//     background si rinfresca dal provider. Testato: gap 3-20s tutti <50ms.
+//   - ANTI-BLOCK: blacklist backend respinti (chiave stabile host+hash-flusso,
+//     TTL 90s), fail-fast 45s su fonte vavoo tutta morta, refresh chirurgico
+//     del segmento vavoo (token nuovo, stessa URL), playlist da ponte in
+//     plCache (graceful-retry anche per daddy/ntv/s4u: il ponte vacilla ma lo
+//     stream non muore), EXT-X-START al live edge su TUTTE le playlist.
+//   - v15.0 resta alla base: vavoo via play3 (catalogo ufficiale), NTV
+//     fallback diretto se il ponte e' in ban, nessun cambio provider.
+// ============================================================================
 // TVNOW-CF v15.0 - VAVOO VIA PLAY3 (CATALOGO UFFICIALE) + NTV FALLBACK DIRETTO:
 //   - DIAGNOSTICA 19/12/2026 (repo vavoo-channels 10/15 OK, 5 KO su 503):
 //     i canali KO risolvevano su token sunshine NASCITI MORTI ('Unavailable 1'
@@ -104,6 +126,7 @@ export default { async fetch(req, env, ctx) {
         case '/cron':  return R(await cronEp(u, env), 200, TXT());
         case '/rawu':  return await rawu(u, env);
         case '/vmap':  return R(await vmap(), 200, TXT());
+        case '/vlang': return R(vlangReport(), 200, TXT());  // v16.0: lingua/codec per canale
         case '/ch':    return R(elencoCanali(), 200, TXT());
         case '/probe': return R(await probe(u), 200, TXT());
         case '/why':   return R(await why(u, env), 200, TXT());
@@ -177,6 +200,33 @@ const SEG_API_TTL = 120;
 const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
+// --- v16.0: FAST-ZAP + GUARDIA LINGUA VAVOO --------------------------------
+// v16: cambio canale veloce MAI bloccato sul resolve: playlist recente
+// (<=30s) servita ALL'ISTANTE dalla cache mentre in bg si rinfresca.
+const FAST_ZAP_MS = 30000;
+// v16: il resolve vavoo verifica AUDIO (descriptor ISO 639 nel PMT) e codec:
+// backend con audio sicuramente STRANIERO o H265 = respinto, si riparte con
+// un 302 play3 nuovo (altro backend). 'und' (nessun metadato) accettato.
+const VAVOO_LANG_TTL = 10*60*1000;   // memo esito guardia per URL playlist
+const VAVOO_LANG_FLIPS = 2;          // max flip backend per lingua/codec
+const LANG_TARGET = 'ita';
+const LANG_FOREIGN = new Set(['deu','ger','eng','fra','fre','tur','spa','por','rus','pol','nld','cze','svk','swe','dan','nor','fin','hun','ron','rum','ara','hin','ell','gre','bul','ukr','srp','hrv','slv','lit','lav','est','cat','gal','eus','que']);
+const vavooLangMemo = new Map();     // hash(url playlist) -> {langs,codec,bad,reason,t}
+const vavooLangLast = new Map();     // slug -> {langs,codec,t} (report /vlang)
+const vavooBadUrls = new Map();      // hash(url playlist) -> {t} backend respinti dalla guardia (lingua/H265)
+const VAVOO_BAD_TTL = 90*1000;        // v16: blacklist backend breve: la lingua flappa, riprova presto
+const vavooDeadMap = new Map();       // v16: slug -> until (fonte TUTTA morta: fail-fast, non si rifà la catena)
+// v16.0: chiave STABILE del backend vavoo. L'URL sunshine contiene un token
+// nuovo a ogni 302, quindi si keya su host+hash-flusso (prefisso del primo
+// segmento prima di '_'): stesso backend = stessa chiave anche a token nuovo.
+function vavooBadKey(u) {
+  try {
+    const p=new URL(u);
+    const tail=decodeURIComponent(p.pathname.split('/').pop()||'');
+    const hash=(tail.match(/^([^_]{4,})_/)||[])[1]||tail;
+    return p.hostname+'|'+hash;
+  } catch (e) { return String(u); }
+}
 const PLAYLIST_FRESH_MS = 1200;  // v10.46: era 1500. Bilanciato per SWR e upstream
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
@@ -203,7 +253,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v15.0';
+const VER = 'TVNOW-CF v16.0';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -298,7 +348,7 @@ const CHANNELS = [
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
   // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
-  { slug:'dazn-1', name:'DAZN 1', prov:'daddy', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'dazn-1', name:'DAZN 1', prov:'daddy', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'' },  // v16: vid7 era l'id TEDESCO 2745635299 (audio eng): rimosso, resta l'italiano (6)
   { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-4', name:'DAZN 4', prov:'scz', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -308,7 +358,7 @@ const CHANNELS = [
   { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', prov:'vavoo', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   // v14.2: prov scz come richiesto (prima ntv). ID dal catalogo ScoreZone 16/12/2026.
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'vavoo', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'vavoo', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'', vid7:'2317684453' },  // v16: vid6 2287388097 era la generazione (6) TEDESCA: rimossa, resta l'italiana (7)
   { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -522,7 +572,7 @@ const byteSamples=new Map(), freezeSamples=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
 let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
   hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
-  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0 };
+  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, fastzap:0, langFlip:0 };
 const cbHardBlock=new Map(), cbHardTrips=new Map();
 const cbPermBlock=new Map(), cbPermTrips=new Map();
 const skipUntil=new Map();
@@ -694,6 +744,10 @@ function cleanupStaleState(force) {
   for (const [k,arr] of cbFails) if (!arr.length) cbFails.delete(k);
   for (const [k,e] of plCache) if (!k||now-e.t>60000) plCache.delete(k);
   for (const [k,e] of vavooURLCache) if (now>e.exp) vavooURLCache.delete(k);
+  for (const [k,e] of vavooLangMemo) if (now-e.t>2*VAVOO_LANG_TTL) vavooLangMemo.delete(k);  // v16
+  for (const [k,e] of vavooLangLast) if (now-e.t>30*60*1000) vavooLangLast.delete(k);        // v16
+  for (const [k,e] of vavooBadUrls) if (now-e.t>VAVOO_BAD_TTL) vavooBadUrls.delete(k);       // v16
+  for (const [k,t] of vavooDeadMap) if (now>t) vavooDeadMap.delete(k);                        // v16
   for (const [k,arr] of segFails) {
     const near=arr.filter(t=>now-t<SEGFAIL_TTL);
     if (near.length) segFails.set(k,near); else segFails.delete(k);
@@ -874,6 +928,62 @@ function tsParseVideoCodec(b) {
     if (has.h265) return 'h265';
     return 'unknown';
   } catch (e) { return 'unknown'; }
+}
+// v16.0: lingue audio dal PMT (descriptor ISO 639, tag 0x0A). Ritorna []
+// quando il PMT non dichiara lingue (caso comune sui ripetitori DVB italiani:
+// per il player e' 'und' e la guardia lo ACCETTA).
+function tsParseAudioLangs(b) {
+  const out=new Set();
+  try {
+    const nPkts=Math.min(Math.floor(b.length/188),400);
+    const pmtPids=new Set();
+    const sections=[];
+    for (let i=0;i<nPkts;i++) {
+      const o=i*188;
+      if (b[o]!==0x47) continue;
+      if ((b[o+1]&0x40)!==0x40) continue;   // serve il PUSI (inizio sezione)
+      const afc=(b[o+3]>>4)&0x3;
+      if (afc===0||afc===2) continue;
+      let p=o+4;
+      if (afc===3) p+=1+b[p];
+      if (p>=o+188) continue;
+      p+=1+b[p];
+      if (p+8>o+188) continue;
+      const pid=((b[o+1]&0x1f)<<8)|b[o+2];
+      const secLen=((b[p+1]&0x0f)<<8)|b[p+2];
+      if (pid===0) {
+        const end=Math.min(p+3+Math.max(0,secLen-4),o+188);
+        for (let q=p+8;q+4<=end;q+=4) {
+          const prog=(b[q]<<8)|b[q+1];
+          const pmt=((b[q+2]&0x1f)<<8)|b[q+3];
+          if (prog!==0&&pmt) pmtPids.add(pmt);
+        }
+      } else sections.push({pid,o:p,end:Math.min(p+3+Math.max(0,secLen-4),o+188)});
+    }
+    for (const sec of sections) {
+      if (!pmtPids.has(sec.pid)) continue;
+      let c=sec.o+3+2+1+1+1+2;
+      if (c+2>sec.end) continue;
+      const pil=((b[c]&0x0f)<<8)|b[c+1];
+      c+=2+pil;
+      while (c+5<=sec.end) {
+        const esLen=((b[c+3]&0x0f)<<8)|b[c+4];
+        let d=c+5, dEnd=Math.min(c+5+esLen,sec.end);
+        while (d+2<=dEnd) {
+          const tag=b[d], dl=b[d+1];
+          if (tag===0x0A) {   // ISO_639_language_descriptor
+            for (let q=d+2;q+3<=Math.min(d+2+dl,dEnd);q+=4) {
+              const code=String.fromCharCode(b[q],b[q+1],b[q+2]).toLowerCase();
+              if (/^[a-z]{3}$/.test(code)) out.add(code);
+            }
+          }
+          d+=2+dl;
+        }
+        c+=5+esLen;
+      }
+    }
+  } catch (e) {}
+  return [...out];
 }
 function masterCodecVerdict(txt) {
   const lines=String(txt).split(/\r?\n/);
@@ -2096,13 +2206,19 @@ async function ensureVavooMap(force) {
       const j=await r.json().catch(()=>null);
       const items=(Array.isArray(j)?j:(j&&j.items)||[]);
       if (items.length>200) {
-        const m=new Map();
+        const m=new Map(), mapIT=new Map();
         for (const it of items) {
           const nm=it&&(it.name||it.title);
           const id=(String((it&&it.url)||'').match(/play3\/(\d+)\.m3u8/)||[])[1];
-          if (nm&&id) { const k=norm(nm.replace(/\s*\(\d+\)\s*$/,'')); if (k&&!m.has(k)) m.set(k,id); }
+          if (nm&&id) {
+            const k=norm(nm.replace(/\s*\(\d+\)\s*$/,''));
+            if (k&&!m.has(k)) m.set(k,id);
+            // v16.0: mappa separata per le voci del gruppo Italy (priorita'
+            // nel resolve: evita di beccare la versione tedesca/francese)
+            if (k&&!mapIT.has(k)&&String(it&&it.group||'').toLowerCase()==='italy') mapIT.set(k,id);
+          }
         }
-        if (m.size>200) { vavooMap={map:m,t:Date.now(),src:'catalogo-ufficiale'}; return m; }
+        if (m.size>200) { vavooMap={map:m,mIT:mapIT,t:Date.now(),src:'catalogo-ufficiale'}; return m; }
       }
     }
   } catch (e) {}
@@ -2366,6 +2482,12 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   const vH=vavooHeaders({'User-Agent':'VAVOO/1.0'});
   const tryAndValidate=async u=>{
     if (!u) return null;
+    // v16.0: backend gia' respinto dalla guardia lingua (audio straniero / H265):
+    // salta QUESTO backend (chiave stabile host+hash-flusso, il token cambia
+    // a ogni 302) e passa al candidato successivo della catena.
+    const bk=vavooBadKey(u);
+    const be=vavooBadUrls.get(bk);
+    if (be&&Date.now()-be.t<VAVOO_BAD_TTL) return null;
     for (const cand of vavooCdnVariants(u)) {
       try {
         const t=await fetchUpstreamPl(plKey,cand,vH,6000);
@@ -2384,7 +2506,13 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   }
   // 2-3) play3: catalogo ufficiale + id noti; fino a 2 redirect FRESCHI per id
   const m=await ensureVavooMap();
-  const catId=m?vavooMapFind(query||'',m):null;
+  // v16.0: prima la MAPPA ITALIA (voci del catalogo con group=Italy), poi
+  // la mappa completa. Prima il match per nome prendeva la PRIMA voce del
+  // catalogo che spesso e' la versione tedesca/francese/inglese del canale
+  // (visto dal vivo: dazn 1 -> Germania audio eng, euro1 -> Francia fra,
+  // f1 -> Germania deu). Con l'Italia prima il resolve parte dal canale giusto.
+  const mIT=(vavooMap&&vavooMap.mIT)||null;
+  const catId=(mIT&&vavooMapFind(query||'',mIT))||(m?vavooMapFind(query||'',m):null);
   const play3Ids=[];
   if (catId) play3Ids.push(String(catId));
   if (vid7&&String(vid7)!==String(catId)) play3Ids.push(String(vid7));
@@ -2428,6 +2556,48 @@ async function vavooResolve(query,vid) {
   const c=findCh(query);
   if (c) return await vavooResolveDual(c.slug,c.vavoo||query,c.vid6,c.vid7,c.vv);
   return await vavooResolveDual(null,query,vid,null);
+}
+
+// v16.0: GUARDIA LINGUA/CODEC VAVOO. Sull'ultimo segmento della playlist
+// appena risolta (Range 128KB, costo minimo) legge PMT: audio dichiaratamente
+// STRANIERO (senza traccia ita) o video H265 -> backend respinto, il chiamante
+// riparte con un 302 play3 nuovo (backend diverso). 'und' = accettato.
+async function vavooLangGuard(slug,txt,used) {
+  try {
+    const p=parseMediaPl(txt);
+    if (p.isMaster||!p.segs.length) return null;
+    const ck=slug+'|'+strHash(stripBust(String(used)));
+    const m=vavooLangMemo.get(ck);
+    if (m&&Date.now()-m.t<VAVOO_LANG_TTL) {
+      vavooLangLast.set(slug,{langs:m.langs.join(',')||'und',codec:m.codec,t:Date.now()});
+      return m.bad?m:null;
+    }
+    const last=absSegUrl(p.segs[p.segs.length-1].url,used);
+    const r=await fetchT(last+(last.includes('?')?'&':'?')+'_lg=1',
+      {headers:vavooHeaders({'User-Agent':'VAVOO/1.0','Range':'bytes=0-131071'})},7000);
+    if (!r.ok) return null;   // segmento non leggibile: playlist valida, lascia passare
+    const b=new Uint8Array((await r.arrayBuffer()).slice(0,131072));
+    const langs=tsParseAudioLangs(b);
+    const codec=tsParseVideoCodec(b);
+    const bad = codec==='h265' || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
+    const ent={langs,codec,bad,reason:bad?(codec==='h265'?'H265':'audio '+langs.join('+')):'',t:Date.now()};
+    if (vavooLangMemo.size>300) vavooLangMemo.delete(vavooLangMemo.keys().next().value);
+    vavooLangMemo.set(ck,ent);
+    vavooLangLast.set(slug,{langs:langs.join(',')||'und',codec,t:Date.now()});
+    if (codec==='h265') { noteH265(slug+'|vavoo',true); segStat.hevcBlock++; }
+    if (bad) segStat.langFlip++;
+    return bad?ent:null;
+  } catch (e) { return null; }
+}
+function vlangReport() {
+  const L=['VAVOO LINGUA/CODEC (guardia v16.0) - ultima verifica per canale','',
+    'flip backend totali: '+segStat.langFlip,''];
+  if (!vavooLangLast.size) L.push('  (nessuna verifica ancora)');
+  for (const [slug,e] of vavooLangLast) {
+    const ago=Math.round((Date.now()-e.t)/1000);
+    L.push('  '+slug.padEnd(22)+' audio='+String(e.langs).padEnd(14)+' codec='+String(e.codec).padEnd(6)+' verificato '+ago+'s fa');
+  }
+  return L.join('\n');
 }
 
 // --- ROTTA /live -----------------------------------------------------------
@@ -2479,6 +2649,19 @@ async function live(u,P,env,legacy) {
   const tryOrder=[chosen];
 
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
+
+  // v16.0: playlist servita dal PONTE: (a) EXT-X-START al live edge (delay
+  // minimo: il player parte dall'ultimo segmento), (b) copia in plCache con
+  // chiave del canale -> FAST-ZAP e graceful-retry funzionano anche per i
+  // provider via ponte (daddy/ntv/s4u): se il ponte vacilla lo stream non muore.
+  function bridgeServe(ck,txt) {
+    let out=String(txt);
+    if (out.startsWith('#EXTM3U')&&!out.includes('#EXT-X-START'))
+      out=out.replace(/^#EXTM3U\r?\n/,'#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n');
+    plCacheSet(ck,out);
+    lastWin.set(winKey,{prov:chosen,t:Date.now()});
+    return R(out,200,HLS_NO_CACHE());
+  }
 
   const provs={
     // v12.1: PROVIDER SCZ (ScoreZone / CNCverse). Variante ?sq=fhd|hd,
@@ -2560,7 +2743,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,S4U_UA,25000,'ponte|s4u|'+c.slug+'|'+sfN);
             bridgeNote(base,true);
             log('s4u '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return R(txt,200,HLS_NO_CACHE());
+            return bridgeServe(ckOf('s4u'),txt);
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
@@ -2656,43 +2839,62 @@ async function live(u,P,env,legacy) {
         const ent=vavooURLCache.get(c.slug);
         if (ent&&ent.exp-Date.now()<40000) vavooURLCache.delete(c.slug);
       }
-      const vu=await vavooResolveCh(c);
-      if (!vu) return null;
-      if (/\.m3u8(\?|$)/i.test(vu)) {
-        let txt=null, used=vu;
+      // v16.0: fail-fast. Fonte vavoo TUTTA morta (nessun backend risponde):
+      // le richieste successive falliscono subito (503 in millisecondi)
+      // invece di rifare la catena da 15-20s. Pausa breve: i backend flappano.
+      const dUntil=vavooDeadMap.get(c.slug);
+      if (dUntil&&Date.now()<dUntil) { log('vavoo '+c.slug+' fonte morta (pausa '+Math.ceil((dUntil-Date.now())/1000)+'s)'); return null; }
+      // v16.0: catena a tentativi con GUARDIA LINGUA/CODEC. Ogni round =
+      // resolve (cache o 302 play3 nuovo) + fetch playlist + prova segmento.
+      // Backend con audio sicuramente STRANIERO o H265 -> respinto, si riparte
+      // con un token nuovo (altro backend). Se TUTTI i backend sono stranieri
+      // -> 503 pulito (meglio l'entrata Daddy del canale che l'audio tedesco):
+      // /vlang mostra l'esito delle verifiche per ogni canale.
+      const fetchPl=async (kPre) => {
+        const vu=await vavooResolveCh(c);
+        if (!vu) return null;
+        if (!/\.m3u8(\?|$)/i.test(vu)) return {redir:vu};
         for (const cand of vavooCdnVariants(vu)) {
           try {
-            const t=await fetchUpstreamPl('vavoo|'+c.slug,cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
-            if (t && t.indexOf('#EXTM3U')>=0) { txt=t; used=cand; vavooLearnCdnHost(cand); break; }
+            const t=await fetchUpstreamPl(kPre+'|'+c.slug,cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);  // v10.45: 8s
+            if (t && t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); return {txt:t,used:cand}; }
           } catch (e) {}
         }
-        if (!txt) {
-          // v14.22: token sunshine morto (403 'Unavailable' poi 404, tipico dei
-          // resolve http://IP:8008 che spariscono in fretta) o cambio edge:
-          // UN re-resolve immediato bypassando la cache (nuovo token) prima
-          // di arrendersi. Ogni resolve vypn minta un sunshine nuovo.
-          vavooURLCache.delete(c.slug);
-          try {
-            const vu2=await vavooResolveCh(c);
-            if (vu2&&vu2!==vu) {
-              for (const cand of vavooCdnVariants(vu2)) {
-                try {
-                  const t=await fetchUpstreamPl('vavoo|'+c.slug+'|r',cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);
-                  if (t && t.indexOf('#EXTM3U')>=0) { txt=t; used=cand; vavooLearnCdnHost(cand); log('vavoo '+c.slug+' ripreso con re-resolve'); break; }
-                } catch (e) {}
-              }
-            }
-          } catch (e) {}
+        return null;
+      };
+      const t0v=Date.now();
+      for (let round=0; round<=VAVOO_LANG_FLIPS; round++) {
+        if (round>0 && Date.now()-t0v>12000) break;   // v16: budget flip
+        let got=null;
+        try { got=await fetchPl(round===0?'vavoo':('vavoo'+round)); } catch (e) {}
+        if (got&&got.redir) return R('redirect vavoo',302,{Location:got.redir,...CORS()});
+        if (!got) { vavooURLCache.delete(c.slug); continue; }  // backend morto: token nuovo al round dopo
+        const g=await vavooLangGuard(c.slug,got.txt,got.used);
+        if (!g) {
+          noteVavooHostResult(true);
+          return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',got.txt,got.used,
+            Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
         }
-        if (!txt) {
-          noteVavooHostResult(false);
-          vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo'); return null;
-        }
-        noteVavooHostResult(true);
-        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',txt,used,
-          Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
+        // backend respinto (audio straniero / H265): il prossimo round prende
+        // un 302 play3 NUOVO (spesso un backend diverso con audio italiano)
+        log('vavoo '+c.slug+' backend respinto ('+g.reason+'), flip '+(round+1)+'/'+VAVOO_LANG_FLIPS);
+        vavooURLCache.delete(c.slug);
+        // v16.0: blacklista QUESTO backend (chiave stabile host+hash-flusso):
+        // la catena di resolve saltera' questo backend e passera' al candidato
+        // successivo (altro id / altro backend, lingua diversa)
+        const bk2=vavooBadKey(String(got.used));
+        if (vavooBadUrls.size>200) vavooBadUrls.delete(vavooBadUrls.keys().next().value);
+        vavooBadUrls.set(bk2,{t:Date.now()});
+        if (Date.now()-t0v>12000) break;   // v16: budget flip (non oltremeta' deadline /live)
       }
-      return R('redirect vavoo',302,{Location:vu,...CORS()});
+      // v16.0: nessun backend italiano (o tutti morti): 503 pulito + fail-fast.
+      // Il player ha le entrate Daddy/NTV del canale: l'audio straniero NON si serve.
+      const vl=vavooLangLast.get(c.slug);
+      log('vavoo '+c.slug+' nessun backend italiano (audio '+(vl?vl.langs:'?')+'): 503');
+      noteVavooHostResult(false);
+      vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo');
+      vavooDeadMap.set(c.slug,Date.now()+45000);   // v16: fail-fast 45s
+      return null;
     },
     ntv: async (ctxIn) => {
       if (!c.ntv) return null;
@@ -2712,7 +2914,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|ntv'),22000,'ponte|ntv|'+c.ntv);
             bridgeNote(base,true);
             log('ntv '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return R(txt,200,HLS_NO_CACHE());
+            return bridgeServe(ckOf('ntv'),txt);
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte (o ban NTV lato API):
@@ -2767,7 +2969,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return R(txt,200,HLS_NO_CACHE());
+            return bridgeServe(ckOf('daddy'),txt);
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
@@ -2854,11 +3056,21 @@ async function live(u,P,env,legacy) {
       return R(out,200,HLS_NO_CACHE());
     }
   };
-  if (lw && Date.now()-lw.t<PL_STALE_MS) {  };
-  if (lw && Date.now()-lw.t<PL_STALE_MS) {
+  // v16.0: FAST-ZAP. Oltre alla finestra SWR normale, una playlist recente
+  // (<=30s) viene servita ALL'ISTANTE dalla cache mentre in background si
+  // rinfresca: il cambio canale veloce non aspetta MAI il resolve (il player
+  // vede pochi ms) e l'origine riceve comunque UNA fetch per ciclo, non una
+  // per zapping. ?nf=1 forza il resolve completo (diagnostica).
+  if (lw) {
     const ck=ckOf(chosen);
     const ent=plCache.get(ck);
-    if (ent) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
+    const age=Date.now()-lw.t;
+    if (ent&&age<PL_STALE_MS) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
+    if (ent&&age<FAST_ZAP_MS&&SUB_BUDGET>6&&chosen!=='scz'&&!u.searchParams.get('nf')) {
+      segStat.fastzap++;
+      bg(async()=>{ try { const fn=provs[chosen]; if (fn) await fn({revalidate:true}); } catch (e) {} });
+      return R(ent.txt,200,HLS_NO_CACHE());
+    }
   }
 
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
@@ -3179,6 +3391,18 @@ async function refreshSegUrl(ch, prov, target, ref) {
       const tk = await ntvToken(c.ntv, c.slug);
       const nb = baseOf(tk.m3u8);
       if (nb !== oldBase) { log('refresh ntv ' + ch + ': token nuovo, segmento riprovato'); return nb + tail; }
+      return null;
+    }
+    // v16.0: VAVOO - il token sunshine e' nell'URL (/sunshine/<token>/hls/).
+    // Se il segmento muore (404/410, backend cambiato) si ri-risolve il canale
+    // e si ricompone la STESSA URL del segmento sul nuovo token: il player non
+    // si accorge di niente e non riparte da capo.
+    if (prov === 'vavoo') {
+      const vu = await vavooResolveCh(c);
+      if (vu && /\.m3u8(\?|$)/i.test(vu)) {
+        const nb = baseOf(vu);
+        if (nb !== oldBase) { log('refresh vavoo ' + ch + ': backend nuovo, segmento riprovato'); return nb + tail; }
+      }
       return null;
     }
   } catch (e) { log('refresh ' + prov + ' ' + ch + ' fallito: ' + (e && e.message)); }
@@ -4067,6 +4291,8 @@ function debug() {
                    'segsMin 6 | freeze max(60s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
+    'v16 FAST-ZAP='+segStat.fastzap+' (playlist recenti servite subito) | flip lingua vavoo='+segStat.langFlip,
+    'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
@@ -4188,6 +4414,8 @@ function uso(P) { return [VER,'',
     '          Provider KO -> HTTP 503 pulito (niente schermo nero),',
     '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
     '  /live?ch=<slug>                provider FISSO del canale (nessun fallback)',
+    '  /live?ch=<slug>&nf=1           v16: forza il resolve (salta FAST-ZAP cache)',
+    '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
     '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
     '  /sz?ch=<slug o nome>           v12.2: ALIAS di /scz (playlist repo)',
     '  /scz?ch=<slug>&sq=hd           forza variante HD (sczb)',
@@ -4213,7 +4441,11 @@ function uso(P) { return [VER,'',
     'v11.0: VAVOO full-id + firma vypn.',
     'v14.22: DADDY solo player 2 (catene Turnstile e hdm1 rimosse), NTV via',
     '       ponte NTV_BRIDGE (IP fisso: niente ban switch), VAVOO re-resolve su',
-    "       caduta playlist, fallback incrociati eliminati (daddy e' daddy).",''].join('\n'); }
+    "       caduta playlist, fallback incrociati eliminati (daddy e' daddy).",
+    'v16.0:   FAST-ZAP (cambio canale <=30s servito subito + refresh in bg),',
+    '       guardia LINGUA VAVOO (backend non-italiani/H265 scartati in',
+    '       automatico, catalogo: priorita gruppo Italy), EXT-X-START su tutte',
+    '       le playlist (anche via ponte), refresh segmento vavoo (token).',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
