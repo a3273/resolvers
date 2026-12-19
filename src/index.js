@@ -1,4 +1,17 @@
 // ============================================================================
+// TVNOW-CF v14.23 - FIX AVVELENAMENTO PONTE + SCZ FUORI CATALOGO:
+//   - il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma il
+//     canale e' KO alla fonte (410 provider ended, 503 loro, ban NTV): prima
+//     contava come KO del ponte e 3 canali morti mettevano il pool in cooldown
+//     90s bloccando ANCHE i canali vivi. Ora: bridgeNote(base,true), niente
+//     retry a freddo inutile, cache negativa 30s (BRIDGE_SRCERR_MS)
+//   - SCOREZONE ha eliminato i canali italiani dal catalogo (test 19/12/2026:
+//     i 38 ID mappati sono spariti, playback 404; catalogo attuale = soli
+//     canali esteri). I canali scz con alternative valide sono passati a
+//     vavoo (worker-direct, zero banda ponte) o daddy (via ponte). Gli ID scz
+//     restano mappati per un eventuale ritorno della fonte.
+//   - sky-calcio-254 RIMOSSO (prov ntv fisso ma ntv mai mappato: config morta)
+// ============================================================================
 // TVNOW-CF v14.22 - DADDY SOLO PLAYER 2 + NTV VIA PONTE:
 //   - rimosso OGNI residuo hdm1 (fastpath wideiptv) e DamitV: i player
 //     1/3/7 (dembed) hanno Turnstile + edge morto, il player 5 (ksohls.ru)
@@ -164,7 +177,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v14.22';
+const VER = 'TVNOW-CF v14.23';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -241,24 +254,24 @@ function diagOk(u, env) {
 // (es. SKY SPORT 24 FHD a115fe814981b4169e20953a / HD 140dbd2160e3e93377d95491).
 const CHANNELS = [
   // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
-  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'scz', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
-  { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'scz', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
-  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'scz', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'vavoo', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'vavoo', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
+  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'vavoo', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
   { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'s4u', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
-  { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'scz', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
+  { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'vavoo', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
   { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'s4u', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
   // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
   // v14.8: prov scz -> s4u (passa dal ponte a IP fisso, come Tennis e Basket).
   // L'ID ScoreZone 1a658b... resta mappato ma non si usa piu' (nessun fallback).
   { slug:'sky-sport-max', name:'Sky Sport Max', prov:'s4u', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
   // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
-  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'scz', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
-  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'scz', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
-  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'scz', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
+  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'daddy', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
+  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'vavoo', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
+  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'3897711086' },
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
   // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
-  { slug:'dazn-1', name:'DAZN 1', prov:'scz', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
+  { slug:'dazn-1', name:'DAZN 1', prov:'daddy', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'2745635299' },
   { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-4', name:'DAZN 4', prov:'scz', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -266,53 +279,54 @@ const CHANNELS = [
   { slug:'dazn-11', name:'DAZN 11', prov:'scz', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-zona', name:'DAZN Zona', prov:'scz', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'eurosport-1', name:'Eurosport 1', prov:'scz', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
+  { slug:'eurosport-1', name:'Eurosport 1', prov:'vavoo', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
   // v14.2: prov scz come richiesto (prima ntv). ID dal catalogo ScoreZone 16/12/2026.
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'scz', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
-  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'vavoo', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2287388097', vid7:'2317684453' },
+  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-254', name:'Sky Calcio 254', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
-  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
-  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
-  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
-  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
+  { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
+  // v14.23: sky-calcio-254 RIMOSSO (prov ntv fisso ma ntv non mappato dal repo
+  // d'origine: canale irraggiungibile su qualunque provider, 503 'non mappato').
+  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
+  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
+  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
+  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
   { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
   { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
-  { slug:'sky-crime', name:'Sky Crime', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-serie', name:'Sky Serie', prov:'ntv', scz:'', sczb:'', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
+  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
+  { slug:'sky-crime', name:'Sky Crime', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-serie', name:'Sky Serie', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
   { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-1', name:'RAI 1', prov:'scz', scz:'864b1c63f30545be5dff7405', sczb:'1fe366e7b89dac481d043a3f', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-2', name:'RAI 2', prov:'scz', q:'&sq=hd', scz:'fd70df49b530433765b5e3b6', sczb:'8be64746b46324e120158568', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-3', name:'RAI 3', prov:'scz', scz:'9539227a02933dde6778d1c9', sczb:'d58c3c5627177f83d752a93a', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-1', name:'RAI 1', prov:'vavoo', scz:'864b1c63f30545be5dff7405', sczb:'1fe366e7b89dac481d043a3f', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-2', name:'RAI 2', prov:'vavoo', q:'&sq=hd', scz:'fd70df49b530433765b5e3b6', sczb:'8be64746b46324e120158568', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-3', name:'RAI 3', prov:'vavoo', scz:'9539227a02933dde6778d1c9', sczb:'d58c3c5627177f83d752a93a', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rai-4', name:'RAI 4', prov:'scz', scz:'46f5932eb02426e855af12e7', sczb:'ba162e85af067d841b8fa450', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rai-5', name:'RAI 5', prov:'scz', scz:'dd8cbc709f844b712e8abe5', sczb:'f863250daa9cd80164aa8ded', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rai-4k', name:'RAI 4K', prov:'scz', scz:'6999867a861a43492f72b71a', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
   { slug:'rai-news-24', name:'RAI News 24', prov:'scz', scz:'466333ca458b1ec479ac5583', sczb:'6eb3a4a8a7a94336c4f4328b', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'la7', name:'LA7', prov:'scz', scz:'e020e2f08cf3a34a37901816', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
+  { slug:'la7', name:'LA7', prov:'vavoo', scz:'e020e2f08cf3a34a37901816', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
   { slug:'la7d', name:'LA7d', prov:'scz', scz:'0410a4404c91077ee4d1b7cb', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'881846038948178d71a68', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'italia-1', name:'Italia 1', prov:'scz', scz:'c58b846332de1c06a1b73659', sczb:'fca0fae117ad7103e450dc23', s4u:'', ntv:'', vavoo:'', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'canale-5', name:'Canale 5', prov:'scz', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'20-mediaset', name:'20 Mediaset', prov:'scz', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'canale-5', name:'Canale 5', prov:'vavoo', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'rete-4', name:'Rete 4', prov:'scz', scz:'c8488a21837685c5e150e411', sczb:'f8deed36b03d19f4e5bbd43f', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'mediaset-extra', name:'Mediaset Extra', prov:'scz', scz:'654b8608aa04191857e1761b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'tv8', name:'TV8', prov:'scz', scz:'dabf7787f2b05496c19ae7b9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'nove', name:'NOVE', prov:'scz', scz:'dd607911cfb6509c7810deb4', sczb:'50e89c4a53eec19e80855896', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rsi-la-1', name:'RSI La 1', prov:'scz', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
-  { slug:'rsi-la-2', name:'RSI La 2', prov:'scz', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
+  { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
+  { slug:'rsi-la-2', name:'RSI La 2', prov:'vavoo', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
   { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'scz', scz:'d4332ae9040e7ffff36ce364', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' }
 ];
 const ALIASES = {
   'dazn':'dazn-1','dazn-zona-mia':'dazn-zona','dazn-tre':'dazn-3','dazn-due':'dazn-2','zona-dazn':'dazn-zona','serie-a':'sky-sport-serie-a',
-  'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253','sky-calcio-4':'sky-calcio-254',
+  'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253',  // v14.23: alias sky-calcio-4 rimosso con il canale
   'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno',
   // v13: rimosso alias 'rai-4'->'rai-3': oscurava il canale rai-4 REALE
   // (slug esistente con proprio ID scz 46f5932e...): /live?ch=rai-4 apriva RAI 3.
@@ -1617,8 +1631,15 @@ const BRIDGE_COOLDOWN_MS=90*1000;
 const BRIDGE_FASTFAIL_MS=6000;   // fallito sotto i 6s = wake/crash: vale un retry
 const BRIDGE_RETRY_MS=1200;
 const BRIDGE_SWR_MS=8000;       // playlist del ponte servite identiche per 8s
+// v14.23: il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma
+// il canale/fonte e' KO (410 provider ended, 503 loro, ban NTV...). Quello NON
+// e' un KO del ponte: non avvelena il pool, non si ritenta a freddo e resta in
+// cache negativa 30s (i player che riprovano non martellano ponte e fonte).
+const BRIDGE_SRCERR_MS=30000;
+const bridgeSrcErr=new Map();     // ckKey -> {t,e} (fonte KO, scade da solo)
 const bridgeState=new Map();     // base -> {ok,ko,consec,until}
 const bridgePlFlight=new Map();  // chiave SWR -> promessa in corso (single-flight)
+function isPonteSrcErr(txt) { return /^ponte\s+\S+\s+ERRORE:/i.test(String(txt||'').trim()); }
 const bridgeHostOf=b => { try { return new URL(b).host; } catch (e) { return String(b).slice(0,40); } };
 function bridgeNote(base,ok) {
   const k=String(base||'');
@@ -1646,8 +1667,14 @@ async function bridgePlaylist(base,qs,ua,msTot) {
     const r=await fetchT(url,{headers:h,cf},msTot);
     const txt=await r.text();
     if (r.ok&&txt.indexOf('#EXTM3U')>=0) return txt;
+    // v14.23: 200 + 'ponte X ERRORE: ...' = ponte VIVO, canale KO alla fonte:
+    // ritento non serve (la fonte l'ha gia' detto), si propaga marcato.
+    if (r.ok&&isPonteSrcErr(txt)) {
+      const e=new Error(String(txt).replace(/\s+/g,' ').slice(0,140));
+      e.ponteAlive=true; throw e;
+    }
     err='HTTP '+r.status+' '+String(txt||'').replace(/\s+/g,' ').slice(0,120);
-  } catch (e) { err=(e&&e.message)||String(e); }
+  } catch (e) { if (e&&e.ponteAlive) throw e; err=(e&&e.message)||String(e); }
   const spent=Date.now()-t0;
   const retryMs=Math.min(12000,msTot-spent-BRIDGE_RETRY_MS);
   if (spent>=BRIDGE_FASTFAIL_MS||retryMs<8000) throw new Error('ponte: '+err);
@@ -1667,9 +1694,20 @@ function bridgePlaylistSwr(base,qs,ua,msTot,ckKey) {
   if (!ckKey) return bridgePlaylist(base,qs,ua,msTot);
   const ent=plCache.get(ckKey);
   if (ent&&Date.now()-ent.t<BRIDGE_SWR_MS) { segStat.swr++; return Promise.resolve(ent.txt); }
+  // v14.23: fonte KO ricordata 30s -> il canale morto non martella il ponte
+  const se=bridgeSrcErr.get(ckKey);
+  if (se&&Date.now()-se.t<BRIDGE_SRCERR_MS) return Promise.reject(se.e);
   if (bridgePlFlight.has(ckKey)) return bridgePlFlight.get(ckKey);
   const p=bridgePlaylist(base,qs,ua,msTot)
-    .then(txt=>{ plCacheSet(ckKey,txt); return txt; })
+    .then(txt=>{ plCacheSet(ckKey,txt); bridgeSrcErr.delete(ckKey); return txt; })
+    .catch(e=>{
+      if (e&&e.ponteAlive) {
+        if (bridgeSrcErr.size>200) { const cut=Date.now()-BRIDGE_SRCERR_MS;
+          for (const [k,v] of bridgeSrcErr) if (v.t<cut) bridgeSrcErr.delete(k); }
+        bridgeSrcErr.set(ckKey,{t:Date.now(),e});
+      }
+      throw e;
+    })
     .finally(()=>{ bridgePlFlight.delete(ckKey); });
   bridgePlFlight.set(ckKey,p);
   return p;
@@ -2425,9 +2463,16 @@ async function live(u,P,env,legacy) {
             log('s4u '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
             return R(txt,200,HLS_NO_CACHE());
           } catch (e) {
-            bridgeNote(base,false);
-            whyMsg='s4u ponte '+bridgeHostOf(base)+': '+(e&&e.message);
-            log('s4u '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            if (e&&e.ponteAlive) {
+              // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
+              bridgeNote(base,true);
+              whyMsg='s4u '+c.slug+' fonte KO: '+(e&&e.message);
+              log('s4u '+c.slug+' canale KO alla fonte via ponte ('+(e&&e.message)+')');
+            } else {
+              bridgeNote(base,false);
+              whyMsg='s4u ponte '+bridgeHostOf(base)+': '+(e&&e.message);
+              log('s4u '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            }
           }
         }
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
@@ -2570,9 +2615,17 @@ async function live(u,P,env,legacy) {
             log('ntv '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
             return R(txt,200,HLS_NO_CACHE());
           } catch (e) {
-            bridgeNote(base,false);
-            whyMsg='ntv ponte '+bridgeHostOf(base)+': '+(e&&e.message);
-            log('ntv '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            if (e&&e.ponteAlive) {
+              // v14.23: ponte VIVO, canale KO alla fonte (o ban NTV lato API):
+              // NON avvelenare il pool
+              bridgeNote(base,true);
+              whyMsg='ntv '+c.slug+' fonte KO: '+(e&&e.message);
+              log('ntv '+c.slug+' canale KO alla fonte via ponte ('+(e&&e.message)+')');
+            } else {
+              bridgeNote(base,false);
+              whyMsg='ntv ponte '+bridgeHostOf(base)+': '+(e&&e.message);
+              log('ntv '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            }
           }
         }
         if (!whyMsg) whyMsg='ntv ponte: tutti in cooldown o falliti';
@@ -2601,9 +2654,16 @@ async function live(u,P,env,legacy) {
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
             return R(txt,200,HLS_NO_CACHE());
           } catch (e) {
-            bridgeNote(base,false);
-            whyMsg='daddy ponte '+bridgeHostOf(base)+': '+(e&&e.message);
-            log('daddy '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            if (e&&e.ponteAlive) {
+              // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
+              bridgeNote(base,true);
+              whyMsg='daddy '+c.slug+' fonte KO: '+(e&&e.message);
+              log('daddy '+c.slug+' canale KO alla fonte via ponte ('+(e&&e.message)+')');
+            } else {
+              bridgeNote(base,false);
+              whyMsg='daddy ponte '+bridgeHostOf(base)+': '+(e&&e.message);
+              log('daddy '+c.slug+' ponte '+bridgeHostOf(base)+' fallito ('+(e&&e.message)+')');
+            }
           }
         }
         if (!whyMsg) whyMsg='daddy ponte: tutti in cooldown o falliti';
