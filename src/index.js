@@ -1,152 +1,49 @@
 // ============================================================================
-// TVNOW-CF v18.0 - FINE SCHERMATE DI CARICAMENTO + ANTI-FREEZE (20/12/2026)
-//   DIAGNOSI (censimento live 20/12/2026, 83 canali utente): 29 su 83 = schermo
-//   di caricamento. Cause trovate e misurate:
-//     1) SCOREZONE MORTO: testscore.pxxl.pro risponde 403 'Site access
-//        required' da ogni IP (ScoreZone e' passato a un servizio livescore:
-//        new.scorezone.workers.dev = /fixtures /live /schedule). 18 canali
-//        utente su scz, 12 salvabili via vavoo (id catalogo Italy nuovi).
-//     2) SPORTS4U BANNA L'IP DEL PONTE: '/api/streams' risponde 403
-//        dall'IP Hostless ma 200 da altri IP. 3 canali s4u a terra. Fix:
-//        quando il ponte riporta 'feed Sports4U HTTP 403' il worker passa
-//        alla catena DIRETTA (gate+watch+playlist+seg con biglietto per
-//        richiesta, come v14.6) invece di restituire 503.
-//     3) NTV: la fonte dichiara 'channel temporarily unavailable' su 18 dei
-//        26 canali utente. Tutti hanno un ID daddy VIVO e sano (daddy 26/26
-//        nel censimento). Fix: remap prov -> daddy + fallback fonte-morta.
-//     4) VAVOO LENTO: 5.2s di mediana (fino a 21.6s) per ogni refresh della
-//        playlist: con finestra a 2 segmenti il player muore di fame.
-//        Fix: race parallelo sui 2 host CDN sunshine, cache fresca 4.5s con
-//        refresh in background ogni 3.5s (il carico upstream resta quello di
-//        uno spettatore vero), timeout segmento 15s (era 7s: il CDN sunshine
-//        a volte supera i 7s sul primo byte).
-//   ANTI-FREEZE:
-//     - finestra playlist 3 segmenti (daddy/ntv/vavoo: era 2): +50% runway a
-//       costo ZERO di delay (EXT-X-START resta -2s dal live edge)
-//     - FALLBACK FONTE-MORTA: se la fonte DICHIARA la morte del canale
-//       (NTV 'channel temporarily unavailable', SCZ 'Site access required',
-//       VAVOO 'nessun backend italiano', DADDY 'player 2 non trovato') il
-//       canale viene servito da un ALTRO provider mappato (memo 5 min) invece
-//       dello schermo di caricamento. I guasti transitori (timeout, 429, 502)
-//       NON fanno fallback: la dottrina v13 (provider indipendenti, nessuna
-//       cascata) resta intatta.
-//     - fix BUG v17: plCache.delete(ckOf(prov)) in /seg referenziava ckOf
-//       fuori dallo scope di live() -> ReferenceError inghiottito -> la cache
-//       con segmenti morti non veniva MAI invalidata. Ora invalidazione
-//       corretta via invalidatePlCacheForLoop.
-//     - retry breve sui 429/503 dei segmenti (blip CDN), graceful-retry 6->3,
-//       vavooDeadMap 45s->20s (i backend flappano, riprova prima).
-// ============================================================================
-// TVNOW-CF v17.0 - LIVE EDGE VERO + SEGMENTI IN STREAMING (fix delay + blocchi)
-//   - DELAY (due bug trovati e risolti):
-//     1) #EXT-X-START:TIME-OFFSET=0 NON e' il live edge: per RFC 8216 lo 0 =
-//        INIZIO della playlist = segmento piu' VECCHIO della finestra. I player
-//        che onorano il tag partivano fino a N segmenti dietro il live e ci
-//        restavano per tutta la visione. Ora TIME-OFFSET NEGATIVO (-1.5/-3s
-//        dalla fine = live edge) e le playlist del ponte (daddy/ntv) vengono
-//        TRIMMATE a 2 segmenti (s4u 4) senza toccare le URL dei segmenti.
-//     2) playlist STANTIE servite per velocita': FAST-ZAP cache 30s + SWR
-//        ponte 8s (+5s lato ponte NTV) = ingresso anche 30s dietro il live e
-//        finestre che avanzano a balzi: il player resta indietro e muore di
-//        fame. Ora la cache serve solo se appena riscritta (<=1.2s, s4u 6s),
-//        altrimenti si rivalida IN LINEA con single-flight: N spettatori =
-//        1 sola fetch upstream per ciclo, passo identico a uno spettatore
-//        vero, il cambio canale resta istantaneo dal secondo giro.
-//   - BLOCCHI (quattro cause trovate e risolte):
-//     1) il worker bufferava TUTTO il segmento (fino a 24MB) prima di servire
-//        il primo byte: consegna SERIALE = doppio del tempo reale -> underrun
-//        sistematico sui segmenti freschi (network-caching 1500ms). Ora i
-//        segmenti >2MB SCORRONO in streaming (primo byte subito, download
-//        origine->player in parallelo); i piccoli restano buffer+valida+cache.
-//     2) timeout primo-byte 20s (fino a 40-60s con i retry in serie) -> 7s
-//        (scz resta 20s: primo byte osservato a 10-12s): un pezzo appeso non
-//        tiene piu' il player fermo mezzo minuto, il refresh e' chirurgico.
-//     3) graceful-retry e fallback prevTxt SENZA limite di eta': playlist con
-//        segmenti gia' morti = 404 a raffica = freeze. Ora grazia 45s (scz
-//        120s: i suoi token vivono 7-10 min) e prevTxt solo se <=30s.
-//     4) ponte KO: prima cadeva tutto; ora serve l'ultima playlist buona
-//        entro 45s mentre il pool riprova (BRIDGE_GRACE_MS).
-//   - v16.0 resta alla base: guardia lingua vavoo (PMT ISO 639), resolve play3
-//     del catalogo ufficiale, ponte per daddy/ntv/s4u, provider fisso per
-//     canale, anti-block, cron keepalive ogni 5 minuti.
-// ============================================================================
-// TVNOW-CF v16.0 - GUARDIA LINGUA ITALIANA VAVOO + FAST-ZAP + ANTI-BLOCK:
-//   - GUARDIA LINGUA (diagnosi 19/12/2026): i backend vavoo servono la STESSA
-//     ID con audio diverso minuto per minuto (RSI La 1 = turco, F1 = tedesco,
-//     Eurosport = francese, DAZN = inglese). Il resolve legge ora il PMT del
-//     segmento (descriptor ISO 639): audio dichiaratamente STRANIERO o video
-//     H265 = backend RESPINTO, si riparte con un 302 play3 nuovo (altro
-//     backend) fino a 2 flip. 'und' (nessun metadato) accettato. Se nessun
-//     backend e' italiano: 503 pulito (il player ha l'entrata Daddy/NTV).
-//     Esito per canale visibile su /vlang. Parser TS validato 1:1 con ffprobe.
-//   - CATALOGO: priorita' alle voci del gruppo Italy (prima il match per nome
-//     beccava la versione tedesca/francese del canale).
-//   - FAST-ZAP: cambio canale veloce MAI in attesa del resolve: playlist
-//     recente (<=30s) servita ALL'ISTANTE dalla cache (7-45ms) mentre in
-//     background si rinfresca dal provider. Testato: gap 3-20s tutti <50ms.
-//   - ANTI-BLOCK: blacklist backend respinti (chiave stabile host+hash-flusso,
-//     TTL 90s), fail-fast 45s su fonte vavoo tutta morta, refresh chirurgico
-//     del segmento vavoo (token nuovo, stessa URL), playlist da ponte in
-//     plCache (graceful-retry anche per daddy/ntv/s4u: il ponte vacilla ma lo
-//     stream non muore), EXT-X-START al live edge su TUTTE le playlist.
-//   - v15.0 resta alla base: vavoo via play3 (catalogo ufficiale), NTV
-//     fallback diretto se il ponte e' in ban, nessun cambio provider.
-// ============================================================================
-// TVNOW-CF v15.0 - VAVOO VIA PLAY3 (CATALOGO UFFICIALE) + NTV FALLBACK DIRETTO:
-//   - DIAGNOSTICA 19/12/2026 (repo vavoo-channels 10/15 OK, 5 KO su 503):
-//     i canali KO risolvevano su token sunshine NASCITI MORTI ('Unavailable 1'
-//     su http://IP:8008 e su entrambi gli host CDN). La via GIUSTA e' il
-//     percorso del catalogo ufficiale: GET vavoo.to/live2/play3/<id>.m3u8 ->
-//     302 -> URL sunshine con token VIVO (i segmenti .ts relativi funzionano).
-//     L'indirizzo del catalogo e' www2.vavoo.to/live2/index?countries=all&
-//     output=json (fonte degli index_Italy.m3u della community, ma PIU' FRESCO:
-//     da qui il nuovo id SKY SPORTS GOLF 2717740015 mentre il vecchio 3897711086
-//     e' morto). Cloudflare non raggiunge http://IP:8008: il Location viene
-//     convertito sugli host CDN (stesso path /sunshine, token valido: testato).
-//   - vavooResolveDual riscritta: catena candidati = [URL in cache che
-//     funziona, play3(catalogo), play3(vid7), play3(vid6), legacy full-id,
-//     legacy numerico] e OGNI candidato viene VALIDATO (playlist #EXTM3U)
-//     prima di essere accettato. Bug v14: il resolve full-id tornava un URL
-//     (anche morto) e quello VINCEVA, i numerici non venivano mai provati.
-//   - sky-sport-golf: vid7 2717740015 (nuova generazione catalogo). F1 e RSI
-//     La 1 si riprendono via play3 (2289038972 / 2290395046).
-//   - NTV: se il ponte e' in pausa ban ('too many channel switches', ban
-//     cumulativi sull'IP Hostless) si prova la catena DIRETTA dal worker: NTV
-//     resta NTV (stessa API, stessa fonte), cambia solo l'IP di uscita.
-//     Daddy resta via ponte, vavoo resta worker-direct.
-//   - Nessun cambio provider: un canale vavoo morto resta vavoo (503 pulito
-//     se la fonte non ha proprio il canale: SKY SPORT MAX rimosso dal
-//     catalogo vavoo, DAZN 1 solo id (6) morto).
-// ============================================================================
-// TVNOW-CF v14.23 - FIX AVVELENAMENTO PONTE + SCZ FUORI CATALOGO:
-//   - il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma il
-//     canale e' KO alla fonte (410 provider ended, 503 loro, ban NTV): prima
-//     contava come KO del ponte e 3 canali morti mettevano il pool in cooldown
-//     90s bloccando ANCHE i canali vivi. Ora: bridgeNote(base,true), niente
-//     retry a freddo inutile, cache negativa 30s (BRIDGE_SRCERR_MS)
-//   - SCOREZONE ha eliminato i canali italiani dal catalogo (test 19/12/2026:
-//     i 38 ID mappati sono spariti, playback 404; catalogo attuale = soli
-//     canali esteri). I canali scz con alternative valide sono passati a
-//     vavoo (worker-direct, zero banda ponte) o daddy (via ponte). Gli ID scz
-//     restano mappati per un eventuale ritorno della fonte.
-//   - sky-calcio-254 RIMOSSO (prov ntv fisso ma ntv mai mappato: config morta)
+// TVNOW-CF v1.0 - ZERO SCHERMATE DI CARICAMENTO + DELAY MINIMO (20/12/2026)
+//   RIPARTITURA DA CAPO: v1.0 = v18 con il motore playlist rifatto, SPORTS4U
+//   sistemato e il vecchio provider chiuso rimosso del tutto.
+//
+//   DIAGNOSI BLOCCHI (misurata sul campo, 20/12/2026):
+//     1) OGNI poll del player rifaceva la catena provider IN LINEA (cache
+//        valida solo <=1.2s): ponte daddy ~1.0-1.2s, CDN vavoo 2-6s (picchi
+//        21s), ponte s4u 14-15s MISURATI. Ogni singhiozzo = il player resta
+//        senza playlist decine di secondi = schermo di caricamento.
+//     2) Nessun refresh proattivo per daddy/ntv/s4u (solo vavoo lo aveva).
+//     3) I provider via ponte non avevano rilevamento di congelamento: una
+//        finestra morta veniva servita per sempre.
+//     4) SPORTS4U: il gate /api/gate/challenge risponde 403 'Not available
+//        from here' da ogni IP datacenter (egress Cloudflare compreso): la
+//        "catena diretta" v18 non e' praticabile. L'unico IP che supera il
+//        gate e' quello del ponte Hostless (verificato: ponte s4u OK).
+//   FIX v1.0:
+//     - MOTORE SWR UNIFICATO: un "pump" per canale attivo rinfresca la
+//       playlist in background ogni PL_CADENCE ms (passo di UNO spettatore
+//       vero, single-flight) e il poll del player serve SEMPRE dalla cache
+//       (istantaneo): mai piu' attese in linea. Grace per provider quando
+//       l'upstream e' lento (s4u 25s), oltre si rivalida in linea.
+//     - Rilevamento congelamento anche via ponte (impronta seq+ultimo
+//       segmento): finestra ferma oltre 4x target = cache invalidata.
+//     - DELAY GIU': EXT-X-START -1.2/-2s dal live edge (era -1.5/-3), warm
+//       predittivo +2 segmenti su vavoo (CDN sunshine lento).
+//     - SPORTS4U: ponte primario (unica via), pausa ban 90s (era 10 min: il
+//       ban flappa), playlist in plCache con finestra dedicata.
+//     - VECCHIO PROVIDER FHD: ELIMINATO ogni riferimento (fonte chiusa il
+//       20/12). Canali senza alternativa in NESSUN provider (DAZN 2/3/4/10/11,
+//       Zona DAZN, Zona Serie A, LA7d: verificati morti sulla fonte chiusa,
+//       assenti dal catalogo vavoo, id daddy sconosciuti) RIMOSSI;
+//       sky-sport-football rimappato su vavoo (id 1989309231, verificato vivo).
+//   BASE: v18.0 (live edge EXT-X-START negativo, segmenti in streaming,
+//   guardia lingua vavoo, resolve play3 catalogo, fallback fonte-morta,
+//   ponte Hostless per daddy/ntv/s4u, cron keepalive 5 min).
 // ============================================================================
 // TVNOW-CF v14.22 - DADDY SOLO PLAYER 2 + NTV VIA PONTE:
-//   - rimosso OGNI residuo hdm1 (fastpath wideiptv) e DamitV: i player
-//     1/3/7 (dembed) hanno Turnstile + edge morto, il player 5 (ksohls.ru)
-//     ha il dominio morto e il 4 (livelive24) e' 404: l'unica via e' il
-//     player 2 (cast -> reportswop _econfig -> CDN 7odxv0l067ka:8443).
-//     Il token ?s= della playlist e' legato all'IP che ha aperto l'embed:
-//     la via stabile e' il ponte Hostless a IP fisso (v. test 19/12/2026)
-//   - eliminato il fallback incrociato daddy->ntv: daddy e' daddy, un
-//     provider KO dà 503 pulito (niente sostituzioni)
-//   - NTV: se configurato NTV_BRIDGE la playlist arriva dal ponte (IP fisso,
-//     niente ban 'too many channel switches'); i segmenti restano diretti
-//     (chunk.tvnow247.today non richiede referer ne' IP fisso)
-//   - VAVOO: alla caduta playlist (token sunshine scaduto, 'Unavailable')
-//     si ri-risolve UNA volta a cache bypassata prima di arrendersi
+//   - il player 2 (cast -> reportswop _econfig -> CDN 7odxv0l067ka:8443) e'
+//     l'unica via daddy; il token ?s= e' legato all'IP che ha aperto l'embed:
+//     la via stabile e' il ponte Hostless a IP fisso
+//   - NTV: playlist dal ponte (niente ban 'too many channel switches'),
+//     segmenti DIRETTI su chunk.tvnow247.today (il token li autorizza)
 //   - S4U_BRIDGE / DADDY_BRIDGE / NTV_BRIDGE: piu' URL separati da virgola,
-//     cooldown 90s dopo 3 KO, retry a freddo, SWR 8s, ping keep-warm cron
+//     cooldown 90s dopo 3 KO, retry a freddo, SWR, ping keep-warm cron
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
 const subFree = n => SUB_BUDGET >= n;
@@ -175,7 +72,7 @@ export default { async fetch(req, env, ctx) {
     }
     if (req.method === 'HEAD') {
       if (path === '/seg') return new Response(null, { status: 200, headers: { 'content-type': 'video/mp2t', 'accept-ranges': 'bytes', ...CORS() }});
-      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/scz' || path === '/s4u')
+      if (path === '/live' || path === '/ntv' || path === '/vavoo' || path === '/daddy' || path === '/s4u')
         return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
       return new Response(null, { status: 200, headers: CORS() });
     }
@@ -184,11 +81,8 @@ export default { async fetch(req, env, ctx) {
         case '/ntv':   return await live(u, P, env, 'ntv');
         case '/vavoo': return await live(u, P, env, 'vavoo');
         case '/daddy': return await live(u, P, env, 'daddy');
-        case '/scz': return await live(u, P, env, 'scz');
-        case '/sz':  return await live(u, P, env, 'scz');  // v12.2: alias playlist repo /sz?ch=<nome>
         case '/s4u': return await live(u, P, env, 's4u');
         case '/s4ufeeds': return R(await s4uFeedsReport(u), 200, TXT());
-        case '/sczfeeds': return R(await sczFeedsReport(u), 200, TXT());  // v12.2: era citata in uso() ma mai cablata
         case '/m3u': return R(m3uGen(u, P), 200, { 'content-type':'application/x-mpegurl; charset=utf-8', ...CORS() });
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
@@ -243,32 +137,19 @@ const EXTRA_SEGS_MAX = 1;
 const BACKOFF_FAIL_MIN = 1;
 const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
-const SEG_TIMEOUT = 7000;   // v17.0: era 20s. Deadline del PRIMO BYTE (il
-// corpo poi scorre in streaming). Prima, con il buffer integrale, 20s
-// sembravano necessari; con lo streaming un pezzo appeso va tagliato presto:
-// refresh dell'URL e retry veloci, il player non aspetta mezzo minuto.
-const SEG_TIMEOUT_SCZ = 20000;  // v17.0: scz resta largo: primo byte osservato a 10-12s (pezzi 6-13MB)
-// v18.0: timeout primo byte PER PROVIDER. Il CDN sunshine di vavoo serve il
-// primo byte a volte oltre i 7s (osservato 8-12s): a 7s v17 lo tagliava ->
-// retry inutile -> 504 al player = freeze. vavoo 15s, scz 20s, altri 7s.
-const SEG_TIMEOUT_VAVOO = 15000;
-const segTimeoutFor = prov => prov==='scz'?SEG_TIMEOUT_SCZ:(prov==='vavoo'?SEG_TIMEOUT_VAVOO:SEG_TIMEOUT);
+const SEG_TIMEOUT = 7000;   // deadline del PRIMO BYTE (il corpo poi scorre in
+// streaming): un pezzo appeso va tagliato presto, refresh e retry veloci.
+const SEG_TIMEOUT_VAVOO = 15000;  // CDN sunshine vavoo: primo byte osservato 8-12s
+const segTimeoutFor = prov => prov==='vavoo'?SEG_TIMEOUT_VAVOO:SEG_TIMEOUT;
 const STREAM_SEGS_MIN = 2*1024*1024;  // v17.0: sotto i 2MB buffer+validazione+cache; sopra: STREAMING
 // v13.1: deadline per provider. s4u a freddo: feeds 18s + gate 22s + watch
 // 20s + playlist 12s > 22s del v13.0 (che uccideva la stanza a meta' con
 // 'The operation was aborted' - log del 14/12). Altri provider: 30s.
-const PROV_TIMEOUT_MS = 28000;    // v13.2: scz ha un budget suo (vedi sotto)
+const PROV_TIMEOUT_MS = 28000;    // budget per provider (s4u ha il suo, vedi sotto)
 const PROV_TIMEOUT_S4U = 65000;    // v13.1: solo s4u
 const LIVE_DEADLINE_MS = 30000;   // v10.46: era 30s. v13.1: 30s per tutti
 const LIVE_DEADLINE_S4U = 70000;   // v13.1: solo s4u
-// v13.2: scorezone e' il provider piu' lento (playback 6-13s + playlist fino a
-// 14s + retry token). A 28s la stanza moriva mentre la CDN rispondeva.
-const PROV_TIMEOUT_SCZ = 45000;    // v13.2: solo scz
-const LIVE_DEADLINE_SCZ = 50000;   // v13.2: solo scz
-const SEG_BUFFER_MAX = 24 * 1024 * 1024;  // v13.8: era 8 MB. I pezzi scz
-// pesano 10-13 MB: sopra 8 MB il worker li passava al player SENZA controllarli
-// e senza metterli in cache -> un pezzo tagliato arrivava al player
-// (fragParsingError, schermo nero) e ogni richiesta riscaricava 12 MB.
+const SEG_BUFFER_MAX = 24 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
 const STALE_FACTOR = 4;  // v10.46: era 6. Freeze detection piu' veloce, meno stalli
@@ -279,13 +160,17 @@ const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 // --- v16.0: FAST-ZAP + GUARDIA LINGUA VAVOO --------------------------------
-// v17.0: FAST-ZAP RIMOSSO. La playlist stantia (fino a 30s) veniva servita
-// subito per risparmiare il resolve, ma ogni secondo di playlist vecchia e'
-// un secondo di dietro dal live che il player si porta per tutto il
-// collegamento (e la finestra che avanza a balzi = fame = blocchi). Ora la
-// cache serve SOLO se appena riscritta (<=1.2s): cambio canale istantaneo
-// dal secondo accesso (single-flight upstream) e playlist sempre fresca.
-const PL_FRESH_SERVE_MS = 1200;
+// v1.0: MOTORE SWR UNIFICATO (fine schermate di caricamento). Il poll del
+// player NON aspetta MAI il provider in linea: serve SEMPRE la playlist in
+// cache (istantaneo) mentre un refresh in background (pump) tiene la cache
+// giovane al ritmo di UNO spettatore vero. Finestre per provider:
+//   PL_CADENCE: intervallo del pump (una fetch upstream ogni tanto)
+//   PL_FRESH:   eta' per servire senza toccare il pump (gia' in corsa)
+//   PL_GRACE:   eta' massima per servere comunque (il pump sta arrivando);
+//               oltre si rivalida in linea (cold start o guasto vero)
+const PL_CADENCE = { vavoo:2500, daddy:2500, ntv:2500, s4u:6000 };
+const PL_FRESH   = { vavoo:2500, daddy:2500, ntv:2500, s4u:6000 };
+const PL_GRACE   = { vavoo:9000, daddy:9000, ntv:9000, s4u:25000 };
 // v16: il resolve vavoo verifica AUDIO (descriptor ISO 639 nel PMT) e codec:
 // backend con audio sicuramente STRANIERO o H265 = respinto, si riparte con
 // un 302 play3 nuovo (altro backend). 'und' (nessun metadato) accettato.
@@ -309,14 +194,11 @@ function vavooBadKey(u) {
     return p.hostname+'|'+hash;
   } catch (e) { return String(u); }
 }
-const PLAYLIST_FRESH_MS = 1200;
-// v18.0: vavoo ha una finestra fresca PIU' AMPIA (4.5s): il suo CDN sunshine
-// impiega 2-6s a servire la playlist (mediana /live v17: 5.2s, picchi 21s).
-// Con il refresh proattivo in background (scheduleVavooRefresh, ogni 3.5s per
-// canale attivo) la cache resta giovane e il poll del player e' un hit
-// immediato. Il carico upstream NON cambia: una fetch per ciclo, identica a
-// uno spettatore vero, solo spostata fuori dal cammino critico del player.
-const VAVOO_PL_FRESH_MS = 4500;
+const PLAYLIST_FRESH_MS = 2500;  // v1.0: allineato alla cadence del pump (era 1.2s: ogni poll rifaceva la fetch)
+// v1.0: vavoo = cadence del pump (2.5s, era 4.5s con refresh 3.5s): il CDN
+// sunshine e' lento (2-6s, picchi 21s) ma il poll del player non se ne accorge
+// perche' e' sempre un hit di cache.
+const VAVOO_PL_FRESH_MS = 2500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
 const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s. Riprende piu' in fretta
@@ -342,7 +224,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v18.0';
+const VER = 'TVNOW-CF v1.0';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -369,22 +251,19 @@ function daddyNoteCastHost(u) {
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
 const PROV_CFG = {
-  scz:   { runwayBase: 0, runwayMin: 1, segsMin: 4, plFresh: 300,  plStale: 2000 },
   s4u:   { runwayBase: 0, runwayMin: 1, segsMin: 4, plFresh: 300,  plStale: 2000 },
   ntv:   { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
   vavoo: { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 },
   daddy: { runwayBase: 0, runwayMin: 1, segsMin: 3, plFresh: 300,  plStale: 2000 }
   // v18.0: segsMin 2->3 (daddy/ntv/vavoo): +50% runway per il player a costo
-  // ZERO di delay (EXT-X-START resta -2s dal live edge: la finestra dice solo
+  // ZERO di delay (EXT-X-START resta sul live edge: la finestra dice solo
   // quanto INDIETRO il player puo' restare, non dove parte). Con 2 segmenti
   // (~8-12s) ogni singhiozzo della catena = fame = schermo di caricamento.
 };
-// v12.0: whitelist dei nuovi provider scorezone (testscore.pxxl.pro = API+
-// CDN HLS di scorezonetv.cv) e sports4u (API + edge*.sports4u.st CDN)
+// v1.0: il vecchio provider chiuso e' uscito anche dalla whitelist
 const HOST_WHITELIST = [
   'cfbu247.sbs','tvnow247.today',
-  'testscore.pxxl.pro','scorezonetv.cv','scorezone.workers.dev',  // v12.0: provider scz (ScoreZone/CNCverse)
-  'sports4u.st',  // v12.0: provider s4u (API + edge3/edge5.sports4u.st via suffisso)
+  'sports4u.st',  // provider s4u (API + edge*.sports4u.st via suffisso)
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
   'huhu.to','oha.to','voltop.net',
   'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // v11.0: CDN sunshine Vavoo (qualsiasi sottodominio) + ping firma
@@ -422,101 +301,84 @@ function diagOk(u, env) {
 }
 
 // --- CANALI ----------------------------------------------------------------
-// v12.0: campi provider -> scz: ID ScoreZone FHD (o primario), sczb: ID ScoreZone
-// HD/secondario, s4u: channelId sports4u.st (gate PoW; basket e fallback Sky).
-// kz (kaizu) RIMOSSO: provider abbandonato.
-// ScoreZone: varianti FHD/HD sono canali CNCverse con ID diversi
-// (es. SKY SPORT 24 FHD a115fe814981b4169e20953a / HD 140dbd2160e3e93377d95491).
+// v1.0: ELIMINATO il vecchio provider FHD (fonte chiusa). Campi provider:
+// s4u (channelId sports4u.st, gate PoW; solo via ponte), ntv, vavoo (nome
+// catalogo + vv full-id + vid6/vid7 id play3 generazione), daddy (id player 2).
+// I canali che vivevano SOLO su quella fonte e non esistono in NESSUN altro
+// provider (test 20/12/2026: catalogo vavoo senza DAZN 2/3/4/10/11/Zona e
+// LA7d, vecchi id generazione (6) morti, DAZN tedesco scartato dalla guardia
+// lingua) sono STATI RIMOSSI: un canale che non puo' mai partire e' uno
+// schermo di caricamento eterno.
+// sky-sport-football: rimappato su vavoo id 1989309231 (catalogo Italy,
+// verificato VIVO con test play3 -> CDN sunshine, 20/12/2026).
 const CHANNELS = [
-  // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
-  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'vavoo', scz:'a115fe814981b4169e20953a', sczb:'140dbd2160e3e93377d95491', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
-  { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'vavoo', scz:'3318ccae17a433a1dfe66b4e', sczb:'f8d2a5ce7433ff6f81a14840', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
-  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'vavoo', scz:'ba3b43da1963bae183ba627e', sczb:'b9e0ba918fd2b112fe0e7d7c', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
-  // v18.0: prov s4u->daddy (sports4u banna l'IP del ponte: feeds 403; Tennis/Basket/Max
-  // hanno ID daddy vivi 26/26. s4u resta mappato come riserva + fallback diretto).
-  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'daddy', scz:'', sczb:'', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
-  { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'vavoo', scz:'de7f5d5344a3cc6285fc23b9', sczb:'3b9a9ff1e7a7431cafa206fc', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
-  { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'daddy', scz:'', sczb:'', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
-  // v13.4: prov era 'vavoo' (KO nel player); il repo usa ScoreZone FHD
-  // v14.8: prov scz -> s4u (passa dal ponte a IP fisso, come Tennis e Basket).
-  // L'ID ScoreZone 1a658b... resta mappato ma non si usa piu' (nessun fallback).
-  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'daddy', scz:'1a658b391e310ae94b33658c', sczb:'', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
-  // v14.1: prov scz come da lista canali (ScoreZone FHD/HD)
-  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'daddy', scz:'43ad75f705d5551721a7a403', sczb:'e7108e8ca3f5b88d4d22eec7', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
-  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'vavoo', scz:'e38f414d9a46b6fce2848106', sczb:'26edd30f6c5f72059401d5ba', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
-  // v15.0: golf vid7 = generazione attuale del catalogo (SKY SPORTS GOLF (7) 2717740015; il vecchio 3897711086 e' morto, vid6 729945219 resta riserva)
-  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', scz:'7ebc7fa415844deff8bfd073', sczb:'5bd79c8588df14e84cb60f8f', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'2717740015' },
-  { slug:'sky-sport-football', name:'Sky Sport Football', prov:'scz', scz:'d750104f30f99d092a2b1e72', sczb:'0c3d511ad365874625b698d9', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  // v13.5: s4u era 'SkySportMix.it' (inesistente) -> nessun feed. ID vero dalla guida.
-  // v13.7: SKY SPORT MIX e SKY SPORT LEGEND TOLTI (sports4u a intermittenza).
-  { slug:'dazn-1', name:'DAZN 1', prov:'daddy', scz:'9ac57fc51b661ed26bd33a88', sczb:'', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'' },  // v16: vid7 era l'id TEDESCO 2745635299 (audio eng): rimosso, resta l'italiano (6)
-  { slug:'dazn-2', name:'DAZN 2', prov:'scz', scz:'7df2c98d1ad804c50377c306', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-3', name:'DAZN 3', prov:'scz', scz:'4691b5819dce0b2c92fd53ee', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-4', name:'DAZN 4', prov:'scz', scz:'a4068c9c5d7eaaa383b48605', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-10', name:'DAZN 10', prov:'scz', scz:'35b17b07fe8ffc17d0af9c1d', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-11', name:'DAZN 11', prov:'scz', scz:'dca410120232e8fb52f454f9', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona', name:'DAZN Zona', prov:'scz', scz:'5db98a4c068a2cc60223cc9b', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'dazn-zona-serie-a', name:'Zona DAZN Serie A', prov:'scz', scz:'dfc66efa384282b363233bff', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  // v18.0: prov vavoo->daddy (eurosport 1/2: i backend vavoo sono in morte
-  // linguistica o flapping; daddy 878/879 vivi. vavoo resta mappato come riserva).
-  { slug:'eurosport-1', name:'Eurosport 1', prov:'daddy', scz:'acb5ccd5e0748d8302502d1c', sczb:'76308f4f5d7837a887b7c48c', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
-  // v14.2: prov scz come richiesto (prima ntv). ID dal catalogo ScoreZone 16/12/2026.
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'daddy', scz:'e22aa453a72488fe88052ee4', sczb:'b7b60feb24f24f0c2a47dcdb', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'', vid7:'2317684453' },  // v16: vid6 2287388097 era la generazione (6) TEDESCA: rimossa, resta l'italiana (7)
-  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
-  // v18.0: prov ntv->daddy (la fonte NTV dichiara 'channel temporarily unavailable'
-  // su questi id; gli ID daddy sono vivi 26/26. ntv resta mappato: se la fonte
-  // torna, ?p=ntv e il fallback inverso continuano a funzionare).
-  { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
-  // v14.23: sky-calcio-254 RIMOSSO (prov ntv fisso ma ntv non mappato dal repo
-  // d'origine: canale irraggiungibile su qualunque provider, 503 'non mappato').
-  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
-  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
-  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
-  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
-  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
-  { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
-  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
-  { slug:'sky-crime', name:'Sky Crime', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-serie', name:'Sky Serie', prov:'daddy', scz:'', sczb:'', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
-  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-1', name:'RAI 1', prov:'vavoo', scz:'864b1c63f30545be5dff7405', sczb:'1fe366e7b89dac481d043a3f', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-2', name:'RAI 2', prov:'vavoo', q:'&sq=hd', scz:'fd70df49b530433765b5e3b6', sczb:'8be64746b46324e120158568', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-3', name:'RAI 3', prov:'vavoo', scz:'9539227a02933dde6778d1c9', sczb:'d58c3c5627177f83d752a93a', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-4', name:'RAI 4', prov:'vavoo', scz:'46f5932eb02426e855af12e7', sczb:'ba162e85af067d841b8fa450', s4u:'', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2179822223' },
-  { slug:'rai-5', name:'RAI 5', prov:'vavoo', scz:'dd8cbc709f844b712e8abe5', sczb:'f863250daa9cd80164aa8ded', s4u:'', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3163380543' },
-  { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', scz:'6999867a861a43492f72b71a', sczb:'', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
-  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', scz:'466333ca458b1ec479ac5583', sczb:'6eb3a4a8a7a94336c4f4328b', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2239645272' },
-  { slug:'la7', name:'LA7', prov:'vavoo', scz:'e020e2f08cf3a34a37901816', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
-  { slug:'la7d', name:'LA7d', prov:'scz', scz:'0410a4404c91077ee4d1b7cb', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'881846038948178d71a68', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'italia-1', name:'Italia 1', prov:'vavoo', scz:'c58b846332de1c06a1b73659', sczb:'fca0fae117ad7103e450dc23', s4u:'', ntv:'', vavoo:'italia 1', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'663536394', vid7:'' },
-  { slug:'canale-5', name:'Canale 5', prov:'vavoo', scz:'a0c6e4c02d1326739d2e64a6', sczb:'29f4369bcd3c73088b9b38b8', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', scz:'6909bf205cbb41e6cb89b287', sczb:'', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rete-4', name:'Rete 4', prov:'vavoo', scz:'c8488a21837685c5e150e411', sczb:'f8deed36b03d19f4e5bbd43f', s4u:'', ntv:'', vavoo:'rete 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2235732004' },
-  { slug:'mediaset-extra', name:'Mediaset Extra', prov:'vavoo', scz:'654b8608aa04191857e1761b', sczb:'', s4u:'', ntv:'', vavoo:'mediaset extra', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3752182478' },
-  { slug:'tv8', name:'TV8', prov:'vavoo', scz:'dabf7787f2b05496c19ae7b9', sczb:'', s4u:'', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2706291008' },
-  { slug:'nove', name:'NOVE', prov:'vavoo', scz:'dd607911cfb6509c7810deb4', sczb:'50e89c4a53eec19e80855896', s4u:'', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'' },
-  { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', scz:'6f0ed3328dc4b46cbee80551', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
-  { slug:'rsi-la-2', name:'RSI La 2', prov:'vavoo', scz:'10335f4c78cbddf6524a9970', sczb:'', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
-  { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'sport italia', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2881739927' },
-  { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', scz:'', sczb:'', s4u:'', ntv:'', vavoo:'super tennis', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'3009377513', vid7:'558282118' },
-  { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'vavoo', scz:'d4332ae9040e7ffff36ce364', sczb:'', s4u:'', ntv:'', vavoo:'pesca e caccia', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3124512993' }
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'vavoo', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'vavoo', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
+  { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'vavoo', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
+  // v18.0: prov s4u->daddy (sports4u va SOLO via ponte, v1.0; Tennis/Basket/Max
+  // hanno ID daddy vivi. s4u resta mappato come riserva via ponte).
+  { slug:'sky-sport-tennis', name:'Sky Sport Tennis', prov:'daddy', s4u:'SkySportTennis.it', ntv:'576', vavoo:'sky sport tennis', vv:'78546677680f40b76841', daddy:'576', dl:'SkySportTennisIT', tvnow:'', vid6:'2100771782', vid7:'78546677' },
+  { slug:'sky-sport-arena', name:'Sky Sport Arena', prov:'vavoo', s4u:'SkySportArena.it', ntv:'462', vavoo:'sky sport arena', vv:'25559607139e6fd9b93dd6', daddy:'462', dl:'SkySportArenaIT', tvnow:'', vid6:'3007400791', vid7:'2555960713' },
+  { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'daddy', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
+  { slug:'sky-sport-max', name:'Sky Sport Max', prov:'daddy', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
+  { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'daddy', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
+  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'vavoo', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
+  { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'2717740015' },
+  // v1.0: ora via vavoo (era sul provider defunto); il catalogo vavoo Italy
+  // ha il canale (LIVE DURING EVENTS ONLY), testato vivo.
+  { slug:'sky-sport-football', name:'Sky Sport Football', prov:'vavoo', s4u:'', ntv:'', vavoo:'sky sport football', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'1989309231' },
+  // v1.0: RIMOSSI dazn-2/3/4/10/11, dazn-zona, dazn-zona-serie-a, la7d
+  // (vivevano solo sul provider defunto: nessuna alternativa in nessun provider).
+  { slug:'dazn-1', name:'DAZN 1', prov:'daddy', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'' },
+  { slug:'eurosport-1', name:'Eurosport 1', prov:'daddy', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'daddy', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'', vid7:'2317684453' },
+  { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'daddy', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
+  { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'daddy', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'daddy', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'daddy', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'vavoo', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
+  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'vavoo', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
+  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'vavoo', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
+  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'vavoo', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
+  { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'daddy', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
+  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'daddy', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'vavoo', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
+  { slug:'sky-crime', name:'Sky Crime', prov:'daddy', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-serie', name:'Sky Serie', prov:'daddy', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
+  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-1', name:'RAI 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-2', name:'RAI 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-3', name:'RAI 3', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2179822223' },
+  { slug:'rai-5', name:'RAI 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3163380543' },
+  { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
+  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2239645272' },
+  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
+  { slug:'italia-1', name:'Italia 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'italia 1', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'663536394', vid7:'' },
+  { slug:'canale-5', name:'Canale 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rete-4', name:'Rete 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rete 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2235732004' },
+  { slug:'mediaset-extra', name:'Mediaset Extra', prov:'vavoo', s4u:'', ntv:'', vavoo:'mediaset extra', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3752182478' },
+  { slug:'tv8', name:'TV8', prov:'vavoo', s4u:'', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2706291008' },
+  { slug:'nove', name:'NOVE', prov:'vavoo', s4u:'', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'' },
+  { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
+  { slug:'rsi-la-2', name:'RSI La 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
+  { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', s4u:'', ntv:'', vavoo:'sport italia', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2881739927' },
+  { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', s4u:'', ntv:'', vavoo:'super tennis', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'3009377513', vid7:'558282118' },
+  { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'vavoo', s4u:'', ntv:'', vavoo:'pesca e caccia', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3124512993' }
 ];
 const ALIASES = {
-  'dazn':'dazn-1','dazn-zona-mia':'dazn-zona','dazn-tre':'dazn-3','dazn-due':'dazn-2','zona-dazn':'dazn-zona','serie-a':'sky-sport-serie-a',
-  'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253',  // v14.23: alias sky-calcio-4 rimosso con il canale
+  'dazn':'dazn-1','serie-a':'sky-sport-serie-a',
+  'sky-calcio-1':'sky-calcio-251','sky-calcio-2':'sky-calcio-252','sky-calcio-3':'sky-calcio-253',
   'sky-sport-24-ntv':'sky-sport-24','sky-sport-uno-italy':'sky-sport-uno',
-  // v13: rimosso alias 'rai-4'->'rai-3': oscurava il canale rai-4 REALE
-  // (slug esistente con proprio ID scz 46f5932e...): /live?ch=rai-4 apriva RAI 3.
   'italia1':'italia-1','canale5':'canale-5','la-7':'la7','rai4k':'rai-4k',
   'sky-atlantic-italy':'sky-atlantic','sky-arte-italy':'sky-arte','sportitalia-plus':'sportitalia',
-  'sky-sport-nba':'sky-sport-basket', 'zona-dazn-serie-a':'dazn-zona-serie-a',
-  'dazn-zona-dazn-serie-a':'dazn-zona-serie-a', 'sky-caccia':'caccia-e-pesca'
+  'sky-sport-nba':'sky-sport-basket', 'sky-caccia':'caccia-e-pesca'
+  // v1.0: alias dei canali rimossi (dazn-2/3, zona, la7d) eliminati con i canali
 };
 
 // --- UTILITIES -------------------------------------------------------------
@@ -533,10 +395,10 @@ function findCh(q) {
   return BY_KEY.get(k) || null;
 }
 function elencoCanali() {
-  const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>   [s]=scz [4]=s4u [n]=ntv [v]=vavoo [d]=daddy',
-    '  scz: ?sq=fhd|hd forza variante    s4u: ?sf=N feed specifico'];
+  const L = ['CANALI ('+CHANNELS.length+') - /live?ch=<slug>   [4]=s4u [n]=ntv [v]=vavoo [d]=daddy',
+    '  s4u: ?sf=N feed specifico'];
   for (const c of CHANNELS) {
-    const flags=(c.scz||c.sczb?'s':'-')+(c.s4u?'4':'-')+(c.ntv?'n':'-')+((c.vv||c.vavoo||c.vid6||c.vid7)?'v':'-')+(c.daddy?'d':'-');
+    const flags=(c.s4u?'4':'-')+(c.ntv?'n':'-')+((c.vv||c.vavoo||c.vid6||c.vid7)?'v':'-')+(c.daddy?'d':'-');
     L.push('  '+c.slug.padEnd(22)+'['+flags+'] '+c.name);
   }
   return L.join('\n'); }
@@ -649,12 +511,12 @@ function adaptReport(u) {
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
-    const keys = pv?[adaptKey(slug,pv)]:['scz','s4u','ntv','vavoo','daddy'].map(p=>adaptKey(slug,p));
+    const keys = pv?[adaptKey(slug,pv)]:['s4u','ntv','vavoo','daddy'].map(p=>adaptKey(slug,p));
     for (const k of keys) { const a=chAdapt.get(k); if (a) { a.extraSegs=0; a.lastBad=0; a.retries=0; a.fails=0; a.segLat=0; a.latN=0; } }
     L.push('reset: '+keys.join(', '));
     return L.join('\n');
   }
-  const keys = q ? ['scz','s4u','ntv','vavoo','daddy'].map(p=>adaptKey(findCh(q)?findCh(q).slug:q,p))
+  const keys = q ? ['s4u','ntv','vavoo','daddy'].map(p=>adaptKey(findCh(q)?findCh(q).slug:q,p))
                  : Array.from(chAdapt.keys()).sort();
   if (!keys.length) return L.concat(['nessuna misura: guarda un canale, poi /adapt']).join('\n');
   for (const k of keys) {
@@ -678,11 +540,18 @@ const byteSamples=new Map(), freezeSamples=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
 let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
   hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
-  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, freshServe:0, langFlip:0, srcFallback:0 };
+  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, freshServe:0, langFlip:0, srcFallback:0,
+  swrServe:0, bgRefresh:0, bridgeLoop:0 };  // v1.0: contatori motore SWR
 const cbHardBlock=new Map(), cbHardTrips=new Map();
 const cbPermBlock=new Map(), cbPermTrips=new Map();
 const skipUntil=new Map();
 const gracefulRetriedMap=new Map();
+// v1.0: impronta (seq+ultimo segmento) delle playlist servite dal ponte, per
+// il rilevamento di finestre congelate (i provider via ponte non passano da
+// checkFreshOrThrow). Chiave: prov|slug.
+const bridgeFp=new Map();
+// v1.0: pump SWR per canale attivo (chiave slug|prov|sf). Vedi swrPump*.
+const SWR_PUMP=new Map();
 const provScore=new Map();
 const PROV_SCORE_TTL = 30*60*1000;
 const noteProv = (slug,prov,ok) => { if (slug&&prov) provScore.set(slug+'|'+prov,{ok:!!ok,t:Date.now()}); };
@@ -898,6 +767,9 @@ function cleanupStaleState(force) {
     });
     for (let i=0;i<ks.length-MAX_PLFETCH;i++) plFetchCache.delete(ks[i]);
   }
+  // v1.0: pulizia mappe del motore SWR
+  for (const [k,e] of bridgeFp) if (now-e.since>10*60*1000) bridgeFp.delete(k);
+  for (const [k,st] of SWR_PUMP) { if (!st.running && now-(st.lastServe||0)>60000) SWR_PUMP.delete(k); }
   decayAdapt();
 }
 function getPlState(key) { let st=plState.get(key);
@@ -956,7 +828,7 @@ const plCacheSet = (ck,txt) => { if (ck) plCache.set(ck,{txt,t:Date.now()}); };
 
 // v13.4: giudica il CONTENUTO, non solo il numero di sequenza.
 // fingerprint = seq + URL dell'ultimo segmento. Se la fonte ruota i segmenti
-// senza cambiare MEDIA-SEQUENCE (visto su scz) NON e' un freeze.
+// senza cambiare MEDIA-SEQUENCE NON e' un freeze.
 // Una playlist arrivata dal fallback 'prevTxt' (fetch fallita) non fa scattare
 // il freeze: non e' una prova che la fonte sia ferma.
 function checkFreshOrThrow(key,upSeq,upTarget,prov,slug,lastSeg,stale) {
@@ -1157,8 +1029,8 @@ async function fetchPlaylistSmart(url,headers,timeoutMs) {
 }
 function fetchUpstreamPl(key,url,headers,timeoutMs) {
   const now=Date.now();
-  // v18.0: finestra fresca per chiave: vavoo 4.5s (CDN lento + refresh bg),
-  // gli altri 1.2s (freschezza assoluta v17).
+  // v1.0: finestra fresca per chiave allineata alla cadence del pump (2.5s):
+  // il pump e' l'unico che fetcha, il poll del player e' sempre un hit.
   const FRESHWIN=/^vavoo/.test(key)?VAVOO_PL_FRESH_MS:PLAYLIST_FRESH_MS;
   const e=plFetchCache.get(key);
   if (e&&e.txt&&now-e.t<FRESHWIN) return Promise.resolve(e.txt);
@@ -1321,11 +1193,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
   // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
   if (published.length && prov!=='s4u') {
-    // v14.1: per scz si preparano SOLO gli ultimi 2 pezzi pubblicati (quelli che
-    // il player chiede per partire: sta 2 pezzi dietro il live). Prima si
-    // scaricavano in parallelo anche i 2 pezzi vecchi da 4-13 MB: il primo
-    // pezzo utile arrivava piu' tardi.
-    const toWarm = (prov==='scz' && published.length>2) ? published.slice(-2) : published;
+    // v1.0: si preparano i pezzi pubblicati (quelli che il player chiede per
+    // partire) e, per vavoo, anche i 2 SUCCESSIVI previsti: il suo CDN
+    // sunshine impiega 8-12s sul primo byte, il warm anticipa il bordo.
+    const toWarm = published;
     const first=toWarm[0];
     const rest=toWarm.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
@@ -1339,8 +1210,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     }
     try {
       // v13.7: il worker PREVEDE i segmenti successivi e li mette in cache
-      // prima che il player li chieda (scz: +1, +2, +3 = ~30s di vantaggio).
-      const chainN = prov==='scz' ? 0 : 1;   // v14.1: URL scz a token casuale, la previsione non puo' funzionare
+      // prima che il player li chieda. v1.0: vavoo +2 (CDN sunshine lento:
+      // il pezzo dopo deve essere GIA' in cache quando il player arriva al
+      // bordo), gli altri +1.
+      const chainN = prov==='vavoo' ? 2 : 1;
       let cur = published[published.length-1].url;
       for (let k=0;k<chainN;k++) {
         const nx=predictNextSeg(cur,baseUrl);
@@ -1365,9 +1238,11 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
       bg(() => warmSeg(absSegUrl(last.url,baseUrl),wctx,true));
     } catch (e) {}
   }
-  // v13.2: la playlist s4u contiene /p/<ticket>/... (ttl 150s). In plCache
-  // restava buona 500s -> il player riceveva segmenti 404. Non la cache-iamo.
-  if (prov!=='s4u') plCacheSet(ck,out);
+  // v1.0: s4u in plCache ANCHE (era escluso): il serve e' governato dalle
+  // finestre SWR del provider (s4u: fresco 6s, grazia 25s) e i ticket vivono
+  // 150s, molto oltre la grazia. Se un biglietto muore, /seg lo rinnova
+  // in-request e l'invalidazione su 404 segmento resta attiva.
+  plCacheSet(ck,out);
   if (ctx&&ctx.winKey) lastWin.set(ctx.winKey,{prov,t:Date.now()});
   return R(out,200,HLS_NO_CACHE());
 }
@@ -1405,8 +1280,8 @@ function heartbeat() {
   const now = Date.now();
   if (now-lastHeartbeat<HEARTBEAT_MS) return;
   lastHeartbeat=now;
-  // v14.1: niente warmNext qui: la raffica ntv/daddy/vavoo in background
-  // rallentava l'avvio dei canali scz nella stessa invocazione.
+  // v14.1: niente warmNext qui: la raffica in background rallentava l'avvio
+  // dei canali nella stessa invocazione.
 }
 const WARM_BATCH=2;
 let warmCursor=0, lastWarm=0;
@@ -1705,161 +1580,6 @@ function getNavHeaders(referer,uaKey) {
     'Upgrade-Insecure-Requests':'1'
   }; }
 
-// --- PROVIDER SCOREZONE "scz" (v12.0) --------------------------------------
-// ScoreZone TV (scorezonetv.cv) - feed CNCverse via https://testscore.pxxl.pro.
-// Verificato in diretta il 13/12/2026:
-//   1. POST /api/tv/channels/<id>/playback (Origin/Referer scorezonetv.cv)
-//      -> {"url":"https://testscore.pxxl.pro/hls/<token>/index.m3u8","expiresAt":ms}
-//      Token ~7-10 minuti. Cache fino a expiresAt-60s.
-//   2. La playlist HLS ha segmenti con path assoluti /hls/<tok>/media.ts:
-//      RICHIEDONO Origin: https://scorezonetv.cv + Referer https://scorezonetv.cv/
-//      (senza header -> 403). Il proxy /seg li aggiunge via ?ref= + ?o=.
-//   3. Ogni canale IT: ha varianti FHD e HD come ID separati (campi scz/sczb).
-//      Selezione ?sq=fhd|hd, rotazione automatica scz->sczb su errore.
-//   4. Rate limit upstream transitorio (burst di POST playback -> 403):
-//      retry interno 2 volte con pausa 800ms, poi rotazione variante.
-const SCZ_API = 'https://testscore.pxxl.pro';
-const SCZ_REF = 'https://scorezonetv.cv/';
-const SCZ_ORIGIN = 'https://scorezonetv.cv';
-const SCZ_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const SCZ_NO_CF = { cacheTtl: 0, cacheEverything: false };
-const SCZ_MAX_RETRY = 2;               // v13.3: era 3. Il player aspetta: max ~2 tentativi
-const sczPlCache = new Map();            // channelId -> {url, exp}
-const sczRefreshBusy = new Set();        // v13.2: rinnovo token in corso
-const sczStat = { playback: 0, ok: 0, fail: 0, rotate: 0, retry: 0 };
-// v18.0: ScoreZone ha chiuso l'API dei canali (403 'Site access required' da
-// ogni IP, test 20/12/2026: il servizio ora e' livescore su un altro worker).
-// Finche' l'API risponde cosi': niente retry inutili, fail immediato e onesto.
-let sczDeadUntil = 0;
-const SCZ_DEAD_TTL = 10 * 60 * 1000;
-// v14.1: cache del token playback CONDIVISA tra isolate (Cache API, stesso
-// datacenter). Il cron keepalive e le altre richieste la riempiono: un isolate
-// nuovo trova il token pronto e non rifa' il POST playback.
-const SCZ_TOK_KEY = 'https://scz-token.internal/tok/';
-async function sczTokRead(id) {
-  try {
-    if (typeof caches === 'undefined' || !caches.default) return null;
-    const r = await caches.default.match(new Request(SCZ_TOK_KEY + id));
-    if (!r) return null;
-    const j = await r.json().catch(() => null);
-    return (j && j.url && j.exp - 60000 > Date.now()) ? { url: j.url, exp: j.exp } : null;
-  } catch (e) { return null; }
-}
-async function sczTokWrite(id, ent) {
-  try {
-    if (typeof caches === 'undefined' || !caches.default) return;
-    const ttl = Math.max(60, Math.floor((ent.exp - Date.now() - 60000) / 1000));
-    await caches.default.put(new Request(SCZ_TOK_KEY + id), new Response(JSON.stringify(ent), {
-      headers: { 'content-type': 'application/json', 'cache-control': 'max-age=' + ttl } }));
-  } catch (e) {}
-}
-function sczHeaders(extra) { return Object.assign({
-  'User-Agent': SCZ_UA, 'Accept': 'application/json',
-  'Referer': SCZ_REF, 'Origin': SCZ_ORIGIN }, extra || {}); }
-function sczInvalidate(id) {
-  sczPlCache.delete(id);
-  try { if (typeof caches !== 'undefined' && caches.default) caches.default.delete(new Request(SCZ_TOK_KEY + id)); } catch (e) {}
-}
-// POST playback con cache + retry sui 403/429 (rate limit transitorio)
-// v13.2: RINNOVO IN ANTICIPO del token playback (nessuna attesa del player).
-// Quando al token restano meno di 2 minuti, si chiede quello nuovo in
-// background e si sostituisce in cache: il player non vede mai la scadenza.
-async function sczRefreshBg(id) {
-  if (sczRefreshBusy.has(id)) return;
-  sczRefreshBusy.add(id);
-  try {
-    bg(async () => {
-      try {
-        const r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
-          { method: 'POST', headers: sczHeaders(), cf: SCZ_NO_CF }, 9000);
-        if (!r.ok) return;
-        const j = await r.json().catch(() => null);
-        if (!j || !j.url) return;
-        const exp = (j.expiresAt && j.expiresAt > Date.now() + 60000) ? j.expiresAt : Date.now() + 5 * 60 * 1000;
-        const ent = { url: j.url, exp };
-        sczPlCache.set(id, ent);
-        sczTokWrite(id, ent);
-        log('scz ' + id.slice(0, 8) + ' token rinnovato in anticipo');
-      } catch (e) {} finally { sczRefreshBusy.delete(id); }
-    });
-  } catch (e) { sczRefreshBusy.delete(id); }
-}
-async function sczPlayback(id) {
-  const now = Date.now();
-  const e = sczPlCache.get(id);
-  if (e && e.exp - 60000 > now) {
-    if (e.exp - now < 120000) sczRefreshBg(id);   // v13.2: scade tra poco
-    return e;
-  }
-  // v14.1: token condiviso tra isolate (lasciato dal cron o da un'altra richiesta)
-  const ce = await sczTokRead(id);
-  if (ce) {
-    sczPlCache.set(id, ce);
-    if (ce.exp - Date.now() < 120000) sczRefreshBg(id);
-    return ce;
-  }
-  for (let i = 0; i < SCZ_MAX_RETRY; i++) {
-    if (i) { sczStat.retry++; await new Promise(r => setTimeout(r, 700 + 400 * i)); }  // v12.2: backoff 700/1100/1500
-    let r;
-    try {
-      r = await fetchT(SCZ_API + '/api/tv/channels/' + encodeURIComponent(id) + '/playback',
-        { method: 'POST', headers: sczHeaders(), cf: SCZ_NO_CF }, 9000);
-    } catch (err) { sczStat.fail++; throw new Error('scz playback fetch: ' + (err && err.message)); }
-    if (r.ok) {
-      const j = await r.json().catch(() => null);
-      const url = j && j.url;
-      if (!url) { sczStat.fail++; throw new Error('scz playback senza url'); }
-      const exp = (j.expiresAt && j.expiresAt > now + 60000) ? j.expiresAt : now + 5 * 60 * 1000;
-      const ent = { url, exp };
-      sczPlCache.set(id, ent);
-      await sczTokWrite(id, ent);   // v14.1: condiviso con gli altri isolate
-      sczStat.playback++;
-      return ent;
-    }
-    if (r.status === 403) {
-      // v18.0: 'Site access required' = l'API dei canali non esiste piu'
-      // (provider chiuso). Non e' un rate limit: NON si riprova, si memoizza
-      // la morte per 10 minuti e si fallisce subito.
-      const tb = await r.text().catch(() => '');
-      if (/site access required/i.test(tb)) {
-        sczDeadUntil = Date.now() + SCZ_DEAD_TTL;
-        sczStat.fail++;
-        throw new Error('scz Site access required (fonte morta)');
-      }
-    }
-    if (r.status === 403 || r.status === 429 || r.status === 502 || r.status === 503) {
-      sczStat.retry++;
-      continue;  // rate limit transitorio: riprova
-    }
-    sczStat.fail++;
-    throw new Error('scz playback HTTP ' + r.status);
-  }
-  sczStat.fail++;
-  throw new Error('scz playback rate-limitato');
-}
-function sczSelFrom(u) {
-  const sp = (u && u.searchParams) || new URLSearchParams();
-  return { q: (sp.get('sq') || '').toLowerCase() };  // fhd (default) | hd
-}
-// /sczfeeds?ch=<slug> : report diagnostico varianti ScoreZone del canale
-async function sczFeedsReport(u) {
-  const q = u.searchParams.get('ch') || u.searchParams.get('c') || '';
-  const c = findCh(q);
-  if (!c) return 'canale non mappato\n\n' + elencoCanali();
-  if (!c.scz && !c.sczb) return 'canale senza mappatura scorezone: ' + c.name;
-  const L = ['VARIANTI SCOREZONE ' + c.name,
-    '  primario (FHD): ' + (c.scz || '-'), '  secondario (HD) : ' + (c.sczb || '-'), '',
-    'manifest: /scz?ch=' + c.slug + '   (?sq=fhd|hd per forzare la variante)',
-    'stat: playback=' + sczStat.playback + ' ok=' + sczStat.ok + ' fail=' + sczStat.fail +
-      ' retry=' + sczStat.retry + ' rotate=' + sczStat.rotate];
-  for (const id of [c.scz, c.sczb]) {
-    if (!id) continue;
-    const e = sczPlCache.get(id);
-    L.push('  cache ' + id.slice(0, 12) + '..: ' + (e ? 'url fino a ' + Math.max(0, Math.round((e.exp - Date.now()) / 1000)) + 's' : 'nessuna (prossima richiesta: POST playback)'));
-  }
-  return L.join('\n');
-}
-
 // --- PROVIDER SPORTS4U "s4u" (v12.0, BASKET) -------------------------------
 // sports4u.st: guida verificata (https://sports4u.st/guide) + streaming con
 // gate proof-of-work. Verificato END-TO-END il 13/12/2026 con HTTP 200 su
@@ -1889,11 +1609,16 @@ const S4U_BASE = 'https://sports4u.st';
 // Esempio: 'https://tuo-sito.epizy.com/ponte-s4u.php' oppure 'https://tuo-ponte.deno.dev/'.
 // Vuoto = nessun ponte (comportamento v14.6).
 const S4U_BRIDGE = 'https://channels-bridge.hostless.app/';
-// v18.0: sports4u ha bannato l'IP del ponte (feed API 403, 20/12/2026).
-// Quando succede il worker salta il ponte per questo intervallo e usa la
-// catena DIRETTA (gate+watch+playlist+/seg con biglietti propri per IP).
+// v1.0: SPORTS4U VA SOLO VIA PONTE. Test 20/12/2026: il gate
+// /api/gate/challenge risponde 403 'Not available from here' da ogni IP
+// datacenter (l'egress Cloudflare del worker incluso): la catena DIRETTA non
+// e' praticabile dal worker. L'IP del ponte Hostless supera il gate (testato:
+// playlist s4u dal ponte OK). La catena diretta resta solo come ultima
+// spiaggia per canali senza alternative. Se sports4u banna l'IP del ponte
+// ('feed Sports4U HTTP 403') il memo dura 90s (era 10 min: il ban flappa,
+// oggi il ponte funziona) e il canale passa subito all'alternativa.
 let s4uBridgeDeadUntil = 0;
-const S4U_BRIDGE_DEAD_TTL = 10 * 60 * 1000;
+const S4U_BRIDGE_DEAD_TTL = 90 * 1000;
 const S4U_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const S4U_NO_CF = { cacheTtl: 0, cacheEverything: false };
 // v14.9: il ponte si puo' cambiare da Cloudflare senza toccare il codice.
@@ -1916,11 +1641,11 @@ const BRIDGE_KO_MAX=3;
 const BRIDGE_COOLDOWN_MS=90*1000;
 const BRIDGE_FASTFAIL_MS=6000;   // fallito sotto i 6s = wake/crash: vale un retry
 const BRIDGE_RETRY_MS=1200;
-// v17.0: il serve-stale del ponte (8s di playlist IDENTICHE) era delay +
-// fame al player (la finestra avanzava a balzi ogni 8s). Ora la cache serve
-// solo se <=1.2s e oltre si rivalida in linea (single-flight). s4u conserva
-// un passo di 6s: e' il provider fragile anti-burst, non si martella.
-const BRIDGE_FRESH_MS=1200;
+// v1.0: la cache del ponte serve se <=2s (allineata alla cadence del pump
+// 2.5s: una fetch per ciclo, passo da spettatore vero). s4u conserva un
+// passo di 6s: e' il provider fragile anti-burst e il suo ponte e' lento
+// (14-15s per playlist, misurati): il pump lo chiama senza fretta.
+const BRIDGE_FRESH_MS=2000;
 const BRIDGE_S4U_FRESH_MS=6000;
 const BRIDGE_GRACE_MS=45000;    // v17.0: ponte KO -> ultima playlist buona (segmenti ancora vivi)
 // v14.23: il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma
@@ -2063,10 +1788,10 @@ function bridgeTrimPl(txt, keepN) {
       const n=parseInt(head[seqI].split(':')[1],10);
       if (Number.isFinite(n)) head[seqI]='#EXT-X-MEDIA-SEQUENCE:'+(n+dropped);
     }
-    // START negativo = live edge (target/2, tra 1.5 e 3s dalla fine)
+    // START negativo = live edge (v1.0: target/3, tra 1.2 e 2s dalla fine)
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=Math.round(Math.min(3,Math.max(1.5,target/2))*10)/10;
+    const off=Math.round(Math.min(2,Math.max(1.2,target/3))*10)/10;
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -2827,7 +2552,6 @@ function vlangReport() {
 // 'upstream 503' e' un blip per una CDN e la morte per un'altra):
 //   NTV   'channel temporarily unavailable' (fonte), playlist upstream 5xx
 //         (token/proxy morto), 'temporarily banned'/'coda switch' (IP ponte)
-//   SCZ   'Site access required' (API chiusa), 'rate-limitato' (dopo retry)
 //   VAVOO 'nessun backend italiano' (guardia lingua)
 //   DADDY 'player 2 daddy non trovato' (canale rimosso), 'playlist KO dopo'
 //   S4U   'nessun feed'/'nessuna base ha servito' (fonte spenta per quell'ID)
@@ -2839,7 +2563,6 @@ const SRC_DEAD_TTL = 5 * 60 * 1000;
 const srcDeadMap = new Map();      // slug|prov -> until
 const SRC_DEAD_PATTERNS = {
   ntv:   /channel temporarily unavailable|upstream 5\d\d|ntv api 5\d\d|temporarily banned|coda switch|pausa ban/i,
-  scz:   /site access required|rate-limitato|scz playback HTTP 40[013]/i,
   vavoo: /nessun backend italiano/i,
   daddy: /player 2 daddy non trovato|playlist KO dopo/i,
   s4u:   /nessun feed|nessuna base ha servito|feed Sports4U HTTP 403|ponte s4u ERRORE/i
@@ -2868,27 +2591,46 @@ function srcDeadReport() {
   return out.join(', ');
 }
 
-// v18.0: REFRESH PROATTIVO playlist vavoo in background. Il CDN sunshine
-// impiega 2-6s (picchi 21s) a servire la playlist: se il player aspetta in
-// linea ad ogni poll, con finestra a 3 segmenti muore di fame. Qui, dopo ogni
-// serve, si lancia in background un refresh ogni 3.5s per canale attivo: la
-// cache resta giovane (<=4.5s), il poll del player e' un hit immediato e il
-// carico upstream resta quello di uno spettatore vero (una fetch per ciclo).
-const vavooBgAt = new Map();   // slug -> ultimo refresh bg
-function scheduleVavooRefresh(c, url) {
+// v1.0: MOTORE SWR — pump di refresh playlist in background, UNO per canale
+// attivo (chiave slug|prov|sf). Ogni PL_CADENCE ms chiama la funzione
+// provider dentro bg() (waitUntil): la fetch upstream e' quella di UNO
+// spettatore vero (single-flight a monte), mentre il poll del player resta
+// un hit di cache istantaneo. Il pump e' UN UNICO loop dentro UNA sola
+// promise waitUntil (registrare setTimeout a catena dopo il settle di ogni
+// promise uccide il loop con l'invocation: il loop qui resta vivo per
+// tutta la vita dell'evento). Il pump si spegne dopo 15s senza poll (canale
+// cambiato); se l'invocation muore prima (isolate reaped) il guard-rail
+// lastTick>3*cadence al poll successivo lo fa ripartire pulito.
+// swrPoll() viene chiamato a OGNI serve del poll: e' un no-op se il pump
+// e' gia' in corsa.
+function swrPoll(spec) {
   try {
+    if (!spec || !spec.run) return;
     const now=Date.now();
-    const last=vavooBgAt.get(c.slug)||0;
-    if (now-last<3500) return;
-    vavooBgAt.set(c.slug,now);
-    if (vavooBgAt.size>200) vavooBgAt.delete(vavooBgAt.keys().next().value);
-    const key='vavoo|'+c.slug;
+    let st=SWR_PUMP.get(spec.key);
+    if (!st) { st={gen:0,running:false,lastServe:0,lastTick:0}; SWR_PUMP.set(spec.key,st); }
+    st.lastServe=now;
+    if (SWR_PUMP.size>150) { for (const [k,x] of SWR_PUMP) { if (!x.running&&now-x.lastServe>30000) SWR_PUMP.delete(k); } }
+    // pump morto (invocation reaped): segna libero e riparti
+    if (st.running && now-(st.lastTick||0)>Math.max(3*spec.cadence,12000)) st.running=false;
+    if (st.running) return;
+    st.running=true;
+    st.gen++;
+    const gen=st.gen;
+    const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     bg(async()=>{
-      try {
-        const r=await fetchPlaylistSmart(url,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);
-        const txt=r.ok?await r.text():'';
-        if (txt.indexOf('#EXTM3U')>=0) plFetchCache.set(key,{t:Date.now(),txt,inflight:null});
-      } catch (e) {}
+      // UN loop = UNA promise waitUntil: i setTimeout interni restano vivi
+      // finche' questa promise non settle (o l'evento non viene reaped).
+      while (SWR_PUMP.get(spec.key)===st && st.gen===gen) {
+        st.lastTick=Date.now();
+        segStat.bgRefresh++;
+        try { SUB_BUDGET=Math.max(SUB_BUDGET,18); } catch (e) {}
+        try { await withTimeout(Promise.resolve(spec.run()),spec.timeoutMs||15000,'pump').catch(()=>{}); }
+        catch (e) {}
+        if (Date.now()-(st.lastServe||0)>15000) break;   // canale non piu' guardato
+        await sleep(spec.cadence);
+      }
+      st.running=false;
     });
   } catch (e) {}
 }
@@ -2897,9 +2639,9 @@ function scheduleVavooRefresh(c, url) {
 async function live(u,P,env,legacy) {
   countReq('live');
   // v14.1: AUTO-WARM RIMOSSO da /live. Era partito a ogni nuovo isolate e
-  // teneva occupate connessioni e subrequest per 30-45s (ntv in timeout a 10s
-  // per canale) proprio mentre il player aspettava la playlist scz: l'avvio
-  // passava da 0,3-2,5s a 10-12s. Restano il cron /cron e il /warm manuale.
+  // teneva occupate connessioni e subrequest per 30-45s proprio mentre il
+  // player aspettava la playlist: l'avvio passava da 0,3-2,5s a 10-12s.
+  // Restano il cron /cron e il /warm manuale.
   const t0Live=Date.now();
   const nowMs=Date.now();
   if (nowMs-lastCleanupLive>CLEANUP_THROTTLE_LIVE_MS && SUB_BUDGET>10) {
@@ -2916,8 +2658,7 @@ async function live(u,P,env,legacy) {
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
   const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
-  const allProvs=['scz','s4u','ntv','vavoo','daddy'];
-  const hasId=p => (p==='scz'?!!(c.scz||c.sczb):p==='s4u'?!!c.s4u:p==='ntv'?!!c.ntv:p==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7));
+  const hasId=p => (p==='s4u'?!!c.s4u:p==='ntv'?!!c.ntv:p==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7));
   // v13.0: NESSUNA CASCATA. Ogni canale ha UN provider fisso (c.prov).
   // ?p= puo' solo scegliere UN provider gia' mappato del canale; se non e'
   // mappato -> errore 503. Mai fallback silenzioso su altri provider.
@@ -2935,6 +2676,8 @@ async function live(u,P,env,legacy) {
   // v13.0: stanza SEMPRE esclusiva (cascata rimossa: "i provider e i canali
   // devono essere indipendenti"). v18: provider scelto + fallback SOLO su
   // morte dichiarata della fonte (v. tryList nel loop).
+  // v1.0: PUMP — dopo ogni poll il provider scelto viene rinfrescato in
+  // background da swrPoll (cadence PL_CADENCE): il poll successivo e' un hit.
   const winKey=c.slug+'|'+chosen+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
   const ckOf=prov=>c.slug+':'+prov+':'+forceSegs+':'+(wide?1:0)+':'+(strict264?1:0);
   const lw=lastWin.get(winKey);
@@ -2954,6 +2697,43 @@ async function live(u,P,env,legacy) {
   // v18.0: 2->3 segmenti: +50% runway (EXT-X-START resta sul live edge, il
   // delay NON cambia; il player ha solo piu' margine sui singhiozzi).
   function bridgeServe(ck,txt) {
+    // v1.0: CONGELAMENTO via ponte. I provider via ponte non passano da
+    // checkFreshOrThrow: qui il rilevamento e' sull'impronta (seq + ultimo
+    // segmento). Se il ponte torna sempre la STESSA finestra oltre 4x target
+    // la cache del canale viene invalidata: il poll va in linea e la
+    // fonte-morta/fallback puo' subentrare invece di servire una finestra
+    // morta per sempre.
+    try {
+      const seqm=txt.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/i);
+      const segLines=String(txt).split(/\r?\n/).filter(l=>l&&!l.startsWith('#'));
+      const fp=(seqm?seqm[1]:'')+'|'+(segLines.length?segLines[segLines.length-1].slice(-70):'');
+      const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
+      const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
+      const fkey=chosen+'|'+c.slug;
+      const prev=bridgeFp.get(fkey);
+      if (prev&&prev.fp===fp) {
+        if (Date.now()-prev.since>Math.max(60,target*4)*1000) {
+          segStat.bridgeLoop++;
+          invalidatePlCacheForLoop(c.slug,chosen);
+          const detects=(prev.detects||0)+1;
+          prev.detects=detects;
+          if (detects>=2) {
+            // CONGELATA due volte di fila (>=32s stessa finestra): la fonte e'
+            // MORTA davvero, non un singhiozzo. Memo fonte-morta 5 min: /live
+            // serve il canale da un ALTRO provider mappato invece di questa
+            // finestra cadavere.
+            log('ponte '+fkey+': finestra congelata x'+detects+', fonte dichiarata morta (fallback 5min)');
+            markSrcDead(c.slug,chosen);
+            bridgeFp.delete(fkey);
+          } else {
+            // primo rilievo: invalida la cache (il poll va in linea) e da'
+            // un altro giro di 4x target prima della sentenza.
+            log('ponte '+fkey+': finestra CONGELATA da '+Math.round((Date.now()-prev.since)/1000)+'s, invalido cache canale');
+            prev.since=Date.now();
+          }
+        }
+      } else bridgeFp.set(fkey,{fp,since:Date.now()});
+    } catch (e) {}
     const out=bridgeTrimPl(txt, chosen==='s4u'?4:3);
     plCacheSet(ck,out);
     lastWin.set(winKey,{prov:chosen,t:Date.now()});
@@ -2961,69 +2741,6 @@ async function live(u,P,env,legacy) {
   }
 
   const provs={
-    // v12.1: PROVIDER SCZ (ScoreZone / CNCverse). Variante ?sq=fhd|hd,
-    // rotazione scz->sczb su errore. Segmenti richiedono Origin/Referer
-    // scorezonetv.cv (aggiunti dal proxy /seg via ctx ref+origin).
-    scz: async (ctxIn) => {
-      if (!c.scz && !c.sczb) return null;
-      // v18.0: fonte chiusa (403 'Site access required'): fail immediato,
-      // niente 2-8s di retry inutili ad ogni poll. Il fallback fonte-morta
-      // (se il canale ha alternative) serve quelle.
-      if (Date.now()<sczDeadUntil) { whyMsg='scz Site access required (fonte morta)'; return null; }
-      const selq=((u.searchParams.get('sq')||'').toLowerCase());
-      const ids=[];
-      if (selq==='hd') { if (c.sczb) ids.push(c.sczb); if (c.scz) ids.push(c.scz); }
-      else {
-        if (c.scz) ids.push(c.scz); if (c.sczb) ids.push(c.sczb);
-        // v12.3: playlist OK ma segmenti KO (seg-fail accumulati): la variante
-        // HD sopravvive spesso quando il FHD muore (visto su Zona DAZN: seg 504
-        // con playlist valida). Rotazione su SEG-FAIL, non solo su fetch-fail.
-        if (c.sczb && segFailCount(c.slug,'scz')>=SEGFAIL_EARLY) {
-          ids.length=0; ids.push(c.sczb); if (c.scz) ids.push(c.scz);
-          log('scz '+c.slug+' seg-fail: variante HD provata prima');
-        }
-      }
-      const idsAll=ids.slice();
-      for (const id of ids) {
-        try {
-          const e=await sczPlayback(id);
-          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),14000);
-          sczStat.ok++;
-          log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' OK');
-          return await emitPlaylist(ckOf('scz'),c.slug,'scz',txt,e.url,
-            Object.assign({},baseCtx,ctxIn||{},{prov:'scz',ref:SCZ_REF,origin:SCZ_ORIGIN}));
-        } catch (e) {
-          sczInvalidate(id);
-          sczStat.rotate++;
-          whyMsg='scz '+(id===c.scz?'fhd':'hd')+': '+(e&&e.message);
-          log('scz '+c.slug+' variante '+(id===c.scz?'fhd':'hd')+' fallita ('+(e&&e.message)+'), ruoto');
-          cbRecordFail(c.slug,'scz');
-        }
-      }
-      // v13.1: ULTIMO tentativo stesso provider: token playback RINNOVATO e
-      // nuova fetch. I 502/403/abort della CDN scz sono spesso transitori e il
-      // token rinnovato atterra su un backend diverso (visto dal vivo: rsi-la-1,
-      // mediaset-extra falliti a nord e OK al secondo giro). NON e' cascata:
-      // resta il provider fisso scz del canale.
-      if (idsAll.length) {
-        const id=idsAll[0];
-        try {
-          sczInvalidate(id);
-          const e=await sczPlayback(id);
-          const txt=await fetchUpstreamPl('scz|'+c.slug,e.url,sczHeaders({'Accept':'*/*'}),14000);
-          sczStat.ok++;
-          log('scz '+c.slug+' retry token nuovo OK (stesso provider)');
-          return await emitPlaylist(ckOf('scz'),c.slug,'scz',txt,e.url,
-            Object.assign({},baseCtx,ctxIn||{},{prov:'scz',ref:SCZ_REF,origin:SCZ_ORIGIN}));
-        } catch (e2) {
-          sczInvalidate(id);
-          whyMsg='scz retry: '+(e2&&e2.message);
-          log('scz '+c.slug+' retry token nuovo fallito ('+(e2&&e2.message)+')');
-          cbRecordFail(c.slug,'scz');
-        }
-      }
-      return null;
-    },
     // v12.1: PROVIDER S4U (Sports4U). Feed ?sf=N, gate PoW via s4uEarn
     // (v13.1: clearance GLOBALE per isolate), ticket watch ttl 150s.
     // Referer = pagina play.
@@ -3035,9 +2752,10 @@ async function live(u,P,env,legacy) {
       // v14.21: pool di ponti (virgola), SWR 8s, retry a freddo e cooldown.
       const s4uBridges=s4uBridgePool(env);
       if (s4uBridges.length) {
-        // v18.0: se sports4u ha bannato l'IP del ponte ('feed Sports4U HTTP
-        // 403', verificato 20/12/2026: l'API risponde 403 da Hostless e 200 da
-        // altre IP) il ponte viene saltato per 10 minuti e si va DIRETTI.
+        // v1.0: se sports4u banna l'IP del ponte ('feed Sports4U HTTP 403')
+        // il ponte viene saltato per 90s (ban flappante) e il canale passa
+        // subito al provider alternativo. La catena diretta resta solo per
+        // canali senza alternative (il gate blocca gli IP datacenter).
         const s4uPonteBannato=Date.now()<s4uBridgeDeadUntil;
         if (!s4uPonteBannato) {
         const sfN=parseInt(u.searchParams.get('sf')||'0',10)||0;
@@ -3046,7 +2764,7 @@ async function live(u,P,env,legacy) {
         for (const base of s4uBridges) {
           if (bridgeCooling(base)) { log('s4u '+c.slug+' ponte '+bridgeHostOf(base)+' in cooldown, salto'); continue; }
           try {
-            const txt=await bridgePlaylistSwr(base,qs,S4U_UA,25000,'ponte|s4u|'+c.slug+'|'+sfN);
+            const txt=await bridgePlaylistSwr(base,qs,S4U_UA,30000,'ponte|s4u|'+c.slug+'|'+sfN);
             bridgeNote(base,true);
             log('s4u '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
             return bridgeServe(ckOf('s4u'),txt);
@@ -3054,13 +2772,14 @@ async function live(u,P,env,legacy) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
               bridgeNote(base,true);
-              // v18.0: sports4u irraggiungibile dal ponte (feed 403 = IP
-              // bannato, 'aborted due to timeout' = bannato con hang): memo
-              // 10min sul ponte s4u + firma fonte-morta per il fallback.
-              if (/feed .*HTTP 403|aborted due to timeout/i.test(String(e&&e.message))) {
+              // v1.0: sports4u irraggiungibile dal ponte (feed 403 = IP
+              // bannato): memo CORTO 90s (il ban flappa) + firma fonte-morta
+              // per il fallback. Un timeout NON e' un ban: il ponte s4u e'
+              // solo lento (14-15s misurati), si riprova al tick dopo.
+              if (/feed .*HTTP 403/i.test(String(e&&e.message))) {
                 s4uBridgeDeadUntil=Date.now()+S4U_BRIDGE_DEAD_TTL;
                 whyMsg='s4u ponte: sports4u irraggiungibile dal ponte ('+String(e&&e.message).slice(0,70)+')';
-                log('s4u '+c.slug+': IP del ponte bannato da sports4u, pausa ponte '+(S4U_BRIDGE_DEAD_TTL/60000)+'min');
+                log('s4u '+c.slug+': IP del ponte bannato da sports4u, pausa ponte '+(S4U_BRIDGE_DEAD_TTL/1000)+'s');
                 break;
               }
               whyMsg='s4u '+c.slug+' fonte KO: '+(e&&e.message);
@@ -3075,13 +2794,13 @@ async function live(u,P,env,legacy) {
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
         cbRecordFail(c.slug,'s4u');
         }
-        // v18.0: il ponte non ha servito (IP bannato, in cooldown o giu').
+        // v1.0: il ponte non ha servito (IP bannato, in cooldown o giu').
         // Se il canale ha ALTRI provider mappati NON si bruciano 30-60s nella
-        // catena diretta (il gate PoW di sports4u e' lento e a rischio
-        // anti-burst): si torna null e il fallback di live() serve il canale
-        // dall'alternativa in pochi secondi. La catena DIRETTA resta per i
-        // canali senza alternative (nessuno oggi: ogni canale s4u ha daddy).
-        const s4uHasAlts=!!(c.daddy||c.ntv||c.vv||c.vavoo||c.vid6||c.vid7||c.scz||c.sczb);
+        // catena diretta (il gate e' bloccato per gli IP datacenter): si
+        // torna null e il fallback di live() serve il canale dall'alternativa
+        // in pochi secondi. La catena DIRETTA resta per i canali senza
+        // alternative (nessuno oggi: ogni canale s4u ha daddy).
+        const s4uHasAlts=!!(c.daddy||c.ntv||c.vv||c.vavoo||c.vid6||c.vid7);
         if (s4uHasAlts) {
           log('s4u '+c.slug+' ponte KO e canale con alternative: passo al fallback di /live');
           return null;
@@ -3183,8 +2902,8 @@ async function live(u,P,env,legacy) {
         if (!/\.m3u8(\?|$)/i.test(vu)) return {redir:vu};
         const key=kPre+'|'+c.slug;
         const cands=vavooCdnVariants(vu);
-        // v18.0: cache fresca servita SUBITO (vavoo 4.5s: il refresh in
-        // background la tiene giovane, il poll del player diventa istantaneo).
+        // v1.0: cache fresca servita SUBITO (vavoo 2.5s = cadence del pump:
+        // il refresh in background la tiene giovane, il poll e' istantaneo).
         const e0=plFetchCache.get(key);
         if (e0&&e0.txt&&Date.now()-e0.t<VAVOO_PL_FRESH_MS) return {txt:e0.txt,used:cands[0]};
         // v18.0: RACE parallelo sugli host CDN sunshine: il primo #EXTM3U
@@ -3213,7 +2932,6 @@ async function live(u,P,env,legacy) {
         const g=await vavooLangGuard(c.slug,got.txt,got.used);
         if (!g) {
           noteVavooHostResult(true);
-          scheduleVavooRefresh(c,got.used);
           return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',got.txt,got.used,
             Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
         }
@@ -3407,26 +3125,42 @@ async function live(u,P,env,legacy) {
       return R(out,200,HLS_NO_CACHE());
     }
   };
-  // v17.0: FRESHEZZA ASSOLUTA. La cache serve SOLO una playlist appena riscritta
-  // (<=1.2s): ogni secondo di playlist stantia e' un secondo di delay che il
-  // player si porta dietro per tutto il collegamento (il FAST-ZAP v16 serviva
-  // fino a 30s di eta' = ingresso fino a 30s dietro il live). Oltre la finestra
-  // la richiesta rivalida IN LINEA il provider: con il single-flight (playlist
-  // upstream e ponte) N player generano UNA sola fetch per ciclo, identico a
-  // uno spettatore vero. Il cambio canale resta istantaneo dal secondo accesso.
-  // ?nf=1 salta la cache fresca (diagnostica).
+  // v1.0: IL POLL NON ASPETTA MAI IL PROVIDER (fine schermate di caricamento).
+  // Tre casi:
+  //   1) cache fresca (<=PL_FRESH): serve subito, il pump la tiene cosi'
+  //   2) cache in grazia (<=PL_GRACE): serve subito + pump in background
+  //      (s4u ha grazia lunga: il suo ponte impiega 14-15s a servire)
+  //   3) niente cache / oltre grazia: si rivalida in linea come in v17
+  //      (single-flight: N spettatori = 1 fetch) e il pump parte dopo.
+  // Il pump rinfresca ogni PL_CADENCE ms col passo di UNO spettatore vero:
+  // il player non vede mai un poll lento e la finestra avanza senza strappi
+  // (max eta' servita = grazia, e solo quando l'upstream e' in difficolta').
+  // ?nf=1 salta le cache (diagnostica).
+  const pumpSpecOf = prov => ({ key:c.slug+'|'+prov+'|'+(u.searchParams.get('sf')||''),
+    cadence:(PL_CADENCE[prov]||2500), run:()=>provs[prov]({refresh:true}),
+    timeoutMs:(prov==='s4u'?35000:15000) });
   if (!u.searchParams.get('nf')) {
-    const ent0=plCache.get(ckOf(chosen));
-    if (ent0&&Date.now()-ent0.t<PL_FRESH_SERVE_MS) {
-      segStat.freshServe++;
-      return R(ent0.txt,200,HLS_NO_CACHE());
+    // v1.0: se il canale e' gia' stato servito da un provider di FALLBACK
+    // (fonte del provider scelto morta), la playlist vive nella cache di QUEL
+    // provider: si serve da li' (stesso contenuto che il player sta guardando),
+    // istantaneo come il caso normale.
+    const cacheCands=[[chosen,ckOf(chosen)]];
+    const lw0=lastWin.get(winKey);
+    if (lw0&&lw0.prov&&lw0.prov!==chosen) cacheCands.push([lw0.prov,ckOf(lw0.prov)]);
+    for (const [prov0,ck0] of cacheCands) {
+      const ent0=plCache.get(ck0);
+      if (!ent0) continue;
+      const age0=Date.now()-ent0.t;
+      const freshMs=PL_FRESH[prov0]||2500, graceMs=PL_GRACE[prov0]||9000;
+      if (age0<=freshMs) { segStat.freshServe++; swrPoll(pumpSpecOf(prov0)); return R(ent0.txt,200,HLS_NO_CACHE()); }
+      if (age0<=graceMs) { segStat.swrServe++; swrPoll(pumpSpecOf(prov0)); return R(ent0.txt,200,HLS_NO_CACHE()); }
     }
   }
 
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
-  // v13.0: solo il provider FISSO del canale; MAI su scz/s4u (rate limit /
+  // v13.0: solo il provider FISSO del canale; MAI su s4u (rate limit /
   // anti-burst: il prefetch bg alimenta i blocchi upstream).
-  if (!lw && chosen!=='scz' && chosen!=='s4u' && chosen!=='daddy') {
+  if (!lw && chosen!=='s4u' && chosen!=='daddy') {
     const k=cbKey(c.slug,chosen);
     const st=plState.get(k);
     const needsWarm=!st||Date.now()-st.t>1500;
@@ -3443,13 +3177,13 @@ async function live(u,P,env,legacy) {
   let whyMsg='';   // v13.2: ultima causa reale di KO (esce nel 503)
   // v18.0: FALLBACK SOLO SU MORTE DICHIARATA DELLA FONTE. tryList parte col
   // provider scelto (?p= o c.prov). Se la FONTE dichiara il canale morto
-  // ('channel temporarily unavailable' NTV, 'Site access required' SCZ,
-  // 'nessun backend italiano' VAVOO, 'player 2 non trovato' DADDY) la si
-  // memoizza 5 min e si aggiungono in coda gli ALTRI provider mappati del
-  // canale, dal piu' sano (daddy 26/26 nel censimento 20/12/2026, poi
-  // vavoo, ntv, s4u, scz). I guasti transitori (timeout, 429, 502, ponte
-  // addormentato) NON estendono la lista: v13 resta.
-  const ALT_ORDER=['daddy','vavoo','ntv','s4u','scz'];
+  // ('channel temporarily unavailable' NTV, 'nessun backend italiano' VAVOO,
+  // 'player 2 non trovato' DADDY, 'nessun feed' S4U) la si memoizza 5 min e
+  // si aggiungono in coda gli ALTRI provider mappati del canale, dal piu'
+  // sano (daddy 26/26 nel censimento 20/12/2026, poi vavoo, ntv, s4u).
+  // I guasti transitori (timeout, 429, 502, ponte addormentato) NON
+  // estendono la lista: v13 resta.
+  const ALT_ORDER=['daddy','vavoo','ntv','s4u'];
   const extendTryList=(prov)=>{
     for (const ap of ALT_ORDER)
       if (ap!==prov && !tryList.includes(ap) && hasId(ap)) tryList.push(ap);
@@ -3470,16 +3204,14 @@ async function live(u,P,env,legacy) {
       continue;
     }
     // v13.1: budget/deadline per provider (s4u: 65/70s, altri: 28/30s)
-    // v13.2: scz 45/50s (CDN lenta ma viva)
     const isS4U=(prov==='s4u');
-    const isScz=(prov==='scz');
-    const provDeadline=isS4U?LIVE_DEADLINE_S4U:(isScz?LIVE_DEADLINE_SCZ:LIVE_DEADLINE_MS);
-    const provTimeout=isS4U?PROV_TIMEOUT_S4U:(isScz?PROV_TIMEOUT_SCZ:PROV_TIMEOUT_MS);
+    const provDeadline=isS4U?LIVE_DEADLINE_S4U:LIVE_DEADLINE_MS;
+    const provTimeout=isS4U?PROV_TIMEOUT_S4U:PROV_TIMEOUT_MS;
     const remaining=provDeadline-(Date.now()-t0Live);
     if (remaining<3000) break;
     try {
       const res=await withTimeout(provs[prov]({}),Math.min(provTimeout,remaining),prov+' timeout');
-      if (res) { srcDeadMap.delete(c.slug+'|'+prov); return res; }
+      if (res) { srcDeadMap.delete(c.slug+'|'+prov); swrPoll(pumpSpecOf(prov)); return res; }
       lastErr=whyMsg||(prov+': null');
       roomRecordFail(c.slug,prov);
       if (srcDeadVerdict(prov,lastErr)) { markSrcDead(c.slug,prov); extendTryList(prov); }
@@ -3498,17 +3230,16 @@ async function live(u,P,env,legacy) {
   // buona invece di un errore. Mai playlist di altri provider.
   // v13.7: lo stream NON deve morire per un errore passeggero. La playlist
   // buona resta servibile finche' i suoi segmenti sono ancora validi
-  // (scz: token 7-10 min -> 120s; s4u: biglietto 150s -> 45s) e per piu'
-  // richieste di fila (max 6), non una sola volta.
+  // (s4u: biglietto 150s) e per piu' richieste di fila (max 3), non una
+  // sola volta.
   for (const prov of [chosen]) {
     const ck=ckOf(prov);
     const ent=plCache.get(ck);
     if (ent) {
       const age=Date.now()-ent.t;
-      // v17.0: grazia 45s per TUTTI tranne scz (120s: i suoi token playback
-      // vivono 7-10 min). Prima 120s anche su daddy/vavoo/ntv: playlist con
-      // segmenti gia' morti (token ruotato) = 404 a raffica = freeze.
-      const graceMs = chosen==='scz' ? 120000 : 45000;
+      // v17.0: grazia 45s per TUTTI (oltre: playlist con segmenti gia'
+      // morti, token ruotato = 404 a raffica = freeze).
+      const graceMs = 45000;
       if (age<graceMs) {
         const gk='gr:'+winKey;
         const n=gracefulRetriedMap.get(gk)||0;
@@ -3660,39 +3391,6 @@ function noteSrcLag(key,lagS) {
   lagMemo.set(key,e); }
 const lagBad = key => { const e=lagMemo.get(key); return !!(e&&Date.now()-e.t<LAG_TTL_MS&&e.lag>=LAG_BAD_S); };
 
-// v14.3: STABILIZZATORE PLAYLIST CORTE (Eurosport 2 ScoreZone)
-const shortPlHist = new Map();
-const SHORT_PL_HIST_MAX = 8, SHORT_PL_HIST_TTL = 90000, SHORT_PL_MIN = 4;
-function sczStableWindow(key, p, baseUrl, plan) {
-  const now = Date.now();
-  let h = shortPlHist.get(key);
-  if (!h || h.base !== baseUrl) h = { base: baseUrl, items: [], nextSeq: p.upSeq };
-  h.items = h.items.filter(it => now - it.t < SHORT_PL_HIST_TTL).slice(-SHORT_PL_HIST_MAX);
-  if (h.nextSeq == null) h.nextSeq = p.upSeq;
-  for (const s of p.segs) {
-    const u = absSegUrl(s.url, baseUrl);
-    let it = h.items.find(x => x.urlAbs === u);
-    if (!it) {
-      it = { urlAbs: u, extinf: s.extinf, dur: s.dur || p.upTarget, disc: !!s.disc, pdt: s.pdt || null, brange: s.brange || null, seq: h.nextSeq, t: now };
-      h.nextSeq++;
-      h.items.push(it);
-    } else {
-      it.extinf = s.extinf; it.dur = s.dur || p.upTarget; it.disc = !!s.disc;
-      it.pdt = s.pdt || null; it.brange = s.brange || null; it.t = now;
-    }
-  }
-  h.items = h.items.slice(-SHORT_PL_HIST_MAX);
-  shortPlHist.set(key, h);
-  const want = Math.max(SHORT_PL_MIN, plan.count || 0);
-  const kept = h.items.slice(-want).map(it => Object.assign({}, it, { url: it.urlAbs }));
-  const pre = [];
-  const firstSeq = kept.length ? kept[0].seq : p.upSeq;
-  while (kept.length + pre.length < want) {
-    pre.unshift(Object.assign({}, kept[0], { seq: firstSeq - pre.length - 1, disc: false }));
-  }
-  const all = pre.concat(kept);
-  return { kept: all, seq: all[0].seq };
-}
 function rewriteMediaPl(txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
   if (p.isMaster||!p.segs.length) return rewriteMaster(txt,baseUrl,ctx);
@@ -3711,21 +3409,17 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
     st.lastSeq=seq; st.lastUpSeq=p.upSeq; st.t=Date.now();
     if (st.discont&&kept.length) { discontTop=true; st.discont=false; segStat.discont++; }
   }
-  // v14.3: playlist corta (scz): almeno 4 pezzi e sequenza che avanza
-  if (ctx&&ctx.prov==='scz'&&ctx.ch&&!String(ctx.stateKey||'').startsWith('m|')) {
-    try { const sw=sczStableWindow(ctx.ch+'|'+ctx.prov,p,baseUrl,plan); kept=sw.kept; seq=sw.seq; } catch (e) {}
-  }
   noteServedSeq(ctx&&ctx.ch,ctx&&ctx.prov,seq);
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
   // v17.0: START NEGATIVO = LIVE EDGE. RFC 8216: TIME-OFFSET positivo/0 =
   // dall'INIZIO della playlist (= segmento piu' VECCHIO della finestra!),
-  // NEGATIVO = dalla FINE dell'ultimo segmento (= live edge). Il v16 serviva
-  // TIME-OFFSET=0 credendolo il live edge: era il principale responsabile
-  // del delay (i player che onorano il tag partivano a inizio finestra).
+  // NEGATIVO = dalla FINE dell'ultimo segmento (= live edge).
+  // v1.0: PIU' VICINO AL BORDO (delay giu'): target/3 tra 1.2 e 2s
+  // (v17 era target/2 tra 1.5 e 3s). PRECISE=YES.
   {
-    const off=Math.round(Math.min(3,Math.max(1.5,(p.upTarget||4)/2))*10)/10;
+    const off=Math.round(Math.min(2,Math.max(1.2,(p.upTarget||4)/3))*10)/10;
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
@@ -3745,9 +3439,9 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
 
 // --- ROTTA /seg ------------------------------------------------------------
 // v13.2: RINNOVO CHIRURGICO DEL SEGMENTO. Se un segmento torna 401/403/404/410
-// il token (scz), il ticket (s4u) o il token ntv sono scaduti. Qui si prende il
-// nuovo e si ricostruisce la STESSA URL del segmento: il player non si accorge
-// di niente e non riparte da capo.
+// il ticket (s4u) o il token ntv/vavoo sono scaduti. Qui si prende il nuovo e
+// si ricostruisce la STESSA URL del segmento: il player non si accorge di
+// niente e non riparte da capo.
 async function refreshSegUrl(ch, prov, target, ref) {
   const c = findCh(ch);
   if (!c) return null;
@@ -3755,15 +3449,6 @@ async function refreshSegUrl(ch, prov, target, ref) {
   const oldBase = baseOf(target);
   const tail = target.slice(oldBase.length);
   try {
-    if (prov === 'scz') {
-      for (const id of [c.scz, c.sczb].filter(Boolean)) {
-        sczInvalidate(id);
-        const e = await sczPlayback(id);
-        const nb = baseOf(e.url);
-        if (nb !== oldBase) { log('refresh scz ' + ch + ': token nuovo, segmento riprovato'); return nb + tail; }
-      }
-      return null;
-    }
     if (prov === 's4u') {
       const m = target.match(/\/p\/([^/]+)\/([^/]+)\//);
       if (!m) return null;
@@ -4005,13 +3690,6 @@ async function seg(u,req,env) { countReq('seg');
 
 // --- DIAGNOSTICA -----------------------------------------------------------
 async function resolveForDiag(prov,c) {
-  if (prov==='scz') {
-    if (!c.scz && !c.sczb) return null;
-    try {
-      const e=await sczPlayback(c.scz||c.sczb);
-      return {url:e.url,headers:sczHeaders({'Accept':'*/*'}),label:'SCZ'};
-    } catch (err) { return null; }
-  }
   if (prov==='s4u') {
     if (!c.s4u) return null;
     try {
@@ -4048,8 +3726,8 @@ async function why(u,env) {
   const c=findCh(q);
   if (!c) return 'canale non mappato: '+q;
   const L=['=== PERCHE\' '+c.name+' ===',''];
-  for (const prov of ['scz','s4u','ntv','vavoo','daddy']) {
-    const mapped=prov==='scz'?!!(c.scz||c.sczb):prov==='s4u'?!!c.s4u:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+  for (const prov of ['s4u','ntv','vavoo','daddy']) {
+    const mapped=prov==='s4u'?!!c.s4u:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
     L.push('--- '+prov.toUpperCase()+' ---');
     if (!mapped) { L.push('  non mappato',''); continue; }
     L.push('  CB: '+(cbInCooldown(c.slug,prov)?'COOL':'ok')+' | HARD: '+(cbInHardBlock(c.slug,prov)?'SI':'no')+
@@ -4165,8 +3843,8 @@ async function codecScan(u) {
   if (one) {
     const c=findCh(one); if (!c) return 'canale non mappato';
     L.push('--- '+c.name+' ---');
-    for (const prov of ['kaizu','ntv','vavoo','daddy']) {
-      const has=prov==='kaizu'?!!c.kz:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+    for (const prov of ['ntv','vavoo','daddy','s4u']) {
+      const has=prov==='s4u'?!!c.s4u:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
       if (has) L.push(await codecOne(c,prov));
     }
     return L.join('\n');
@@ -4176,8 +3854,8 @@ async function codecScan(u) {
   L.push('pagina '+page+'/'+Math.ceil(CHANNELS.length/per),'');
   for (const c of slice) {
     L.push('--- '+c.name+' ---');
-    for (const prov of ['kaizu','ntv','vavoo','daddy']) {
-      const has=prov==='kaizu'?!!c.kz:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+    for (const prov of ['ntv','vavoo','daddy','s4u']) {
+      const has=prov==='s4u'?!!c.s4u:prov==='ntv'?!!c.ntv:prov==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
       if (has) L.push(await codecOne(c,prov));
     }
     L.push('');
@@ -4195,9 +3873,9 @@ async function player(u,P) {
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   // v13.8: la durata vera del pezzo puo' essere nota per QUALSIASI provider
   // fisso del canale (prima si guardavano solo ntv e vavoo).
-  const a=chAdapt.get(adaptKey(c.slug,'scz'))||chAdapt.get(adaptKey(c.slug,'s4u'))||
-          chAdapt.get(adaptKey(c.slug,'ntv'))||chAdapt.get(adaptKey(c.slug,'vavoo'))||
-          chAdapt.get(adaptKey(c.slug,'daddy'));
+  const a=chAdapt.get(adaptKey(c.slug,c.prov||'daddy'))||chAdapt.get(adaptKey(c.slug,'daddy'))||
+          chAdapt.get(adaptKey(c.slug,'vavoo'))||chAdapt.get(adaptKey(c.slug,'ntv'))||
+          chAdapt.get(adaptKey(c.slug,'s4u'));
   const sd=(a&&a.segDur)?a.segDur:9;
   // v13.8: il player sta ~2 pezzi DIETRO il bordo del live (era 1s).
   // Prima chiedeva subito l'ultimo pezzo, appena pubblicato e ancora freddo:
@@ -4367,7 +4045,7 @@ async function checkseg(u) {
 // --- KEEPALIVE CRON (v14.0) --------------------------------------------------
 // Cron trigger ogni 5 minuti: tiene vivi, funzionanti e veloci tutti i canali
 // di ogni provider. Per ogni coppia canale+provider:
-//   1) rinnova il materiale di accesso (token ntv/scz, biglietto s4u, URL
+//   1) rinnova il materiale di accesso (token ntv, biglietto s4u, URL
 //      vavoo/daddy) sfruttando le cache gia' presenti nel worker;
 //   2) scarica la playlist dalla sorgente e verifica #EXTM3U (canale vivo);
 //   3) misura i millisecondi (canale veloce/lento).
@@ -4378,12 +4056,12 @@ const KA_CRON = '*/5 * * * *';
 const KA_DEFAULT_BUDGET = 40;          // piano Free: 50 subrequest per invocazione
 const KA_CRON_DEADLINE_MS = 240000;     // 4 minuti (il cron ha 15 minuti)
 const KA_MANUAL_DEADLINE_MS = 80000;    // giro manuale via /cron?run=1
-const KA_PROV_ORDER = ['scz', 's4u', 'ntv', 'vavoo', 'daddy'];
-const KA_PACE_MS = { scz: 350, s4u: 1200, ntv: 120, vavoo: 120, daddy: 120 };
+const KA_PROV_ORDER = ['s4u', 'ntv', 'vavoo', 'daddy'];
+const KA_PACE_MS = { s4u: 1200, ntv: 120, vavoo: 120, daddy: 120 };
 const KA_REPORT_URL = 'https://keepalive.internal/last-report';
 const KA = { runs: 0, cursor: 0, last: null, byProv: new Map() };
 function kaHas(c, p) {
-  return p === 'scz' ? !!(c.scz || c.sczb) : p === 's4u' ? !!c.s4u : p === 'ntv' ? !!c.ntv :
+  return p === 's4u' ? !!c.s4u : p === 'ntv' ? !!c.ntv :
     p === 'daddy' ? !!c.daddy : !!(c.vv || c.vavoo || c.vid6 || c.vid7);
 }
 // Elenco delle coppie canale+provider: prima quelle col provider FISSO del
@@ -4442,13 +4120,7 @@ async function kaCheckPair(c, prov, ctx) {
   const out = { p: prov, ch: c.slug, ok: false, ms: 0, segs: 0, err: '' };
   try {
     let url = '', headers = null, txt = '';
-    if (prov === 'scz') {
-      const id = c.scz || c.sczb;
-      if (!id) throw new Error('nessun id scz');
-      const e = await sczPlayback(id);
-      ctx.spent++;                       // POST playback (0 se il token e' in cache)
-      url = e.url; headers = sczHeaders({ 'Accept': '*/*' });
-    } else if (prov === 's4u') {
+    if (prov === 's4u') {
       if (s4uBlocked()) throw new Error('s4u in pausa anti-burst');
       ctx.spent++;                       // feed (spesso in cache) + watch
       const feeds = await s4uStreams(c.s4u);
@@ -4494,7 +4166,7 @@ async function kaCheckPair(c, prov, ctx) {
     }
     if (!txt) {
       ctx.spent++;
-      const r0 = await fetchT(url, { headers, cf: { cacheTtl: 0, cacheEverything: false }, redirect: 'follow' }, prov === 'scz' ? 12000 : 8000);
+      const r0 = await fetchT(url, { headers, cf: { cacheTtl: 0, cacheEverything: false }, redirect: 'follow' }, 8000);
       if (!r0.ok) throw new Error(prov + ' playlist HTTP ' + r0.status);
       txt = await r0.text();
       if (txt.indexOf('#EXTM3U') < 0) throw new Error(prov + ' playlist non valida');
@@ -4504,7 +4176,6 @@ async function kaCheckPair(c, prov, ctx) {
   } catch (e) {
     out.ms = Date.now() - t0;
     out.err = String((e && e.message) || e).slice(0, 120);
-    if (prov === 'scz') { try { const id = c.scz || c.sczb; if (id) sczInvalidate(id); } catch (e2) {} }
   }
   return out;
 }
@@ -4557,7 +4228,7 @@ async function keepAlive(opts) {
   return report;
 }
 function kaReportText(rep) {
-  if (!rep) return 'Nessun giro del cron registrato in questa isolate.\nCron trigger: ogni 5 minuti (' + KA_CRON + ').\nProva subito: /cron?run=1 (aggiungi &p=scz per un solo provider).';
+  if (!rep) return 'Nessun giro del cron registrato in questa isolate.\nCron trigger: ogni 5 minuti (' + KA_CRON + ').\nProva subito: /cron?run=1 (aggiungi &p=<provider> per uno solo).';
   const L = ['=== KEEPALIVE CRON (' + KA_CRON + ') ===',
     'versione: ' + rep.v + ' | giri registrati: ' + rep.runs + ' | coppie canale/provider: ' + rep.total,
     'ultimo giro: ' + new Date(rep.t).toISOString() + ' (' + rep.trigger + ') in ' + rep.durMs + 'ms',
@@ -4615,10 +4286,9 @@ async function warm() { const t0=Date.now();
   const ntvList=CHANNELS.filter(c=>c.ntv&&c.prov==='ntv');
   for (let i=0;i<ntvList.length;i+=8)
     await Promise.all(ntvList.slice(i,i+8).map(async c => { try{await ntvToken(c.ntv,c.slug);ok++}catch(e){err++} }));
-  // v12.1: kaizu warm rimosso (provider abbandonato, helper assenti).
-  //   scz/s4u NON vengono warmati: i loro upstream hanno rate limit
-  //   aggressivi (403 a raffica su playback, gate PoW) e il warm serve poco
-  //   (il token si ottiene alla prima richiesta del player, ~300ms).
+  // v1.0: s4u NON viene warmato qui: va solo via ponte (gate blocca gli IP
+  //   datacenter) e il suo materiale lo rinnova il cron con kaCheckPair. Il
+  //   provider s4u si risolve alla prima richiesta del player.
   const vvList=CHANNELS.filter(c=>(c.vv||c.vavoo||c.vid6||c.vid7)&&c.prov==='vavoo');
   for (let i=0;i<vvList.length;i+=4)
     await Promise.all(vvList.slice(i,i+4).map(async c => { try{await vavooResolveDual(c.slug,c.vavoo,c.vid6,c.vid7,c.vv);ok++}catch(e){err++} }));
@@ -4631,7 +4301,7 @@ async function probe(u) {
   const c=findCh(q);
   if (!c) return 'canale non mappato\n\n'+elencoCanali();
   const L=['PROBE '+c.name,''];
-  for (const pv of ['scz','s4u','ntv','vavoo','daddy']) {
+  for (const pv of ['s4u','ntv','vavoo','daddy']) {
     L.push(pv+': '+adaptLine(c.slug,pv));
     const s=servedSeq.get(c.slug+'|'+pv);
     if (s) L.push('   seq '+s.seq+' ('+Math.round((Date.now()-s.t)/1000)+'s fa)');
@@ -4639,8 +4309,8 @@ async function probe(u) {
     if (st) L.push('   plState lastSeq '+st.lastSeq+' clampAt '+(st.clampAt?Math.round((Date.now()-st.clampAt)/1000)+'s fa':'no'));
   }
   L.push('');
-  for (const pv of ['scz','s4u','ntv','vavoo','daddy']) {
-    const has=pv==='scz'?!!(c.scz||c.sczb):pv==='s4u'?!!c.s4u:pv==='ntv'?!!c.ntv:pv==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
+  for (const pv of ['s4u','ntv','vavoo','daddy']) {
+    const has=pv==='s4u'?!!c.s4u:pv==='ntv'?!!c.ntv:pv==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7);
     if (!has) continue;
     try { const R0=await resolveForDiag(pv,c);
       L.push(pv.toUpperCase()+': '+(R0?'OK':'null'));
@@ -4683,7 +4353,6 @@ async function diag(u) {
     } catch(e){ L.push('-- '+label+' --','   ERR '+(e&&e.message)); }
     L.push('');
   };
-  if (c.kz) await tryP('KAIZU','kaizu');
   if (c.vv||c.vavoo||c.vid6||c.vid7) await tryP('VAVOO','vavoo');
   if (c.ntv) await tryP('NTV','ntv');
   if (c.daddy) await tryP('DADDY','daddy');
@@ -4708,14 +4377,13 @@ function debug() {
                    'segsMin 6 | freeze max(60s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'v17 LIVE-EDGE: serve-fresco='+segStat.freshServe+' (<=1.2s) | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip,
+    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | pump-tick='+segStat.bgRefresh+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip,
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
-    'v18 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | s4u ponte bannato: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s (vado diretto)':'no')+' | scz chiusa: '+(Date.now()<sczDeadUntil?Math.ceil((sczDeadUntil-Date.now())/1000)+'s':'no'),
+    'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
-    'SCZ: playback='+sczStat.playback+' ok='+sczStat.ok+' fail='+sczStat.fail+' retry='+sczStat.retry+' rotate='+sczStat.rotate+' plCache='+sczPlCache.size,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'PONTI: '+(bridgeStateText()||'nessuno configurato/mai contattato'),
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
@@ -4729,9 +4397,8 @@ function debug() {
 // Playlist M3U generata al volo dalla mappa CHANNELS. Base per i file del Repo.
 //   /m3u                  tutti i canali servibili, URL /live?ch=<slug>
 //   /m3u?g=sky            filtro gruppo (match parziale, case-insensitive)
-//   /m3u?p=scz            URL con provider fissato: /live?ch=<slug>&p=scz
-//   /m3u?scz=1            solo canali scz/s4u con URL stanza /scz?ch= o /s4u?ch=
-//   /m3u?fmt=two          alias di scz=1 (i "due provider" del repo)
+//   /m3u?p=<prov>         URL con provider fissato: /live?ch=<slug>&p=<prov>
+//   (v1.0: rimosso il "two provider" mode: il secondo provider e' stato eliminato)
 // Loghi verificati HTTP 200 il 13/12/2026 (tv-logo / wikimedia).
 const TL='https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/italy/';
 const TLSP='https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/spain/';
@@ -4752,15 +4419,7 @@ const M3U_META={
  'sky-calcio-251':['Sky Calcio','SkySport251.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
  'sky-calcio-252':['Sky Calcio','SkySport252.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
  'sky-calcio-253':['Sky Calcio','SkySport253.it',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
- 'sky-calcio-254':['Sky Calcio','',WM+'thumb/c/c7/Sky_Sport_-_Logo_2026.svg/960px-Sky_Sport_-_Logo_2026.svg.png'],
  'dazn-1':['DAZN IT','dazn.dazn.it',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-2':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-3':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-4':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-10':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-11':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-zona':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
- 'dazn-zona-serie-a':['DAZN IT','',WM+'7/7c/DAZN_1_logo.png'],
  'eurosport-1':['Eurosport IT','',TLSP+'eurosport-1-es.png'],
  'eurosport-2':['Eurosport IT','',TLSP+'eurosport-2-es.png'],
  'sky-cinema-uno':['Sky Cinema IT','',TL+'sky-cinema-uno-it.png'],
@@ -4785,7 +4444,6 @@ const M3U_META={
  'rai-sport':['Sport IT','',TL+'rai-sport-it.png'],
  'rai-news-24':['Italy FTA','',TL+'rai-news-24-it.png'],
  'la7':['Italy FTA','',TL+'la7-it.png'],
- 'la7d':['Italy FTA','',TL+'la7d-it.png'],
  'italia-1':['Italy FTA','',TL+'italia1-it.png'],
  'canale-5':['Italy FTA','',TL+'canale5-it.png'],
  '20-mediaset':['Italy FTA',''],
@@ -4802,23 +4460,18 @@ const M3U_META={
 function m3uGen(u,P) {
   const g=(u.searchParams.get('g')||'').toLowerCase();
   const p=(u.searchParams.get('p')||'').toLowerCase();
-  const twoMode=u.searchParams.get('scz')==='1'||u.searchParams.get('fmt')==='two';
   const lines=['#EXTM3U'];
   let n=0;
   for (const c of CHANNELS) {
     const m=M3U_META[c.slug]||[];
     const group=m[0]||'Vari', tvg=m[1]||'', logo=m[2]||'';
-    const hasScz=!!(c.scz||c.sczb), hasS4u=!!c.s4u;
+    const hasS4u=!!c.s4u;
     const hasOld=!!(c.ntv||c.vv||c.vavoo||c.vid6||c.vid7||c.daddy);
-    if (!hasScz&&!hasS4u&&!hasOld) continue;
-    if (twoMode&&!hasScz&&!hasS4u) continue;
+    if (!hasS4u&&!hasOld) continue;
     if (g&&group.toLowerCase().indexOf(g)<0) continue;
-    // v13.0: URL con provider FISSO (?p=<prov>) + extra per canale (&sq=hd)
+    // v13.0: URL con provider FISSO (?p=<prov>)
     const pin=c.prov||'';
-    const extra=c.q||'';
-    let url;
-    if (twoMode) url=hasScz?('/scz?ch='+c.slug):('/s4u?ch='+c.slug);
-    else url='/live?ch='+c.slug+((p||pin)?'&p='+(p||pin):'')+extra;
+    const url='/live?ch='+c.slug+((p||pin)?'&p='+(p||pin):'');
     lines.push('#EXTINF:-1 tvg-id="'+tvg+'" tvg-logo="'+logo+'" group-title="'+group+'",'+c.name);
     lines.push(P+url);
     n++;
@@ -4826,22 +4479,18 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
-    'PROVIDERS: scz (ScoreZone FHD/HD) | s4u (Sports4U) | ntv | vavoo | daddy','',
+    'PROVIDERS: s4u (Sports4U, via ponte) | ntv | vavoo | daddy','',
     'v13.0:    NESSUNA CASCATA: ogni canale ha un provider FISSO (campo',
     '          prov). ?p=<provider> singolo opzionale (solo se mappato).',
     '          Provider KO -> HTTP 503 pulito (niente schermo nero),',
     '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
     '  /live?ch=<slug>                provider FISSO del canale (nessun fallback)',
-    '  /live?ch=<slug>&nf=1           v17: forza il resolve (salta la cache fresca 1.2s)',
+    '  /live?ch=<slug>&nf=1           forza il resolve (salta le cache SWR)',
     '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
-    '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
-    '  /sz?ch=<slug o nome>           v12.2: ALIAS di /scz (playlist repo)',
-    '  /scz?ch=<slug>&sq=hd           forza variante HD (sczb)',
     '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
     '  /s4u?ch=<slug>&sf=2            feed sports4u N specifico',
-    '  /sczfeeds?ch=<slug>            varianti ScoreZone del canale (FHD/HD)',
     '  /s4ufeeds?ch=<slug>            feed sports4u con health/qualita',
-    '  /m3u                           playlist M3U completa (?g= gruppo, ?p= provider, ?scz=1 due provider)',
+    '  /m3u                           playlist M3U completa (?g= gruppo, ?p= provider)',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
@@ -4853,21 +4502,14 @@ function uso(P) { return [VER,'',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     '',
-    'v12.1: scz+s4u CABLATI nella cascade (la v12.0 li aveva solo come',
-    '       librerie), m3uGen implementata, kaizu rimosso del tutto, mappa',
-    '       canali +Football/Legend/DAZN 1/10/11/MediasetExtra/CacciaEPesca.',
-    'v11.0: VAVOO full-id + firma vypn.',
-    'v14.22: DADDY solo player 2 (catene Turnstile e hdm1 rimosse), NTV via',
-    '       ponte NTV_BRIDGE (IP fisso: niente ban switch), VAVOO re-resolve su',
-    "       caduta playlist, fallback incrociati eliminati (daddy e' daddy).",
-    'v16.0:   guardia LINGUA VAVOO (backend non-italiani/H265 scartati in',
-    '       automatico, catalogo: priorita gruppo Italy), refresh segmento vavoo',
-    '       (token nuovo, stessa URL).',
-    'v17.0:   LIVE EDGE VERO: EXT-X-START NEGATIVO (0 = inizio playlist, non',
-    '       il live edge!), TRIM playlist ponte a 2 segmenti, playlist sempre',
-    '       fresche (mai stantie: FAST-ZAP/SWR eliminati, rivalida in linea),',
-    '       segmenti in STREAMING (niente buffer integrale), timeout seg 7s,',
-    '       grazia 45s e ponte KO con playlist buona.',''].join('\n'); }
+    'v17.0: LIVE EDGE VERO (EXT-X-START negativo), TRIM playlist ponte,',
+    '       segmenti in STREAMING, timeout seg chirurgici, grazia 45s.',
+    'v18.0: guardia lingua, race CDN vavoo, fallback fonte-morta, finestra 3.',
+    'v1.0:  MOTORE SWR (poll sempre istantaneo + pump refresh in background):',
+    '       fine schermate di caricamento. Delay giu (START -1.2/-2s).',
+    '       ELIMINATO il provider defunto. SPORTS4U solo via ponte (il gate',
+    '       blocca gli IP datacenter), pausa ban 90s. Congelamento via ponte',
+    '       rilevato.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
