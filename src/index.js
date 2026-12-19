@@ -1,4 +1,37 @@
 // ============================================================================
+// TVNOW-CF v17.0 - LIVE EDGE VERO + SEGMENTI IN STREAMING (fix delay + blocchi)
+//   - DELAY (due bug trovati e risolti):
+//     1) #EXT-X-START:TIME-OFFSET=0 NON e' il live edge: per RFC 8216 lo 0 =
+//        INIZIO della playlist = segmento piu' VECCHIO della finestra. I player
+//        che onorano il tag partivano fino a N segmenti dietro il live e ci
+//        restavano per tutta la visione. Ora TIME-OFFSET NEGATIVO (-1.5/-3s
+//        dalla fine = live edge) e le playlist del ponte (daddy/ntv) vengono
+//        TRIMMATE a 2 segmenti (s4u 4) senza toccare le URL dei segmenti.
+//     2) playlist STANTIE servite per velocita': FAST-ZAP cache 30s + SWR
+//        ponte 8s (+5s lato ponte NTV) = ingresso anche 30s dietro il live e
+//        finestre che avanzano a balzi: il player resta indietro e muore di
+//        fame. Ora la cache serve solo se appena riscritta (<=1.2s, s4u 6s),
+//        altrimenti si rivalida IN LINEA con single-flight: N spettatori =
+//        1 sola fetch upstream per ciclo, passo identico a uno spettatore
+//        vero, il cambio canale resta istantaneo dal secondo giro.
+//   - BLOCCHI (quattro cause trovate e risolte):
+//     1) il worker bufferava TUTTO il segmento (fino a 24MB) prima di servire
+//        il primo byte: consegna SERIALE = doppio del tempo reale -> underrun
+//        sistematico sui segmenti freschi (network-caching 1500ms). Ora i
+//        segmenti >2MB SCORRONO in streaming (primo byte subito, download
+//        origine->player in parallelo); i piccoli restano buffer+valida+cache.
+//     2) timeout primo-byte 20s (fino a 40-60s con i retry in serie) -> 7s
+//        (scz resta 20s: primo byte osservato a 10-12s): un pezzo appeso non
+//        tiene piu' il player fermo mezzo minuto, il refresh e' chirurgico.
+//     3) graceful-retry e fallback prevTxt SENZA limite di eta': playlist con
+//        segmenti gia' morti = 404 a raffica = freeze. Ora grazia 45s (scz
+//        120s: i suoi token vivono 7-10 min) e prevTxt solo se <=30s.
+//     4) ponte KO: prima cadeva tutto; ora serve l'ultima playlist buona
+//        entro 45s mentre il pool riprova (BRIDGE_GRACE_MS).
+//   - v16.0 resta alla base: guardia lingua vavoo (PMT ISO 639), resolve play3
+//     del catalogo ufficiale, ponte per daddy/ntv/s4u, provider fisso per
+//     canale, anti-block, cron keepalive ogni 5 minuti.
+// ============================================================================
 // TVNOW-CF v16.0 - GUARDIA LINGUA ITALIANA VAVOO + FAST-ZAP + ANTI-BLOCK:
 //   - GUARDIA LINGUA (diagnosi 19/12/2026): i backend vavoo servono la STESSA
 //     ID con audio diverso minuto per minuto (RSI La 1 = turco, F1 = tedesco,
@@ -172,10 +205,12 @@ const EXTRA_SEGS_MAX = 1;
 const BACKOFF_FAIL_MIN = 1;
 const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
-const SEG_TIMEOUT = 20000;  // v13.3: era 10s. I segmenti scz sono 6-13 MB e a
-// volte il primo byte arriva dopo 10-12s: a 10s il worker tagliava (504) e il
-// player restava nero. Sopra 8 MB il corpo va in streaming, quindi il timeout
-// riguarda solo l'attesa del primo byte.
+const SEG_TIMEOUT = 7000;   // v17.0: era 20s. Deadline del PRIMO BYTE (il
+// corpo poi scorre in streaming). Prima, con il buffer integrale, 20s
+// sembravano necessari; con lo streaming un pezzo appeso va tagliato presto:
+// refresh dell'URL e retry veloci, il player non aspetta mezzo minuto.
+const SEG_TIMEOUT_SCZ = 20000;  // v17.0: scz resta largo: primo byte osservato a 10-12s (pezzi 6-13MB)
+const STREAM_SEGS_MIN = 2*1024*1024;  // v17.0: sotto i 2MB buffer+validazione+cache; sopra: STREAMING
 // v13.1: deadline per provider. s4u a freddo: feeds 18s + gate 22s + watch
 // 20s + playlist 12s > 22s del v13.0 (che uccideva la stanza a meta' con
 // 'The operation was aborted' - log del 14/12). Altri provider: 30s.
@@ -201,9 +236,13 @@ const SEGFAIL_TTL = 60*1000, SEGFAIL_MAX = 3, SEGFAIL_EARLY = 1;
 const PL_CACHE_TTL = 500;
 const PL_STALE_MS = 2000;
 // --- v16.0: FAST-ZAP + GUARDIA LINGUA VAVOO --------------------------------
-// v16: cambio canale veloce MAI bloccato sul resolve: playlist recente
-// (<=30s) servita ALL'ISTANTE dalla cache mentre in bg si rinfresca.
-const FAST_ZAP_MS = 30000;
+// v17.0: FAST-ZAP RIMOSSO. La playlist stantia (fino a 30s) veniva servita
+// subito per risparmiare il resolve, ma ogni secondo di playlist vecchia e'
+// un secondo di dietro dal live che il player si porta per tutto il
+// collegamento (e la finestra che avanza a balzi = fame = blocchi). Ora la
+// cache serve SOLO se appena riscritta (<=1.2s): cambio canale istantaneo
+// dal secondo accesso (single-flight upstream) e playlist sempre fresca.
+const PL_FRESH_SERVE_MS = 1200;
 // v16: il resolve vavoo verifica AUDIO (descriptor ISO 639 nel PMT) e codec:
 // backend con audio sicuramente STRANIERO o H265 = respinto, si riparte con
 // un 302 play3 nuovo (altro backend). 'und' (nessun metadato) accettato.
@@ -253,7 +292,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v16.0';
+const VER = 'TVNOW-CF v17.0';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -572,7 +611,7 @@ const byteSamples=new Map(), freezeSamples=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
 let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
   hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
-  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, fastzap:0, langFlip:0 };
+  gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, freshServe:0, langFlip:0 };
 const cbHardBlock=new Map(), cbHardTrips=new Map();
 const cbPermBlock=new Map(), cbPermTrips=new Map();
 const skipUntil=new Map();
@@ -1072,14 +1111,23 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
       // fallback, cosi' checkFreshOrThrow non la scambia per un freeze.
       // v13.2: per s4u la vecchia playlist e' VELENO: contiene /p/<ticket>/
       // scaduto (visto 173s) -> player con segmenti 404. Meglio errore pulito.
-      if (prevTxt && !/^s4u\|/.test(key)) { plStaleAt.set(key,Date.now()); return prevTxt; }
+      // v17.0: la vecchia playlist torna SOLO se giovane (<=30s, e.t = quando
+      // era stata scaricata). Prima non c'era limite: una playlist di minuti
+      // prima = segmenti gia' morti = 404 a raffica = freeze.
+      if (prevTxt && Date.now()-e.t<30000 && !/^s4u\|/.test(key)) { plStaleAt.set(key,Date.now()); return prevTxt; }
       throw err;
     }); }
 function withSegSingleFlight(key,fn) {
   const e=segInflight.get(key);
-  if (e&&e.p&&!e.done&&Date.now()-e.t<25000) {
+  if (e&&e.p&&!e.done&&Date.now()-e.t<15000) {  // v17: era 25s: con timeout 7s il join non puo' durare un quarto d'ora
     segStat.joined++;
-    return e.p.then(()=>fn(), ()=>fn());
+    // v17.0: JOIN CON CADUTA A 1.2s. Il join serve quando il primo e' un warm
+    // che sta riempiendo la cache (val la pena aspettarlo). Ma da v17 i segmenti
+    // del player SCORRONO: aspettare un warm da 3-5MB per intero (=vecchio
+    // comportamento) ritardava il primo byte al player. Se il volo in corso non
+    // finisce entro 1.2s, il joiner parte per conto suo (streaming, primo byte
+    // subito). Il warm finisce comunque e lascia la copia in cache.
+    return withTimeout(e.p,1200,'join-warm').then(()=>fn(),()=>fn());
   }
   const entry={p:null,done:false,t:Date.now()};
   const p=fn();
@@ -1150,9 +1198,17 @@ async function fetchSegmentWithCache(target,h,range,opts) {
   const ct=r.headers.get('content-type')||'';
   if (r.status===200 && !range && isVideoCt(ct)) {
     const clh=parseInt(r.headers.get('content-length')||'0',10);
-    if (clh && clh>SEG_BUFFER_MAX) {
+    // v17.0 STREAMING: il player riceve il PRIMO BYTE appena l'origine lo manda,
+    // con il download origine->worker->player in PARALLELO. Prima il worker
+    // scaricava TUTTO il pezzo (fino a 24MB) e solo dopo lo serviva: consegna
+    // SERIALE = doppio del tempo reale -> underrun sistematico sui segmenti
+    // freschi (che per definizione non sono mai in cache). Buffer (con
+    // validazione + copia in cache) solo per i pezzi piccoli o per il warm in
+    // background; il grosso scorre.
+    const wantBuffer = (opts&&opts.mustBuffer) || (clh && clh<=STREAM_SEGS_MIN);
+    if (!wantBuffer) {
       segStat.bigStream++;
-      return { resp:r, fromCache:'origin-big' };
+      return { resp:r, fromCache:'stream' };
     }
     try {
       const buf=await r.arrayBuffer();
@@ -1263,7 +1319,9 @@ async function warmSeg(abs,ctx,force) {
   const h=getBrowserHeaders(ref,ch+'|'+prov);
   const o=ctx&&ctx.origin; if (o) h['Origin']=o;
   try {
-    const opt={ch,prov,timeoutMs:SEG_TIMEOUT};
+    // v17: il warm e' l'unico posto dove conviene BUFFERARE (riempie la Cache
+    // API): i pezzi serviti al player invece scorrono in streaming.
+    const opt={ch,prov,timeoutMs:prov==='scz'?SEG_TIMEOUT_SCZ:SEG_TIMEOUT,mustBuffer:true};
     if (prov==='s4u') opt.skipCfCache=true;  // v13.6: stessa strada della playlist
     await withSegSingleFlight(segCacheKey(abs)+'|r1',
       () => fetchSegmentWithCache(abs,h,null,opt));
@@ -1767,7 +1825,13 @@ const BRIDGE_KO_MAX=3;
 const BRIDGE_COOLDOWN_MS=90*1000;
 const BRIDGE_FASTFAIL_MS=6000;   // fallito sotto i 6s = wake/crash: vale un retry
 const BRIDGE_RETRY_MS=1200;
-const BRIDGE_SWR_MS=8000;       // playlist del ponte servite identiche per 8s
+// v17.0: il serve-stale del ponte (8s di playlist IDENTICHE) era delay +
+// fame al player (la finestra avanzava a balzi ogni 8s). Ora la cache serve
+// solo se <=1.2s e oltre si rivalida in linea (single-flight). s4u conserva
+// un passo di 6s: e' il provider fragile anti-burst, non si martella.
+const BRIDGE_FRESH_MS=1200;
+const BRIDGE_S4U_FRESH_MS=6000;
+const BRIDGE_GRACE_MS=45000;    // v17.0: ponte KO -> ultima playlist buona (segmenti ancora vivi)
 // v14.23: il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma
 // il canale/fonte e' KO (410 provider ended, 503 loro, ban NTV...). Quello NON
 // e' un KO del ponte: non avvelena il pool, non si ritenta a freddo e resta in
@@ -1823,14 +1887,18 @@ async function bridgePlaylist(base,qs,ua,msTot) {
     throw new Error('ponte: '+err+' | retry HTTP '+r2.status);
   } catch (e2) { throw new Error('ponte: '+err+' | retry '+((e2&&e2.message)||e2)); }
 }
-// SWR + single-flight per la playlist del ponte: N spettatori sullo stesso
-// canale generano UNA chiamata al ponte ogni BRIDGE_SWR_MS (le playlist del
-// ponte hanno i segmenti gia' puntati al ponte: 8s di margine su biglietti
-// da 150s e' sicurissimo). Le entry viaggiano in plCache (LRU/cleanup esistenti).
+// v17.0: single-flight per la playlist del ponte: N spettatori sullo stesso
+// canale generano UNA chiamata al ponte per ciclo di playlist (passo da
+// spettatore vero). La cache serve SOLO se appena riscritta (<=BRIDGE_FRESH_MS;
+// s4u <=6s: anti-burst) e se il ponte vacilla subentra l'ultima playlist
+// buona entro 45s (BRIDGE_GRACE_MS) mentre il retry va avanti: lo stream non
+// muore per un singhiozzo del ponte. Le entry viaggiano in plCache (LRU).
 function bridgePlaylistSwr(base,qs,ua,msTot,ckKey) {
   if (!ckKey) return bridgePlaylist(base,qs,ua,msTot);
+  const isS4U=/^ponte\|s4u\|/.test(ckKey);
+  const FRESH=isS4U?BRIDGE_S4U_FRESH_MS:BRIDGE_FRESH_MS;
   const ent=plCache.get(ckKey);
-  if (ent&&Date.now()-ent.t<BRIDGE_SWR_MS) { segStat.swr++; return Promise.resolve(ent.txt); }
+  if (ent&&Date.now()-ent.t<FRESH) { segStat.swr++; return Promise.resolve(ent.txt); }
   // v14.23: fonte KO ricordata 30s -> il canale morto non martella il ponte
   const se=bridgeSrcErr.get(ckKey);
   if (se&&Date.now()-se.t<BRIDGE_SRCERR_MS) return Promise.reject(se.e);
@@ -1842,6 +1910,14 @@ function bridgePlaylistSwr(base,qs,ua,msTot,ckKey) {
         if (bridgeSrcErr.size>200) { const cut=Date.now()-BRIDGE_SRCERR_MS;
           for (const [k,v] of bridgeSrcErr) if (v.t<cut) bridgeSrcErr.delete(k); }
         bridgeSrcErr.set(ckKey,{t:Date.now(),e});
+        throw e;
+      }
+      // v17.0: ponte KO (rete/wake/crash) ma playlist recente: servila, i suoi
+      // segmenti sono ancora vivi e il player non si accorge di niente.
+      if (ent&&Date.now()-ent.t<BRIDGE_GRACE_MS) {
+        segStat.gracefulReset++;
+        log('ponte KO: playlist in grazia '+ckKey+' ('+Math.round((Date.now()-ent.t)/1000)+'s)');
+        return ent.txt;
       }
       throw e;
     })
@@ -1858,6 +1934,60 @@ function bridgeStateText() {
       (st.consec?' | ko x'+st.consec:'')+(st.ko?' (ult '+Math.round((now-st.ko)/1000)+'s fa)':''));
   }
   return out.join(' | ');
+}
+// v17.0: TRIM della playlist del ponte. Solo testo: le URL dei segmenti NON si
+// toccano (daddy/s4u devono restare puntati al ponte perche' il token e'
+// legato all'IP del ponte). Il ponte passa la finestra COMPLETA della CDN
+// (spesso 4-8 segmenti): un player che non onora EXT-X-START partiva fino a
+// N-1 segmenti dietro il live. Qui si tengono gli ultimi K, MEDIA-SEQUENCE
+// scalata del numero di pezzi tolti e START negativo (live edge).
+function bridgeTrimPl(txt, keepN) {
+  try {
+    txt=String(txt);
+    if (/#EXT-X-STREAM-INF/.test(txt)) return txt;   // master: intoccabile
+    const lines=txt.split(/\r?\n/);
+    const headerRe=/^#(EXTM3U|EXT-X-(VERSION|MEDIA-SEQUENCE|TARGETDURATION|PLAYLIST-TYPE|INDEPENDENT-SEGMENTS|ALLOW-CACHE|START|DISCONTINUITY-SEQUENCE|MAP|DEFINE|SERVER-CONTROL|PART-INF|SKIP))/i;
+    const head=[], groups=[];
+    let pre=[], cur=null, seenUri=false;
+    for (const raw of lines) {
+      const t=raw.trim(); if (!t) continue;
+      if (t.startsWith('#')) {
+        if (!cur) {
+          if (!groups.length && !seenUri && headerRe.test(t)) head.push(t);
+          else if (!/^#EXTINF/i.test(t)) pre.push(t);
+          else cur={pre, tags:[t], uri:null};
+        } else cur.tags.push(t);
+      } else {
+        if (!cur) cur={pre, tags:[], uri:null};
+        cur.uri=t; groups.push(cur); pre=[]; cur=null; seenUri=true;
+      }
+    }
+    if (!groups.length) return txt;
+    const want=Math.max(1,Math.min(keepN,groups.length));
+    const dropped=groups.length-want;
+    const kept=groups.slice(-want);
+    // scala MEDIA-SEQUENCE dei pezzi tolti in testa (il player continua da dove era)
+    const seqI=head.findIndex(h=>/^#EXT-X-MEDIA-SEQUENCE:/i.test(h));
+    if (seqI>=0&&dropped>0) {
+      const n=parseInt(head[seqI].split(':')[1],10);
+      if (Number.isFinite(n)) head[seqI]='#EXT-X-MEDIA-SEQUENCE:'+(n+dropped);
+    }
+    // START negativo = live edge (target/2, tra 1.5 e 3s dalla fine)
+    const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
+    const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
+    const off=Math.round(Math.min(3,Math.max(1.5,target/2))*10)/10;
+    const out=[];
+    for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
+    out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
+    let first=true;
+    for (const g of kept) {
+      for (const p of g.pre) { if (first && /^#EXT-X-DISCONTINUITY$/i.test(p.trim())) continue; out.push(p); }
+      for (const t of g.tags) out.push(t);
+      out.push(g.uri);
+      first=false;
+    }
+    return out.join('\n')+'\n';
+  } catch (e) { return String(txt); }
 }
 const S4U_FEEDS_TTL = 120 * 1000;      // feed-list
 const S4U_GATE_TTL = 1500 * 1000;      // rinnovo clearance a 25' (ttl server 1800s)
@@ -2650,14 +2780,14 @@ async function live(u,P,env,legacy) {
 
   const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
 
-  // v16.0: playlist servita dal PONTE: (a) EXT-X-START al live edge (delay
-  // minimo: il player parte dall'ultimo segmento), (b) copia in plCache con
-  // chiave del canale -> FAST-ZAP e graceful-retry funzionano anche per i
-  // provider via ponte (daddy/ntv/s4u): se il ponte vacilla lo stream non muore.
+  // v17.0: playlist servita dal PONTE: (a) TRIM della finestra (daddy/ntv 2
+  // segmenti, s4u 4: il ponte passa la finestra intera della CDN e il player
+  // partiva fino a 6+ segmenti dietro il live) e EXT-X-START NEGATIVO = live
+  // edge (RFC 8216: offset 0/positivo = inizio playlist = segmento PIU' VECCHIO),
+  // (b) copia in plCache con chiave del canale -> serve-fresco (<=1.2s) e
+  // graceful-retry funzionano anche per i provider via ponte.
   function bridgeServe(ck,txt) {
-    let out=String(txt);
-    if (out.startsWith('#EXTM3U')&&!out.includes('#EXT-X-START'))
-      out=out.replace(/^#EXTM3U\r?\n/,'#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n');
+    const out=bridgeTrimPl(txt, chosen==='s4u'?4:2);
     plCacheSet(ck,out);
     lastWin.set(winKey,{prov:chosen,t:Date.now()});
     return R(out,200,HLS_NO_CACHE());
@@ -3056,20 +3186,19 @@ async function live(u,P,env,legacy) {
       return R(out,200,HLS_NO_CACHE());
     }
   };
-  // v16.0: FAST-ZAP. Oltre alla finestra SWR normale, una playlist recente
-  // (<=30s) viene servita ALL'ISTANTE dalla cache mentre in background si
-  // rinfresca: il cambio canale veloce non aspetta MAI il resolve (il player
-  // vede pochi ms) e l'origine riceve comunque UNA fetch per ciclo, non una
-  // per zapping. ?nf=1 forza il resolve completo (diagnostica).
-  if (lw) {
-    const ck=ckOf(chosen);
-    const ent=plCache.get(ck);
-    const age=Date.now()-lw.t;
-    if (ent&&age<PL_STALE_MS) { segStat.swr++; return R(ent.txt,200,HLS_NO_CACHE()); }
-    if (ent&&age<FAST_ZAP_MS&&SUB_BUDGET>6&&chosen!=='scz'&&!u.searchParams.get('nf')) {
-      segStat.fastzap++;
-      bg(async()=>{ try { const fn=provs[chosen]; if (fn) await fn({revalidate:true}); } catch (e) {} });
-      return R(ent.txt,200,HLS_NO_CACHE());
+  // v17.0: FRESHEZZA ASSOLUTA. La cache serve SOLO una playlist appena riscritta
+  // (<=1.2s): ogni secondo di playlist stantia e' un secondo di delay che il
+  // player si porta dietro per tutto il collegamento (il FAST-ZAP v16 serviva
+  // fino a 30s di eta' = ingresso fino a 30s dietro il live). Oltre la finestra
+  // la richiesta rivalida IN LINEA il provider: con il single-flight (playlist
+  // upstream e ponte) N player generano UNA sola fetch per ciclo, identico a
+  // uno spettatore vero. Il cambio canale resta istantaneo dal secondo accesso.
+  // ?nf=1 salta la cache fresca (diagnostica).
+  if (!u.searchParams.get('nf')) {
+    const ent0=plCache.get(ckOf(chosen));
+    if (ent0&&Date.now()-ent0.t<PL_FRESH_SERVE_MS) {
+      segStat.freshServe++;
+      return R(ent0.txt,200,HLS_NO_CACHE());
     }
   }
 
@@ -3126,7 +3255,10 @@ async function live(u,P,env,legacy) {
     const ent=plCache.get(ck);
     if (ent) {
       const age=Date.now()-ent.t;
-      const graceMs = chosen==='s4u' ? 45000 : 120000;
+      // v17.0: grazia 45s per TUTTI tranne scz (120s: i suoi token playback
+      // vivono 7-10 min). Prima 120s anche su daddy/vavoo/ntv: playlist con
+      // segmenti gia' morti (token ruotato) = 404 a raffica = freeze.
+      const graceMs = chosen==='scz' ? 120000 : 45000;
       if (age<graceMs) {
         const gk='gr:'+winKey;
         const n=gracefulRetriedMap.get(gk)||0;
@@ -3334,7 +3466,15 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   let version=p.upVersion||1;
   if (p.map&&version<6) version=6;
   const out=['#EXTM3U','#EXT-X-VERSION:'+version,'#EXT-X-TARGETDURATION:'+p.upTarget,'#EXT-X-MEDIA-SEQUENCE:'+seq];
-  out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');  // v10.44: forza player al live edge
+  // v17.0: START NEGATIVO = LIVE EDGE. RFC 8216: TIME-OFFSET positivo/0 =
+  // dall'INIZIO della playlist (= segmento piu' VECCHIO della finestra!),
+  // NEGATIVO = dalla FINE dell'ultimo segmento (= live edge). Il v16 serviva
+  // TIME-OFFSET=0 credendolo il live edge: era il principale responsabile
+  // del delay (i player che onorano il tag partivano a inizio finestra).
+  {
+    const off=Math.round(Math.min(3,Math.max(1.5,(p.upTarget||4)/2))*10)/10;
+    out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
+  }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
   if (p.map) {
     const mu=(p.map.match(/URI="([^"]+)"/)||[])[1];
@@ -3472,7 +3612,7 @@ async function seg(u,req,env) { countReq('seg');
   while (attempts<maxAttempts) {
     attempts++;
     validatedBuf=null;
-    const o2={ch,prov,timeoutMs:SEG_TIMEOUT};
+    const o2={ch,prov,timeoutMs:prov==='scz'?SEG_TIMEOUT_SCZ:SEG_TIMEOUT};
     // v13.6: per s4u niente tier cache CF (esce da un altro indirizzo del
     // biglietto -> 'fuck off'). Il cache API (caches.default) resta attivo.
     if (prov==='s4u') o2.skipCfCache=true;
@@ -3546,16 +3686,23 @@ async function seg(u,req,env) { countReq('seg');
     // (prima solo al secondo tentativo: il primo pezzo guasto passava).
     if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf)) {
       try {
-        const ab = signed.buf || await r.arrayBuffer();
-        const v = validateSegment(new Uint8Array(ab));
-        if (!v.ok) {
-          segStat.segCorrupt++;
-          log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);
-          recordSegFail(ch,prov);
-          if (attempts<maxAttempts) continue;
-          return R('upstream corrotto: '+v.reason,502,TXT());
+        // v17.0: buffer di controllo solo se piccolo (<=STREAM_SEGS_MIN) o gia'
+        // in memoria; i grandi restano in streaming (valutarli tutti = di nuovo
+        // il buffer integrale che gelava il player).
+        let ab = signed.buf || null;
+        if (!ab && parseInt(r.headers.get('content-length')||'0',10)<=STREAM_SEGS_MIN)
+          ab=await r.arrayBuffer();
+        if (ab) {
+          const v = validateSegment(new Uint8Array(ab));
+          if (!v.ok) {
+            segStat.segCorrupt++;
+            log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);
+            recordSegFail(ch,prov);
+            if (attempts<maxAttempts) continue;
+            return R('upstream corrotto: '+v.reason,502,TXT());
+          }
+          validatedBuf = ab;
         }
-        validatedBuf = ab;
       } catch (e) {}
     }
     if (!r.ok&&!range) { recordSegFail(ch,prov);
@@ -3578,6 +3725,11 @@ async function seg(u,req,env) { countReq('seg');
   };
   const cr=r.headers.get('content-range');
   if (cr) hh['content-range']=cr;
+  // v17.0: streaming con lunghezza dichiarata (il player dimensiona il buffer)
+  if (!validatedBuf && !(signed && signed.buf)) {
+    const clH=r.headers.get('content-length');
+    if (clH) hh['content-length']=clH;
+  }
   const outBuf = validatedBuf || (signed && signed.buf);
   if (outBuf) {
     hh['content-length']=String(outBuf.byteLength);
@@ -4291,7 +4443,7 @@ function debug() {
                    'segsMin 6 | freeze max(60s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'v16 FAST-ZAP='+segStat.fastzap+' (playlist recenti servite subito) | flip lingua vavoo='+segStat.langFlip,
+    'v17 LIVE-EDGE: serve-fresco='+segStat.freshServe+' (<=1.2s) | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip,
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
@@ -4414,7 +4566,7 @@ function uso(P) { return [VER,'',
     '          Provider KO -> HTTP 503 pulito (niente schermo nero),',
     '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
     '  /live?ch=<slug>                provider FISSO del canale (nessun fallback)',
-    '  /live?ch=<slug>&nf=1           v16: forza il resolve (salta FAST-ZAP cache)',
+    '  /live?ch=<slug>&nf=1           v17: forza il resolve (salta la cache fresca 1.2s)',
     '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
     '  /scz?ch=<slug>                 solo provider ScoreZone (FHD primo)',
     '  /sz?ch=<slug o nome>           v12.2: ALIAS di /scz (playlist repo)',
@@ -4442,10 +4594,14 @@ function uso(P) { return [VER,'',
     'v14.22: DADDY solo player 2 (catene Turnstile e hdm1 rimosse), NTV via',
     '       ponte NTV_BRIDGE (IP fisso: niente ban switch), VAVOO re-resolve su',
     "       caduta playlist, fallback incrociati eliminati (daddy e' daddy).",
-    'v16.0:   FAST-ZAP (cambio canale <=30s servito subito + refresh in bg),',
-    '       guardia LINGUA VAVOO (backend non-italiani/H265 scartati in',
-    '       automatico, catalogo: priorita gruppo Italy), EXT-X-START su tutte',
-    '       le playlist (anche via ponte), refresh segmento vavoo (token).',''].join('\n'); }
+    'v16.0:   guardia LINGUA VAVOO (backend non-italiani/H265 scartati in',
+    '       automatico, catalogo: priorita gruppo Italy), refresh segmento vavoo',
+    '       (token nuovo, stessa URL).',
+    'v17.0:   LIVE EDGE VERO: EXT-X-START NEGATIVO (0 = inizio playlist, non',
+    '       il live edge!), TRIM playlist ponte a 2 segmenti, playlist sempre',
+    '       fresche (mai stantie: FAST-ZAP/SWR eliminati, rivalida in linea),',
+    '       segmenti in STREAMING (niente buffer integrale), timeout seg 7s,',
+    '       grazia 45s e ponte KO con playlist buona.',''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8', ...CORS() }; }
