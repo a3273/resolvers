@@ -4304,8 +4304,6 @@ if(Hls.isSupported()){
       if(be>t+2){v.currentTime=be-1.5;st.textContent='Salto al buffer';st.className='load';}
       else{st.textContent='Recupero automatico '+fixed;st.className='load';
         try{h.stopLoad();h.startLoad();}catch(e){}}
-      else{st.textContent='Recupero automatico '+fixed;st.className='load';
-        try{h.stopLoad();h.startLoad();}catch(e){location.reload();}}
       v.play().catch(function(){});
     }},1000);
 }else if(v.canPlayType('application/vnd.apple.mpegurl')){st.textContent='Safari';st.className='ok';v.src=src;}
