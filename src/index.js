@@ -1,4 +1,34 @@
 // ============================================================================
+// TVNOW-CF v1.7 - DELAY 20-30s + AVVIO SENZA BLOCCHI + H264 DEFAULT (21/12/2026)
+//   BASE: v1.6 INTERA. Firme e mappatura canali INVARIATE. Interventi:
+//   (1) DELAY 20-30s: la catena del ritardo era [lag fonte + sync player +
+//       buffer]. Agite su TUTTI i tre anelli: (a) VAVOO_LAG_OK 45->22s: un
+//       backend vavoo piu' di 22s dietro il live viene scartato PRIMA (la
+//       guardia flippa su un backend fresco; ultimo round = si serve comunque,
+//       il canale non muore mai); LAG_BAD_S 45->25 (memo lag per /debug e
+//       guardie). (b) sync player = 1 segmento ma CAP 8s (era 10) e maxLat =
+//       sync+12 (era +15): il catch-up 1.5x parte 3s prima, senza seek.
+//       (c) EXT-X-START invariato (live edge, gia' a posto).
+//   (2) AVVIO: al PRIMO serve della playlist (non durante refresh/pump/zap)
+//       il worker ATTENDE il warm dell'ultimo segmento con tetto 2s (era
+//       tutto bg da v10.46): la prima richiesta /seg del player trova quasi
+//       sempre la cache calda = niente schermata Caricamento a inizio canale.
+//       Il tetto 2s limita il costo sul refresh estremamente raro.
+//   (3) H264 DEFAULT: strict264 ora e' ATTIVO DI DEFAULT su /live e /player
+//       (opt-out: &strict264=0 oppure &hevc=1). Il master-rewrite toglie le
+//       varianti HEVC quando esistono varianti AVC, /seg' stripHevc toglie
+//       /hevc/ e codec=h265 dalle URL, e probeH265 segnala i segmenti che
+//       mentono sui codec. NOTA ONESTA': la TRASCODIFICA reale H265->H264
+//       non e' possibile in un worker Cloudflare (niente ffmpeg, CPU e tempo
+//       limitati): se una fonte offre SOLO HEVC, i segmenti restano HEVC e
+//       il player li segna in /diag. Nessun canale viene buttato: si serve
+//       comunque, con log chiaro.
+//   (4) PLAYER: startFragPrefetch=true (il primo fragment parte mentre il
+//       manifest viene analizzato) e abrEwmaDefaultEstimate alzato: avvio
+//       piu' rapido a livello stabile, meno ABR bounce a inizio stream.
+// ============================================================================
+
+// ============================================================================
 // TVNOW-CF v1.6 - DELAY SOTTOZERO + ANTI-SCATTI (21/12/2026)
 //   BASE: file utente v1.5 (v1.4 + 7 fix: srcDead>cache, grazia reale, sync
 //   1.5x, no reload, doppio else). TUTTO QUELLO FUNZIONANTE RESTA. In piu':
@@ -381,9 +411,11 @@ const vavooBadUrls = new Map();      // hash(url playlist) -> {t} backend respin
 // campo 21/12: stesso canale, backend da 7s a 1369s dietro il live. La soglia
 // OK e' 45s; il flip usa il giro della guardia lingua. Il marker vavooLagBad
 // vale SOLO 3s (salto morbido dentro lo stesso giro di resolve): cosi' se un
+// v1.7: soglia OK 22s (era 45): obiettivo delay 20-30s. Il flip usa il giro
+// della guardia lingua.
 // canale ha UN solo backend (anche in ritardo) l'ultimo round lo serve comunque
 // = il canale NON muore mai per colpa della guardia lag.
-const VAVOO_LAG_OK = 45;              // oltre: si prova un backend piu' fresco
+const VAVOO_LAG_OK = 22;              // v1.7: oltre si prova un backend piu' fresco (era 45)
 const VAVOO_LAG_SKIP_MS = 3000;      // salto del backend nel resolve: solo richiesta corrente
 const VAVOO_LAG_FLIP_COOLDOWN = 5*60*1000;  // anti-flapping: max 1 flip lag per canale ogni 5'
 const vavooLagBad = new Map();        // vavooBadKey -> {t,lag} backend appena scartato per lag
@@ -431,7 +463,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v1.6';
+const VER = 'TVNOW-CF v1.7';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -901,7 +933,7 @@ let lastCleanupLive = 0;
 const NO_BUST_TTL=30*60*1000;
 const noBustHosts=new Map();
 const lagMemo=new Map();
-const LAG_BAD_S=45, LAG_TTL_MS=5*60*1000;
+const LAG_BAD_S=25, LAG_TTL_MS=5*60*1000;   // v1.7: 25 (era 45): obiettivo delay 20-30s
 const h265Memo=new Map();
 const H265_TTL = 30*60*1000;
 const segInflight=new Map();
@@ -1543,10 +1575,18 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     const rest=toWarm.slice(1);
     // v10.46: awaitFirst sync RIMOSSO. Era la causa degli scatti iniziali
     // (worker attendeva 2.5s il primo segmento prima di rispondere).
-    // Ora solo bg warm: la playlist torna subito al player, il primo segmento
-    // viene cachato in background. Player fa la prima richiesta /seg e nel
-    // frattempo la cache si sta riempiendo.
-    try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
+    // v1.7: ripristino SOLO per il primo serve a freddo, con TETTO 2s: la
+    // prima richiesta /seg del player trova la cache calda = niente schermata
+    // 'Caricamento...' a inizio canale. Refresh/pump/zap restano solo bg
+    // (la playlist torna subito, zero costo sui refresh).
+    if (!(ctx&&(ctx.refresh||ctx.quick))&&!zapActive()) {
+      try { await Promise.race([
+        warmSeg(absSegUrl(first.url,baseUrl),ctx).catch(()=>{}),
+        new Promise(r=>setTimeout(r,2000))
+      ]); } catch (e) {}
+    } else {
+      try { bg(() => warmSeg(absSegUrl(first.url,baseUrl),ctx)); } catch (e) {}
+    }
     for (const s of rest) {
       try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
     }
@@ -3042,7 +3082,8 @@ async function live(u,P,env,legacy) {
   const c=findCh(q);
   if (!c) return R('ERRORE 404: canale non mappato: "'+q+'"\n\n'+elencoCanali(),404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  const strict264=u.searchParams.get("strict264")==="1";
+  // v1.7: H264 DI DEFAULT su /live (opt-out: &strict264=0 oppure &hevc=1)
+  const strict264=!(u.searchParams.get("strict264")==="0"||u.searchParams.get("hevc")==="1");
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
@@ -3904,7 +3945,7 @@ function epochLagOf(p) {
     let tot = 0;
     for (const s of p.segs) tot += (s.dur || p.upTarget || 4);
     const lag = Date.now()/1000 - (p.upSeq + tot);
-    if (lag < -60 || lag > 86400) return null;     // implausibile: base arbitraria (24h tetto: i replay esistono)
+    if (lag < -60 || lag > 7200) return null;      // v1.7: oltre 2h = replay/arbitrario (commento allineato al codice)
     return Math.max(0, lag);
   } catch (e) { return null; }
 }
@@ -4404,7 +4445,8 @@ async function player(u,P) {
   const c=findCh(ch);
   if (!c) return R('Canale non trovato: '+ch,404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  const strict264=u.searchParams.get("strict264")==="1";
+  // v1.7: H264 DI DEFAULT. Opt-out: &strict264=0 oppure &hevc=1
+  const strict264=!(u.searchParams.get("strict264")==="0"||u.searchParams.get("hevc")==="1");
   const d=parseInt(u.searchParams.get('d')||'0',10);
   const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   // v13.8: la durata vera del pezzo puo' essere nota per QUALSIASI provider
@@ -4421,8 +4463,11 @@ async function player(u,P) {
   // test sul campo mostrano finestre vavoo congelate 25-35s (upstream a
   // raffiche): tagliare il runway sotto i ~20s esporrebbe a stalli periodici.
   // maxLat -10s: il catch-up scatta prima (a 1.15x, piu' dolce).
-  const sync=Math.max(5,Math.min(10,Math.round(sd)));   // v1.6: ~1 segmento dal bordo (era 1.5x cap 12): -2/6s di delay. 1 segmento = il pezzo che suono e' gia' completo e quasi sempre in cache
-  const maxLat=sync+15;   // v1.6: era +12. Con catch-up 1.5x una pausa upstream si recupera accelerando, senza arrivare al SEEK forzato (il seek = il miniscatto)
+  // v1.7: sync ~1 segmento CAP 8s (era cap 10) e maxLat sync+12 (era +15):
+  // obiettivo delay 20-30s. Il catch-up 1.5x riparte prima; niente seek = no
+  // miniscatti. min 4: sotto, anche il primo pezzo e' freddo.
+  const sync=Math.max(4,Math.min(8,Math.round(sd)));
+  const maxLat=sync+12;   // v1.7: era +15
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -4445,8 +4490,9 @@ if(Hls.isSupported()){
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.5,
     maxBufferLength:30,  // v1.2: era 20. Piu' runway contro le pause upstream 25-35s
     maxMaxBufferLength:60,   // v1.2: era 45
+    startFragPrefetch:true,  // v1.7: il primo fragment parte durante il parse del manifest (avvio piu' rapido)
     maxBufferSize:200000000,maxBufferHole:0.3,capLevelToPlayerSize:true,autoStartLoad:true,
-    startLevel:-1,abrEwmaDefaultEstimate:1200000,
+    startLevel:-1,abrEwmaDefaultEstimate:1500000,   // v1.7: avvio a livello stabile, meno ABR bounce
     manifestLoadingTimeOut:20000,manifestLoadingMaxRetry:8,manifestLoadingRetryDelay:600,
     levelLoadingTimeOut:20000,levelLoadingMaxRetry:8,levelLoadingRetryDelay:600,
     fragLoadingTimeOut:30000,fragLoadingMaxRetry:8,fragLoadingRetryDelay:600,
