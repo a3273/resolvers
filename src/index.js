@@ -1,7 +1,29 @@
 // ============================================================================
-// TVNOW-CF v1.5 - DELAY SOTTOZERO + ANTI-ZAPPING + H264 DI DEFAULT (21/12/2026)
-//   (questa e' la v1.5 COMPLETA: VER='TVNOW-CF v1.5', changelog v1.5 piu'
-//    sotto in fondo a questo blocco; sotto resta lo storico v1.4)
+// TVNOW-CF v1.5 - ANTI-CARICAMENTO + DELAY BASSO (21/12/2026)
+//   BASE: v1.4 INTERA. Solo fix puntali, firme e mappatura canali INVARIATE:
+//   (1) FIX CRITICO /player: nel recupero automatico era rimasto un DOPPIO
+//       else (residuo dell'unione v1.3/v1.4) = SyntaxError nel JS generato:
+//       hls.js non partiva MAI, il video restava su 'Caricamento...' per
+//       sempre. Unificato il ramo (stopLoad/startLoad, niente reload).
+//   (2) NIENTE location.reload nel player: i due punti rimasti (playhead NaN
+//       e catch) ora saltano nel buffer / tryPlay / stopLoad-startLoad. Il
+//       reload ricomincia da capo = schermata di caricamento infinita.
+//   (3) DELAY PLAYER dimezzato: liveSyncDuration = 1.5x segDur (min 6 max 12,
+//       era 2x min 8 max 20) e liveMaxLatencyDuration = sync+12 (era +30).
+//       Il delay resta PER PROVIDER (segDur misurato); il catch-up 1.15x
+//       riparte prima e tiene la coda corta senza strappi.
+//   (4) MORTE DICHIARATA > CACHE: il cache-serve (fresco e emergency) ora
+//       salta un provider memoizzato 'fonte morta' (srcDead): prima una
+//       finestra congelata appena messa in cache veniva ri-servita 'fresca'
+//       per tutta la grazia eludendo il fallback = caricamento infinito.
+//       bridgeServe inoltre NON ripiomba in plCache la finestra congelata
+//       nel momento in cui dichiara la morte della fonte.
+//   (5) GRAZIA STALE REALE per provider nel graceful retry (v17: 45s per
+//       tutti): vavoo 20s (i token sunshine muoiono prima), ntv/daddy 35s,
+//       s4u 45s (biglietto 150s). Servire playlist piu' vecchie = 404 a
+//       raffica = freeze.
+// ============================================================================
+// TVNOW-CF v1.4 - ANTI-FREEZE + DELAY MINIMO (21/12/2026)
 //   BASE: v1.2 INTERA (v1.3 scartata: cambi di firma = canali KO in linea).
 //   Solo interventi chirurgici, firme INVARIATE:
 //   (1) TIMESTAMP ONESTO in plCacheSet: l'eta' di una finestra si azzera SOLO
@@ -101,16 +123,6 @@
 //   vavoo, EXT-X-START live edge, /seg con retry+rinnovo token, catene
 //   provider, nessun vecchio provider chiuso (eliminato in v1.0).
 // ============================================================================
-// TVNOW-CF v1.5 - DELAY SOTTOZERO + ANTI-ZAPPING + H264 DI DEFAULT:
-//   - sync 1.5 seg dal bordo (era 2) + liveSyncOnStallIncrease: delay al
-//     minimo SOSTENIBILE (se arriva uno stallo il bordo arretra da solo)
-//   - pump 2s (era 2.5s), EXT-X-START target/4, retry frag 300ms
-//   - ANTI-AFFATICAMENTO ZAPPING: >=3 canali sfogliati in 12s -> niente
-//     keepalive/prewarm/probe, warm leggero, pump in uscita a 10s
-//   - H264 DI DEFAULT (strict264=0 per disattivare) + /m3u con &strict264=1
-//   - FIX: doppio else nel recupero automatico del player (v1.4 = SyntaxError
-//     = pagina /player KO)
-// ============================================================================
 // TVNOW-CF v14.22 - DADDY SOLO PLAYER 2 + NTV VIA PONTE:
 //   - il player 2 (cast -> reportswop _econfig -> CDN 7odxv0l067ka:8443) e'
 //     l'unica via daddy; il token ?s= e' legato all'IP che ha aperto l'embed:
@@ -125,56 +137,6 @@ const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) { MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); return; } } catch (e) {}
   try { Promise.resolve().then(fn).catch(() => {}); } catch (e2) {} };   // v1.4: evento chiuso -> detached best effort
-// --- v1.5: ANTI-AFFATICAMENTO ZAPPING ---------------------------------------
-// Un utente che sfoglia i canali velocemente genera raffiche di /live a freddo
-// (resolve inline) + pump + keepalive + probe per canali che guardera' per
-// 2-3 secondi: e' il carico che stanca l'isolate (budget subrequest, CPU) e
-// poi si paga sugli scatti di TUTTI gli spettatori. Rilevato lo zapping
-// (>=3 slug distinti con poll /live negli ultimi 12s nella stessa isolate) il
-// worker entra in "modalita' zapping" per 12s: niente fette di keepalive,
-// niente prewarm, niente probe H265, warm ridotto al percorso leggero e i
-// pump dei canali abbandonati escono subito. Chi guarda davvero (2+ poll sul
-// canale, o /seg recenti) mantiene TUTTO il servizio.
-const liveReqSeen = new Map();   // slug -> [t,...] ultimi poll /live
-const segReqSeen = new Map();    // slug -> t ultimo /seg (il player scarica pezzi)
-let zapUntil = 0;
-function noteZapLive(slug) {
-  try {
-    if (!slug) return;
-    const now = Date.now();
-    let a = liveReqSeen.get(slug);
-    if (!a) { a = []; liveReqSeen.set(slug, a); }
-    a.push(now);
-    while (a.length && now - a[0] > 30000) a.shift();
-    if (liveReqSeen.size > 400) {
-      for (const [k, arr] of liveReqSeen) {
-        const last = arr[arr.length - 1] || 0;
-        if (now - last > 60000) liveReqSeen.delete(k);
-      }
-    }
-    let distinct = 0;
-    for (const arr of liveReqSeen.values()) {
-      if (arr.some(t => now - t < 12000)) distinct++;
-    }
-    if (distinct >= 3) zapUntil = now + 12000;
-  } catch (e) {}
-}
-const zapActive = () => Date.now() < zapUntil;
-// v1.5: il canale e' davvero guardato (non uno zap-through)? 3+ poll /live
-// negli ultimi 30s (chi guarda fa un poll ogni 2-5s = 6+; chi sfoglia 1-2),
-// oppure un /seg recente.
-function segHeatOk(slug) {
-  try {
-    if (!slug) return false;
-    const sr = segReqSeen.get(slug);
-    if (sr && Date.now() - sr < 20000) return true;
-    const a = liveReqSeen.get(slug) || [];
-    let n = 0; const now = Date.now();
-    for (const t of a) if (now - t < 30000) n++;
-    return n >= 3;
-  } catch (e) { return false; }
-}
-
 function withTimeout(p, ms, label) {
   let t;
   const to = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label || 'timeout')), ms); });
@@ -196,10 +158,7 @@ export default { async fetch(req, env, ctx) {
     // caldo. Il cron vero (se configurato) continua a fare i passaggi pieni.
     // v1.4: SOLO su /live. Dentro /seg il keepalive rubava subrequest
     // all'evento che sta servendo il segmento = 'Too many subrequests' = freeze.
-    if (path === '/live') { try { const qc=u.searchParams.get('ch')||u.searchParams.get('c')||''; if (qc) noteZapLive(qc); } catch (e) {} }
-    // v1.5: durante lo zapping niente fette di keepalive: il budget serve ai
-    // resolve a freddo dei canali che l'utente sta sfogliando.
-    if (AUTO_KA_ON_TRAFFIC && path === '/live' && SUB_BUDGET > 42 && !zapActive()) autoKaSlice(env);
+    if (AUTO_KA_ON_TRAFFIC && path === '/live' && SUB_BUDGET > 42) autoKaSlice(env);
     if (req.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: {
         'access-control-allow-origin': '*',
@@ -307,8 +266,8 @@ const PL_STALE_MS = 2000;
 //   PL_FRESH:   eta' per servire senza toccare il pump (gia' in corsa)
 //   PL_GRACE:   eta' massima per servere comunque (il pump sta arrivando);
 //               oltre si rivalida in linea (cold start o guasto vero)
-const PL_CADENCE = { vavoo:2000, daddy:2000, ntv:2000, s4u:5000 };  // v1.5: 2.5->2s: finestra piu' giovane = bordo visibile prima (s4u fragile: resta 5s)
-const PL_FRESH   = { vavoo:2000, daddy:2000, ntv:2000, s4u:5000 };  // v1.5: allineato alla cadence 2s
+const PL_CADENCE = { vavoo:2500, daddy:2500, ntv:2500, s4u:5000 };  // v1.4: delay minimo (single-flight sul ponte)
+const PL_FRESH   = { vavoo:2500, daddy:2500, ntv:2500, s4u:5000 };
 // v1.1: grace per provider quando l'upstream e' lento. Il WARM-KEEP estende
 // tutto a 45s: finche' esiste una playlist buona <=45s il poll NON va in
 // linea, NON cambia provider e NON risponde 503 (il muro dei 30s era anche
@@ -350,11 +309,11 @@ function vavooBadKey(u) {
     return p.hostname+'|'+hash;
   } catch (e) { return String(u); }
 }
-const PLAYLIST_FRESH_MS = 2000;  // v1.5: allineato alla cadence 2s del pump (era 2.5s)
+const PLAYLIST_FRESH_MS = 2500;  // v1.0: allineato alla cadence del pump (era 1.2s: ogni poll rifaceva la fetch)
 // v1.0: vavoo = cadence del pump (2.5s, era 4.5s con refresh 3.5s): il CDN
 // sunshine e' lento (2-6s, picchi 21s) ma il poll del player non se ne accorge
 // perche' e' sempre un hit di cache.
-const VAVOO_PL_FRESH_MS = 2000;   // v1.5: allineato alla cadence 2s
+const VAVOO_PL_FRESH_MS = 2500;
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
 const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s. Riprende piu' in fretta
@@ -695,7 +654,7 @@ const lastWin=new Map(), freezeDetected=new Map();
 const byteSamples=new Map(), freezeSamples=new Map();
 const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
 let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
-  hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0, zapPumpStop:0,
+  hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
   gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, freshServe:0, langFlip:0, srcFallback:0,
   swrServe:0, bgRefresh:0, bridgeLoop:0 };  // v1.0: contatori motore SWR
 const cbHardBlock=new Map(), cbHardTrips=new Map();
@@ -1468,9 +1427,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     // le 6 subrequest per tick diventano 1-2 e il pump vive tutta la vita
     // dell'evento invece di bruciare il budget in 3-4 tick (misurato 20/12:
     // budget esaurito -> pump morto a meta' -> poll in linea lenti = blocchi).
-    // v1.5: durante lo zapping il warm resta leggero anche a freddo (l'utente
-    // sta sfogliando: non scaldare la finestra intera di un canale da 2s)
-    const light=!!(ctx&&(ctx.refresh||ctx.quick))||zapActive();
+    const light=!!(ctx&&(ctx.refresh||ctx.quick));
     if (light) {
       try {
         if (subFree(12)) bg(() => warmSeg(absSegUrl(published[published.length-1].url,baseUrl),ctx));
@@ -1509,7 +1466,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
         cur=nx;
       }
     } catch (e) {}
-    try { if (!zapActive()) bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
+    try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
     }
   }
   // v13.5: SPORTS4U - il biglietto e' legato a chi lo chiede. Se il segmento
@@ -2942,10 +2899,6 @@ function swrPoll(spec) {
         if (!subFree(5)) break;                    // budget dell'evento finito: esce, il poll dopo riarma
         if (pumpBudget<=0) break;                  // v1.2: cap locale anti-reset concorrente
         pumpBudget-=3;
-        // v1.5: ANTI-ZAPPING. L'utente sta sfogliando e questo canale non lo
-        // sta guardando davvero: il pump esce subito invece di bruciare tick
-        // (e subrequest) su un canale abbandonato.
-        if (spec.slug && zapActive() && !segHeatOk(spec.slug)) { segStat.zapPumpStop++; break; }
         try {
           const rr=await withTimeout(Promise.resolve(spec.run()),spec.timeoutMs||15000,'pump');
           if (rr) errs=0;
@@ -2955,7 +2908,7 @@ function swrPoll(spec) {
           segStat.pumpErr=(segStat.pumpErr||0)+1;
           if (errs>=2) break;
         }
-        if (Date.now()-(st.lastServe||0)>10000) break;   // v1.5: canale lasciato -> pump in uscita a 10s (era 15s): meno fetch di spalle; si riarma da solo al primo poll del ritorno
+        if (Date.now()-(st.lastServe||0)>15000) break;   // canale non piu' guardato
         if (st.ticks>=MAXTICKS) break;             // v1.1: MAI loop infiniti (morivano a ~30s col waitUntil)
         await sleep(spec.cadence*(errs?2:1));      // v1.2: attesa raddoppiata dopo un KO
       }
@@ -2982,7 +2935,7 @@ async function live(u,P,env,legacy) {
   const c=findCh(q);
   if (!c) return R('ERRORE 404: canale non mappato: "'+q+'"\n\n'+elencoCanali(),404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  const strict264=u.searchParams.get("strict264")!=="0";   // v1.5: H264 DI DEFAULT (strict264=0 disattiva)
+  const strict264=u.searchParams.get("strict264")==="1";
   const dParam=parseInt(u.searchParams.get('d')||'0',10);
   const forceSegs=(dParam>=1&&dParam<=8)?dParam:0;
   const prefParam=legacy||u.searchParams.get('p')||'';
@@ -3065,8 +3018,15 @@ async function live(u,P,env,legacy) {
       } else bridgeFp.set(fkey,{fp,since:Date.now()});
     } catch (e) {}
     const out=bridgeTrimPl(txt, 4);   // v1.4: finestra 4 segmenti per tutti (2 davanti al player)
-    plCacheSet(ck,out);
-    lastWin.set(winKey,{prov:chosen,t:Date.now()});
+    // v1.5: se la fonte e' stata dichiarata MORTA (finestra congelata 2 volte)
+    // la finestra congelata NON torna in plCache/lastWin: il poll dopo non la
+    // ri-servirebbe 'fresca' eludendo il fallback (v. cache-serve con srcDead).
+    // Si serve comunque questa risposta (meglio di niente) ma la cache resta
+    // pulita per il provider alternativo.
+    if (!srcDeadHit(c.slug,chosen)) {
+      plCacheSet(ck,out);
+      lastWin.set(winKey,{prov:chosen,t:Date.now()});
+    }
     return R(out,200,HLS_NO_CACHE());
   }
 
@@ -3491,7 +3451,7 @@ async function live(u,P,env,legacy) {
   // il player non vede mai un poll lento e la finestra avanza senza strappi
   // (max eta' servita = grazia, e solo quando l'upstream e' in difficolta').
   // ?nf=1 salta le cache (diagnostica).
-  const pumpSpecOf = prov => ({ key:c.slug+'|'+prov+'|'+(u.searchParams.get('sf')||''), slug:c.slug,   // v1.5: slug per il gate anti-zapping del pump
+  const pumpSpecOf = prov => ({ key:c.slug+'|'+prov+'|'+(u.searchParams.get('sf')||''),
     cadence:(PL_CADENCE[prov]||2500), run:()=>provs[prov]({refresh:true}),
     timeoutMs:(prov==='s4u'?35000:15000) });
   if (!u.searchParams.get('nf')) {
@@ -3507,6 +3467,11 @@ async function live(u,P,env,legacy) {
     const lw0=lastWin.get(winKey);
     if (lw0&&lw0.prov&&lw0.prov!==chosen) cacheCands.push([lw0.prov,ckOf(lw0.prov)]);
     for (const [prov0,ck0] of cacheCands) {
+      // v1.5: morte dichiarata batte cache. Un provider memoizzato 'fonte
+      // morta' (srcDead 45s) NON viene servito da cache neanche se la sua
+      // finestra e' fresca: prima la cache appena riempita da bridgeServe
+      // eludeva il fallback e la finestra congelata restava in play.
+      if (srcDeadHit(c.slug,prov0)) continue;
       let ent0=plCache.get(ck0);
       if (!ent0) { const api0=await plApiGet(ck0); if (api0) { ent0=api0; plCache.set(ck0,api0); } }
       if (!ent0) continue;
@@ -3528,6 +3493,7 @@ async function live(u,P,env,legacy) {
     // /seg rinnova i token al 404. Oltre i 75s si rivaluta davvero in linea.
     let emergency=null;
     for (const [prov0,ck0] of cacheCands) {
+      if (srcDeadHit(c.slug,prov0)) continue;   // v1.5: come sopra, morte dichiarata > cache
       let ent0=plCache.get(ck0);
       if (!ent0) { const api0=await plApiGet(ck0); if (api0) { ent0=api0; plCache.set(ck0,api0); } }
       if (!ent0) continue;
@@ -3551,7 +3517,7 @@ async function live(u,P,env,legacy) {
   // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
   // v13.0: solo il provider FISSO del canale; MAI su s4u (rate limit /
   // anti-burst: il prefetch bg alimenta i blocchi upstream).
-  if (!lw && chosen!=='s4u' && chosen!=='daddy' && !zapActive()) {
+  if (!lw && chosen!=='s4u' && chosen!=='daddy') {
     const k=cbKey(c.slug,chosen);
     const st=plState.get(k);
     const needsWarm=!st||Date.now()-st.t>1500;
@@ -3630,7 +3596,10 @@ async function live(u,P,env,legacy) {
       const age=Date.now()-ent.t;
       // v17.0: grazia 45s per TUTTI (oltre: playlist con segmenti gia'
       // morti, token ruotato = 404 a raffica = freeze).
-      const graceMs = 45000;
+      // v1.5: grazia REALE per provider. I token vavoo (sunshine) muoiono in
+      // 12-30s: servire la sua playlist di 40s fa = 404 a raffica = freeze.
+      // s4u tiene (biglietto 150s), ntv/daddy 35s.
+      const graceMs = prov==='vavoo' ? 20000 : (prov==='s4u' ? 45000 : 35000);
       if (age<graceMs) {
         const gk='gr:'+winKey;
         const n=gracefulRetriedMap.get(gk)||0;
@@ -3809,9 +3778,8 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   // NEGATIVO = dalla FINE dell'ultimo segmento (= live edge).
   // v1.0: PIU' VICINO AL BORDO (delay giu'): target/3 tra 1.2 e 2s
   // (v17 era target/2 tra 1.5 e 3s). PRECISE=YES.
-  // v1.5: target/4 tra 1.0 e 1.8s (delay minimo anche per i player nativi).
   {
-    const off=Math.round(Math.min(1.8,Math.max(1.0,(p.upTarget||4)/4))*10)/10;
+    const off=Math.round(Math.min(2,Math.max(1.2,(p.upTarget||4)/3))*10)/10;
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
@@ -3885,8 +3853,7 @@ async function seg(u,req,env) { countReq('seg');
   const ref=u.searchParams.get('ref')||'https://thedaddy.li/';
   const ch=u.searchParams.get('ch')||'';
   const prov=u.searchParams.get('p')||'';
-  try { if (ch) segReqSeen.set(ch, Date.now()); } catch (e) {}   // v1.5: guardia zapping (canale davvero guardato)
-  const strict264=u.searchParams.get("strict264")!=="0";   // v1.5: H264 DI DEFAULT (strict264=0 disattiva)
+  const strict264=u.searchParams.get("strict264")==="1";
   let effTarget = strict264 ? stripHevc(target) : target;
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
   // v13.6: per s4u lo stesso profilo della playlist (prima Legend usciva con
@@ -3935,7 +3902,7 @@ async function seg(u,req,env) { countReq('seg');
       }
     } catch (e) { log('seg s4u pre-biglietto fallito ' + ch + ': ' + (e && e.message)); }
   }
-  if (strict264 && ch && prov && !h265Bad(ch+'|'+prov) && !zapActive()) {
+  if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
@@ -4261,9 +4228,9 @@ async function player(u,P) {
   const c=findCh(ch);
   if (!c) return R('Canale non trovato: '+ch,404,TXT());
   const wide=u.searchParams.get('w')==='1';
-  const s264=u.searchParams.get('strict264');   // v1.5: forwarding del parametro (default worker = H264 ON)
+  const strict264=u.searchParams.get("strict264")==="1";
   const d=parseInt(u.searchParams.get('d')||'0',10);
-  const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+((s264!==null)?'&strict264='+encodeURIComponent(s264):'');
+  const qs=c.slug+(wide?'&w=1':'')+((d>=1&&d<=8)?'&d='+d:'')+(strict264?'&strict264=1':'');
   // v13.8: la durata vera del pezzo puo' essere nota per QUALSIASI provider
   // fisso del canale (prima si guardavano solo ntv e vavoo).
   const a=chAdapt.get(adaptKey(c.slug,c.prov||'daddy'))||chAdapt.get(adaptKey(c.slug,'daddy'))||
@@ -4278,12 +4245,8 @@ async function player(u,P) {
   // test sul campo mostrano finestre vavoo congelate 25-35s (upstream a
   // raffiche): tagliare il runway sotto i ~20s esporrebbe a stalli periodici.
   // maxLat -10s: il catch-up scatta prima (a 1.15x, piu' dolce).
-  // v1.5: 1.5 segmenti dal bordo (era 2): delay -25% su tutti i provider.
-  // La stabilita' la tiene liveSyncOnStallIncrease: se uno stallo arriva, il
-  // bordo live arretra di 1 segmento da solo e i successivi singhiozzi
-  // upstream vengono assorbiti (delay = minimo SOSTENIBILE, mai azzardato).
-  const sync=Math.max(7,Math.min(15,Math.round(sd*1.5)));
-  const maxLat=sync+30;
+  const sync=Math.max(6,Math.min(12,Math.round(sd*1.5)));   // v1.5: era 2x (min 8 max 20) = delay medio alto; 1.5x dal bordo resta fluido con la finestra 3-4 segmenti
+  const maxLat=sync+12;   // v1.5: era +30. Il catch-up a 1.15x scatta prima: la coda non cresce oltre ~sync+12s
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -4304,14 +4267,13 @@ var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:60,
     liveSyncDuration:${sync},liveMaxLatencyDuration:${maxLat},maxLiveSyncPlaybackRate:1.15,
-    liveSyncOnStallIncrease:1,   // v1.5: dopo uno stallo il bordo live arretra di 1 seg da solo (default hls.js, reso esplicito)
     maxBufferLength:30,  // v1.2: era 20. Piu' runway contro le pause upstream 25-35s
     maxMaxBufferLength:60,   // v1.2: era 45
-    maxBufferSize:200000000,maxBufferHole:0.5,capLevelToPlayerSize:true,autoStartLoad:true,   // v1.5: 0.3->0.5: i micro-buchi si saltano senza micro-stallo
+    maxBufferSize:200000000,maxBufferHole:0.3,capLevelToPlayerSize:true,autoStartLoad:true,
     startLevel:-1,abrEwmaDefaultEstimate:1200000,
     manifestLoadingTimeOut:20000,manifestLoadingMaxRetry:8,manifestLoadingRetryDelay:600,
     levelLoadingTimeOut:20000,levelLoadingMaxRetry:8,levelLoadingRetryDelay:600,
-    fragLoadingTimeOut:30000,fragLoadingMaxRetry:8,fragLoadingRetryDelay:300,   // v1.5: 600->300ms: il primo retry arriva prima (anti-scatti)
+    fragLoadingTimeOut:30000,fragLoadingMaxRetry:8,fragLoadingRetryDelay:600,
     nudgeMaxRetry:15,nudgeOffset:0.5});
   var t0=performance.now();
   h.loadSource(src);h.attachMedia(v);
@@ -4367,7 +4329,10 @@ if(Hls.isSupported()){
     // v13.8: se il video resta fermo 8s il player si riprende da solo
     // (prima restava fermo per sempre). Ordine: salta nel buffer che c'e',
     // poi ricarica i pezzi, poi ricarica la pagina.
-    if(!isFinite(t)){location.reload();return;}
+    // v1.5: MAI reload nemmeno con playhead NaN (nessun metadato): salto nel
+    // buffer se esiste, altrimenti tryPlay (il reload riparte da zero =
+    // caricamento eterno).
+    if(!isFinite(t)){if(be0>1.5){v.currentTime=Math.max(0,be0-1.5);}tryPlay();return;}
     // v13.9: playhead OLTRE il buffer (timestamp fuori scala, visto su dazn-1:
     // currentTime 3271156s e buffer negativo -> video fermo). Si riporta il
     // playhead dentro il buffer invece di restare fermi o ricaricare a vuoto.
@@ -4377,7 +4342,8 @@ if(Hls.isSupported()){
       lastFix=Date.now();fixed++;
       var be=v.buffered.length?v.buffered.end(v.buffered.length-1):0;
       if(be>t+2){v.currentTime=be-1.5;st.textContent='Salto al buffer';st.className='load';}
-      else{st.textContent='Recupero automatico '+fixed;st.className='load';try{h.stopLoad();h.startLoad();}catch(e){}}
+      else{st.textContent='Recupero automatico '+fixed;st.className='load';
+        try{h.stopLoad();h.startLoad();}catch(e){}}   // v1.5: unificato il doppio else (SyntaxError) e tolto il reload nel catch
       v.play().catch(function(){});
     }},1000);
 }else if(v.canPlayType('application/vnd.apple.mpegurl')){st.textContent='Safari';st.className='ok';v.src=src;}
@@ -4950,7 +4916,7 @@ function debug() {
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
-    'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | ZAP-STOP='+segStat.zapPumpStop,
+    'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset,
     'DELAY: '+(est.sort().join(' | ')||'nessuna'),
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
@@ -5040,7 +5006,7 @@ function m3uGen(u,P) {
     if (g&&group.toLowerCase().indexOf(g)<0) continue;
     // v13.0: URL con provider FISSO (?p=<prov>)
     const pin=c.prov||'';
-    const url='/live?ch='+c.slug+((p||pin)?'&p='+(p||pin):'')+'&strict264=1';   // v1.5: H264 garantito anche sugli player esterni
+    const url='/live?ch='+c.slug+((p||pin)?'&p='+(p||pin):'');
     lines.push('#EXTINF:-1 tvg-id="'+tvg+'" tvg-logo="'+logo+'" group-title="'+group+'",'+c.name);
     lines.push(P+url);
     n++;
@@ -5061,7 +5027,7 @@ function uso(P) { return [VER,'',
     '  /s4ufeeds?ch=<slug>            feed sports4u con health/qualita',
     '  /m3u                           playlist M3U completa (?g= gruppo, ?p= provider)',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
-    '  /live?ch=<slug>&strict264=0    disattiva il filtro H264 (ON di default da v1.5)',
+    '  /live?ch=<slug>&strict264=1    forza H264',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
@@ -5074,11 +5040,6 @@ function uso(P) { return [VER,'',
     'v17.0: LIVE EDGE VERO (EXT-X-START negativo), TRIM playlist ponte,',
     '       segmenti in STREAMING, timeout seg chirurgici, grazia 45s.',
     'v18.0: guardia lingua, race CDN vavoo, fallback fonte-morta, finestra 3.',
-    'v1.5:  DELAY SOTTOZERO: sync 1.5 seg (era 2), pump 2s, START target/4,',
-    '       retry frag 300ms, maxBufferHole 0.5. ANTI-ZAPPING: durante lo',
-    '       sfoglio niente KA/prewarm/probe, warm leggero, pump out a 10s.',
-    '       H264 DI DEFAULT (strict264=0 per disattivare) + /m3u &strict264=1.',
-    '       FIX doppio else nel player (v1.4 = SyntaxError = pagina KO).',
     'v1.0:  MOTORE SWR (poll sempre istantaneo + pump refresh in background):',
     '       fine schermate di caricamento. Delay giu (START -1.2/-2s).',
     '       ELIMINATO il provider defunto. SPORTS4U solo via ponte (il gate',
