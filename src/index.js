@@ -1,4 +1,32 @@
 // ============================================================================
+// TVNOW-CF v1.9 - AVVIO + STABILITA' + DELAY 20-30s + H264 GARANTITO (23/12/2026)
+//   (1) AVVIO 'parte non parte': il messaggio reale 'nessun backend utilizzabile'
+//       (tutti i backend vavoo morti) NON matchava SRC_DEAD_PATTERNS.vavoo ->
+//       niente fallback -> 503 anche con daddy disponibile. Ora matcha (e anche
+//       FREEZE su vavoo/daddy/ntv = fonte congelata = fonte morta -> fallback).
+//   (2) DELAY: non-live vavoo 240s -> 45s CON alternative (obiettivo 20-30s: si
+//       passa a daddy/ntv appena il backend vavoo resta oltre 45s dal live);
+//       flip lag cooldown 5min -> 60s (ogni minuto si riprova un backend piu'
+//       fresco); VAVOO_LAG_OK 22 -> 20; warm vavoo servito solo se davvero
+//       fresco (lag <= 30s, era 600s: finestre calde di minuti = ritardo +
+//       segmenti morti = schermate di caricamento all'avvio).
+//   (3) H264 GARANTITO: vavoo con solo backend H265 e alternative mappate ->
+//       FALLBACK su provider H264 (prima si serviva H265 e bloccava il cambio);
+//       daddy master solo-HEVC con alternative -> fallback. H265 resta servito
+//       SOLO per canali senza alcuna alternativa (meglio del buio).
+//       Nota: la transcodifica H265->H264 sui Workers non e' possibile (niente
+//       ffmpeg, limiti CPU): la 'tecnologia' e' la selezione automatica della
+//       fonte H264 su backend+provider+varianti master (CODECS).
+//   (4) STABILITA': BUDGET SUBREQUEST del resolve vavoo (tetto 20 fetch: la
+//       catena vecchia poteva bruciarne 30-40 quando i backend flappano e sul
+//       piano Free (50/invocazione) moriva TUTTO con 'Too many subrequests',
+//       senza budget per il fallback = canali che non partono; visto dal vivo
+//       sul worker di test); copia playlist in Cache API ATTESA in linea nelle
+//       risposte al player (prima solo in bg: waitUntil morto = put persa =
+//       poll in linea 5-8s = scatti); probe guardia lingua 7s -> 5s.
+//   (5) flip backend vavoo 2 -> 3 round (piu' chance di trovare backend vivo
+//       italiano H264 quando flappano).
+// ============================================================================
 // TVNOW-CF v1.8 - FIX CRASH CPU + FALLBACK NTV + H265 SERVITO + DELAY (23/12/2026)
 //   TEST PRODUZIONE 23/12/2026 (52 canali): 13 KO su 52, di cui 12 crash
 //   'error 1102' (CPU superata) TUTTI su canali vavoo e 1 caduta reale.
@@ -400,7 +428,7 @@ const AUTO_KA_ON_TRAFFIC = true;
 // backend con audio sicuramente STRANIERO o H265 = respinto, si riparte con
 // un 302 play3 nuovo (altro backend). 'und' (nessun metadato) accettato.
 const VAVOO_LANG_TTL = 10*60*1000;   // memo esito guardia per URL playlist
-const VAVOO_LANG_FLIPS = 2;          // max flip backend per lingua/codec
+const VAVOO_LANG_FLIPS = 3;          // v1.9: era 2. Piu' chance di backend vivo/italiano/H264 quando flappano
 const LANG_TARGET = 'ita';
 const LANG_FOREIGN = new Set(['deu','ger','eng','fra','fre','tur','spa','por','rus','pol','nld','cze','svk','swe','dan','nor','fin','hun','ron','rum','ara','hin','ell','gre','bul','ukr','srp','hrv','slv','lit','lav','est','cat','gal','eus','que']);
 const vavooLangMemo = new Map();     // hash(url playlist) -> {langs,codec,bad,reason,t}
@@ -415,13 +443,25 @@ const vavooBadUrls = new Map();      // hash(url playlist) -> {t} backend respin
 // vale SOLO 3s (salto morbido dentro lo stesso giro di resolve): cosi' se un
 // canale ha UN solo backend (anche in ritardo) l'ultimo round lo serve comunque
 // = il canale NON muore mai per colpa della guardia lag.
-const VAVOO_LAG_OK = 22;              // v1.7: era 45 — oltre si prova un backend piu' fresco
+const VAVOO_LAG_OK = 20;              // v1.9: target delay 20-30s (era 22) — oltre si prova un backend piu' fresco
 const VAVOO_LAG_SKIP_MS = 3000;      // salto del backend nel resolve: solo richiesta corrente
-const VAVOO_LAG_FLIP_COOLDOWN = 5*60*1000;  // anti-flapping: max 1 flip lag per canale ogni 5'
+const VAVOO_LAG_FLIP_COOLDOWN = 60*1000;  // v1.9: era 5min. Ogni minuto si riprova un backend piu' fresco (target 20-30s)
 const vavooLagBad = new Map();        // vavooBadKey -> {t,lag} backend appena scartato per lag
 const vavooLagFlipAt = new Map();     // slug -> t ultimo flip per lag
 const VAVOO_BAD_TTL = 90*1000;        // v16: blacklist backend breve: la lingua flappa, riprova presto
 const vavooDeadMap = new Map();       // v16: slug -> until (fonte TUTTA morta: fail-fast, non si rifà la catena)
+const VAVOO_RESOLVE_MAXFETCH = 20;    // v1.9: tetto fetch del resolve vavoo (piano Free: 50 subrequest/invocazione — vedi vavooResolveDual)
+const vavooFetchBudget = new Map();   // v1.9: cacheKey -> {n,t} fetch contati in finestre di 15s (i round di flip e i tick del pump condividono il budget dell'invocazione)
+function vFetchTake(key, n) {
+  const now = Date.now();
+  let e = vavooFetchBudget.get(key);
+  if (!e || now - e.t > 15000) { e = { n: 0, t: now }; vavooFetchBudget.set(key, e); }
+  e.t = now;
+  if (vavooFetchBudget.size > 80) { for (const [k, x] of vavooFetchBudget) { if (now - x.t > 15000) vavooFetchBudget.delete(k); } }
+  if (e.n >= VAVOO_RESOLVE_MAXFETCH) return false;
+  e.n += n;
+  return true;
+}
 // v16.0: chiave STABILE del backend vavoo. L'URL sunshine contiene un token
 // nuovo a ogni 302, quindi si keya su host+hash-flusso (prefisso del primo
 // segmento prima di '_'): stesso backend = stessa chiave anche a token nuovo.
@@ -463,7 +503,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v1.8';
+const VER = 'TVNOW-CF v1.9';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -1625,6 +1665,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // in-request e l'invalidazione su 404 segmento resta attiva.
   plCacheSet(ck,out);
   if (ctx&&ctx.winKey) lastWin.set(ctx.winKey,{prov,t:Date.now()});
+  try { await plApiPut(ck,out); } catch (e) {}   // v1.9: copia Cache API attesa in linea (v. bridgeServe)
   return R(out,200,HLS_NO_CACHE());
 }
 function predictNextSeg(lastUrl,baseUrl) {
@@ -3225,6 +3266,19 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   const cacheKey=slug||('q:'+norm(query));
   const plKey='vavoo|'+(slug||norm(query));
   const vH=vavooHeaders({'User-Agent':'VAVOO/1.0'});
+  // v1.9: BUDGET SUBREQUEST del resolve vavoo (CONDIVISO tra i round di flip:
+  // ogni round richiama questa funzione e un contatore locale si azzerava;
+  // la finestra 15s per cacheKey tiene il conto complessivo, che copre anche
+  // i tick del pump: tutti condividono il budget della stessa invocazione).
+  // La catena (play3 su 3 basi per fino a 3 id x 2 tentativi + validazione +
+  // legacy full-id/numerico) puo' bruciare 30-40 fetch quando i backend
+  // flappano con errori veloci: sul piano Free (50 subrequest per invocazione)
+  // questo esauriva il budget -> 'Too many subrequests' -> catena morta e
+  // NIENTE budget rimasto per il provider alternativo = canali che 'partono
+  // non partono' (visto dal vivo sul worker di test). Ogni fetch potenziale
+  // conta (play3 = fino a 3): al tetto la catena si ferma e resta spazio per
+  // il fallback.
+  const vFetchOk = n => vFetchTake(cacheKey, n);
   const tryAndValidate=async u=>{
     if (!u) return null;
     // v16.0: backend gia' respinto dalla guardia lingua (audio straniero / H265):
@@ -3239,6 +3293,7 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
     const lb=vavooLagBad.get(bk);
     if (lb&&Date.now()-lb.t<VAVOO_LAG_SKIP_MS) return null;
     for (const cand of vavooCdnVariants(u)) {
+      if (!vFetchOk(1)) return null;
       try {
         const t=await fetchUpstreamPl(plKey,cand,vH,6000);
         if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); vavooUrlApiPut(cacheKey,cand); return cand; }
@@ -3276,7 +3331,7 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   if (vid6&&String(vid6)!==String(catId)) play3Ids.push(String(vid6));
   for (const id of play3Ids.slice(0,3)) {
     for (let att=0; att<2; att++) {
-      if (overBudget()) break;
+      if (overBudget()||!vFetchOk(3)) break;   // v1.9: vavooPlay3Url prova fino a 3 basi mirror (budget condiviso)
       let u=null;
       try { u=vavooFixIpUrl(await vavooPlay3Url(id)); } catch (e) {}
       if (!u) break;                       // id senza redirect: inutile riprovare
@@ -3285,7 +3340,7 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
     }
   }
   // 4) legacy full-id (utile per i canali senza id play3 noti)
-  if (vvFull&&!overBudget()) {
+  if (vvFull&&!overBudget()&&vFetchOk(6)) {   // v1.9: resolveFull prova 5 siti + sig (budget condiviso)
     try {
       const u=vavooFixIpUrl(await vavooResolveFull(vvFull));
       const ok=await tryAndValidate(u);
@@ -3295,7 +3350,7 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   // 5) legacy numerico: mappa catalogo + vid6/vid7
   const numIds=[catId,vid7,vid6].filter(Boolean);
   for (const id of numIds.slice(0,3)) {
-    if (overBudget()) break;
+    if (overBudget()||!vFetchOk(2)) break;   // v1.9: tryVavooId prova 2 mirror (budget condiviso)
     try {
       const u=vavooFixIpUrl(await tryVavooId(id));
       const ok=await tryAndValidate(u);
@@ -3331,7 +3386,7 @@ async function vavooLangGuard(slug,txt,used) {
     }
     const last=absSegUrl(p.segs[p.segs.length-1].url,used);
     const r=await fetchT(last+(last.includes('?')?'&':'?')+'_lg=1',
-      {headers:vavooHeaders({'User-Agent':'VAVOO/1.0','Range':'bytes=0-131071'})},7000);
+      {headers:vavooHeaders({'User-Agent':'VAVOO/1.0','Range':'bytes=0-131071'})},5000);   // v1.9: era 7s (flip piu' rapido)
     if (!r.ok) return null;   // segmento non leggibile: playlist valida, lascia passare
     const b=new Uint8Array((await r.arrayBuffer()).slice(0,131072));
     const langs=tsParseAudioLangs(b);
@@ -3379,9 +3434,9 @@ const SRC_DEAD_PATTERNS = {
   // v1.8: aggiunti i messaggi REALI del ponte (test 23/12: 'ponte ntv ERRORE:
   // ntv playlist HTTP 503 playlist upstream unavailable' e 'HTTP 403 upstream
   // error' non matchavano -> 503 senza fallback anche con daddy disponibile)
-  ntv:   /channel temporarily unavailable|ponte ntv ERRORE|playlist upstream unavailable|upstream error|upstream 5\d\d|ntv api 5\d\d|HTTP 5\d\d|temporarily banned|coda switch|pausa ban/i,
-  vavoo: /nessun backend italiano|backend non-live/i,
-  daddy: /player 2 daddy non trovato|playlist KO dopo|ponte daddy ERRORE/i,
+  ntv:   /channel temporarily unavailable|ponte ntv ERRORE|playlist upstream unavailable|upstream error|upstream 5\d\d|ntv api 5\d\d|HTTP 5\d\d|temporarily banned|coda switch|pausa ban|FREEZE/i,   // v1.9: +FREEZE
+  vavoo: /nessun backend italiano|backend non-live|nessun backend utilizzabile|solo backend H265|backend in ritardo|FREEZE/i,   // v1.9: anche 'nessun backend utilizzabile' (tutti morti), 'solo backend H265'/'backend in ritardo' (fallback stesso poll) e FREEZE
+  daddy: /player 2 daddy non trovato|playlist KO dopo|ponte daddy ERRORE|solo H265|FREEZE/i,   // v1.9: +solo H265 +FREEZE
   s4u:   /nessun feed|nessuna base ha servito|feed Sports4U HTTP 403|ponte s4u ERRORE/i
 };
 function srcDeadVerdict(prov,msg) {
@@ -3572,7 +3627,7 @@ async function live(u,P,env,legacy) {
   // graceful-retry funzionano anche per i provider via ponte.
   // v18.0: 2->3 segmenti: +50% runway (EXT-X-START resta sul live edge, il
   // delay NON cambia; il player ha solo piu' margine sui singhiozzi).
-  function bridgeServe(ck,txt) {
+  async function bridgeServe(ck,txt) {   // v1.9: async per la copia Cache API ATTESA (niente put perse in waitUntil morti)
     // v1.0: CONGELAMENTO via ponte. I provider via ponte non passano da
     // checkFreshOrThrow: qui il rilevamento e' sull'impronta (seq + ultimo
     // segmento). Se il ponte torna sempre la STESSA finestra oltre 4x target
@@ -3621,6 +3676,10 @@ async function live(u,P,env,legacy) {
     if (!srcDeadHit(c.slug,chosen)) {
       plCacheSet(ck,out);
       lastWin.set(winKey,{prov:chosen,t:Date.now()});
+      // v1.9: la copia in Cache API viene ATTESA in linea (2-5ms): prima era solo
+      // in bg (waitUntil) e una put morta = isolate successive senza playlist =
+      // poll in linea 5-8s = scatti durante lo stream.
+      try { await plApiPut(ck,out); } catch (e) {}
     }
     return R(out,200,HLS_NO_CACHE());
   }
@@ -3793,7 +3852,7 @@ async function live(u,P,env,legacy) {
             // v1.6: il warm del keepalive non si serve se la sua finestra e'
             // in ritardo enorme (backend non-live): si passa al resolve vero.
             let wLagOk=true;
-            try { const wLag=epochLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>600) wLagOk=false; } catch (eW) {}
+            try { const wLag=epochLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>30) wLagOk=false; } catch (eW) {}   // v1.9: era 600 — warm fresco solo (target delay 20-30s)
             if (w&&w.txt&&w.used&&String(w.txt).indexOf('#EXTM3U')>=0&&wLagOk) {
               segStat.warmServe=(segStat.warmServe||0)+1;
               return {txt:String(w.txt),used:String(w.used)};
@@ -3839,7 +3898,7 @@ async function live(u,P,env,legacy) {
         if (!g) {
           // v1.6: GUARDIA LAG. Backend ok per lingua/codec ma LONTANO dal live
           // (seq epoch). Due soglie:
-          //   >240s  = NON-live (v1.8: era 600: chi ha alternative passa
+          //   >120s  = NON-live (v1.8: era 600, poi 240: chi ha alternative passa
           //           prima a un provider fresco, obiettivo delay 20-30s):
           //           se il canale ha un provider alternativo mappato
           //           si dichiara morta la fonte vavoo (srcDead 45s) e il tryList
@@ -3859,7 +3918,7 @@ async function live(u,P,env,legacy) {
           // resta permesso (lag piu' basso = meglio per lo spettatore).
           const forceLagReq=!!(ctxIn&&ctxIn.forceLag);
           const forceLagCh=forcedLagOn(c.slug);
-          if (lagNow!=null && lagNow>240 && hasAlt && !forceLagReq && !forceLagCh) {
+          if (lagNow!=null && lagNow>120 && hasAlt && !forceLagReq && !forceLagCh) {
             segStat.lagFlip++;
             whyMsg='vavoo '+c.slug+': backend non-live (ritardo '+Math.round(lagNow)+'s)';
             log('vavoo '+c.slug+' NON-LIVE ('+Math.round(lagNow)+'s): fonte dichiarata morta, fallback provider alternativo');
@@ -3880,6 +3939,21 @@ async function live(u,P,env,legacy) {
             if (vavooLagBad.size>200) vavooLagBad.delete(vavooLagBad.keys().next().value);
             vavooLagBad.set(bkL,{t:Date.now(),lag:lagNow});
             continue;   // round successivo: resolve NUOVO (salta questo backend)
+          }
+          // v1.9: TARGET DELAY 20-30s. Flip non possibile (ultimo round, cooldown
+          // o budget) e backend oltre 45s dal live: se il canale ha alternative
+          // si passa provider (daddy/ntv tipicamente 15-40s) invece di servire
+          // il ritardato. Senza alternative si serve comunque (ultima spiaggia:
+          // meglio un canale in ritardo che il buio).
+          if (lagNow!=null && lagNow>45 && hasAlt && !forceLagReq && !forceLagCh) {
+            segStat.lagFallback=(segStat.lagFallback||0)+1;
+            whyMsg='vavoo '+c.slug+': backend in ritardo '+Math.round(lagNow)+'s (target 20-30s), passo a provider alternativo';
+            log('vavoo '+c.slug+' LAG '+Math.round(lagNow)+'s > 45s con alternative: fallback provider piu\' fresco');
+            markSrcDead(c.slug,'vavoo');
+            markSrcNonLive(c.slug,'vavoo');
+            noteVavooHostResult(false);
+            vavooURLCache.delete(c.slug);
+            return null;   // il tryList del poll estende su daddy/ntv/s4u
           }
           if (lagNow!=null && lagNow>VAVOO_LAG_OK)
             log('vavoo '+c.slug+' backend in ritardo '+Math.round(lagNow)+'s (unico disponibile o cooldown): si serve comunque');
@@ -3906,10 +3980,22 @@ async function live(u,P,env,legacy) {
       // si Vede; il buio non si vede. Il player web rileva il supporto e
       // forza H264 quando manca; l'audio straniero resta rifiutato (per
       // quello esiste il fallback su altro provider).
+      // v1.9: H264 GARANTITO. L'H265 resta ultima spiaggia SOLO se il canale non
+      // ha alternative (daddy/ntv/s4u sono H264). Con alternative: fallback,
+      // il player riceve sempre H264 quando esiste da qualche parte.
       if (lastHevc) {
+        const hevcHasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
+        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag)) {
+          segStat.hevcFallback=(segStat.hevcFallback||0)+1;
+          noteH265(c.slug+'|vavoo',true);
+          whyMsg='vavoo '+c.slug+': solo backend H265 (il canale ha alternative H264)';
+          log('vavoo '+c.slug+': solo backend H265 con alternative: fallback provider H264');
+          markSrcDead(c.slug,'vavoo');
+          return null;   // il tryList del poll estende sugli altri provider
+        }
         segStat.hevcServe++;
         noteH265(c.slug+'|vavoo',true);
-        log('vavoo '+c.slug+': nessun backend H264 (audio ok): servito H265 comunque');
+        log('vavoo '+c.slug+': nessun backend H264 (audio ok, senza alternative): servito H265 comunque');
         return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',lastHevc.txt,lastHevc.used,
           Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
       }
@@ -4064,7 +4150,17 @@ async function live(u,P,env,legacy) {
       }
       if (pchk.isMaster) {
         const v=masterCodecVerdict(txt);
-        if (v.onlyHevc) { noteH265(c.slug+'|daddy',true); segStat.hevcBlock++; }
+        if (v.onlyHevc) {
+          noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
+          // v1.9: H264 GARANTITO anche qui: master solo-HEVC con alternative
+          // mappate -> fallback invece di servire H265.
+          if (['vavoo','ntv','s4u'].some(ap=>hasId(ap))) {
+            whyMsg='daddy '+c.slug+': master solo H265 (il canale ha alternative H264)';
+            log('daddy '+c.slug+': master solo H265 con alternative: fallback provider H264');
+            markSrcDead(c.slug,'daddy');
+            return null;
+          }
+        }
       }
       const cc=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:dr.ref,origin:dr.origin});
       let published=[];
@@ -5742,6 +5838,11 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v1.9 (23/12/2026): avvio (fallback anche su \'nessun backend',
+'      utilizzabile\'/FREEZE), delay 20-30s (non-live vavoo 45s con alternative,',
+'      flip lag ogni 60s, warm solo fresco), H264 garantito (H265 servito solo',
+'      senza alternative), budget subrequest resolve vavoo (fine \'Too many',
+'      subrequests\' sul piano Free), copia playlist Cache API attesa in linea.','',
 'v1.8 (23/12/2026): fix crash CPU 1102 (catalogo vavoo 1,27MB non si parsa',
 '      piu’ in linea: mappa pre-baked + Cache API), fallback NTV sui messaggi',
 '      reali del ponte, H265 servito come ultima spiaggia (audio ok) + player',
