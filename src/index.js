@@ -1,4 +1,30 @@
 // ============================================================================
+// TVNOW-CF v1.8 - FIX CRASH CPU + FALLBACK NTV + H265 SERVITO + DELAY (23/12/2026)
+//   TEST PRODUZIONE 23/12/2026 (52 canali): 13 KO su 52, di cui 12 crash
+//   'error 1102' (CPU superata) TUTTI su canali vavoo e 1 caduta reale.
+//   (1) FIX CRASH 1102: ensureVavooMap scaricava e parsaVA in linea il
+//       catalogo vavoo COMPLETO (1,27MB, 9004 voci) a ogni isolate fredda:
+//       JSON.parse da ~10-25ms CPU = oltre il limite del piano Free = 1102
+//       su meta' delle richieste vavoo (rai, mediaset, tv8, rsi, sportitalia...).
+//       Ora la mappa e' PRE-BAKED nel file (301 voci Italy + 12 estere dei
+//       nostri canali, 9KB) + copia fresca in Cache API (8h): il catalogo
+//       vero si aggiorna SOLO in background (bg: la risposta e' gia' partita,
+//       un kill non si vede). Vantaggio extra: avvii vavoo senza i 2-10s del
+//       download catalogo.
+//   (2) FIX FALLBACK NTV: i messaggi REALI del ponte ('ponte ntv ERRORE:
+//       ntv playlist HTTP 503 playlist upstream unavailable', 'HTTP 403
+//       upstream error') non matchavano SRC_DEAD_PATTERNS.ntv -> 503 anche
+//       quando daddy/alternative potevano servire. Regex estesa.
+//   (3) H265 'MEGLIO CHE IL BUIO': vavoo, esauriti i flip, se l'unico
+//       problema dell'ultimo backend e' il codec (audio ok) si SERVE comunque
+//       (TV/phone moderni decodificano HEVC); il player ora rileva il supporto
+//       HEVC e forza strict264 quando manca. L'audio straniero resta rifiutato.
+//   (4) DELAY: soglia non-live vavoo 600s -> 240s (chi ha alternative passa
+//       prima a un provider fresco: obiettivo 20-30s dal live); epochLagOf
+//       legge anche le seq in MILLISECONDI (s4u) e il lag delle fonti via
+//       ponte finisce nel report /debug; vavooURLCache persiste in Cache API
+//       (avvii a freddo = 1 validazione, non l'intera catena).
+// ============================================================================
 // TVNOW-CF v1.7.1 - BUILD VERIFICABILE + ZERO PAGINE STALE (22/12/2026)
 //   FIX DELLA SEGNALAZIONE 'ESCE ANCORA LA VERSIONE VECCHIA':
 //   (1) BANNER ERRATO: in cima al file restava il banner 'v1.6' (il blocco
@@ -437,7 +463,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v1.7.1';
+const VER = 'TVNOW-CF v1.8';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -723,7 +749,7 @@ function adaptReport(u) {
   const q = u.searchParams.get('ch');
   const reset = u.searchParams.get('reset')==='1';
   const L = ['=== ADATTAMENTO ('+VER+') ===',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
+    'finestra min '+PROV_CFG.daddy.segsMin+' seg | freeze time-based '+STALE_FACTOR+'x target | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',''];
   if (reset && q) {
     const c=findCh(q); const slug=c?c.slug:q;
     const pv=u.searchParams.get('p');
@@ -757,7 +783,7 @@ const SEGCACHE = (typeof caches !== 'undefined') ? caches.default : null;
 let segStat = { apiHits:0, origin:0, joined:0, timeouts:0, swr:0, loopDetect:0, freezeRecover:0,
   hevcBlock:0, segCorrupt:0, cdnBlip:0, loopInvalidate:0, hardBlock:0, zombieReset:0,
   gracefulReset:0, buffered:0, bigStream:0, discont:0, clamped:0, freshServe:0, langFlip:0, srcFallback:0,
-  swrServe:0, bgRefresh:0, bridgeLoop:0, lagFlip:0 };  // v1.0: contatori motore SWR (+v1.6 lag)
+  swrServe:0, bgRefresh:0, bridgeLoop:0, lagFlip:0, hevcServe:0 };  // v1.0: contatori motore SWR (+v1.6 lag, +v1.8 hevc)
 const cbHardBlock=new Map(), cbHardTrips=new Map();
 const cbPermBlock=new Map(), cbPermTrips=new Map();
 const skipUntil=new Map();
@@ -2506,12 +2532,394 @@ const vavooMapGet = () => (vavooMap.map&&Date.now()-vavooMap.t<VAVOO_MAP_TTL)?va
 // https://vavoo.to/live2/play3/<id>.m3u8}. Da qui gli id della generazione
 // attuale (il vecchio 3897711086 di golf e' morto, qui c'e' il 2717740015).
 const VAVOO_CAT_URL='https://www2.vavoo.to/live2/index?countries=all&output=json';
+// v1.8: mappa vavoo pre-baked (Italy completa + nomi del worker da altri gruppi),
+// generata dal catalogo ufficiale. Sostituisce il fetch+parse del catalogo
+// da 1,27MB/9004 voci che faceva superare il limite CPU del piano Free
+// (error 1102 sui canali vavoo). Il refresh in background la aggiorna in
+// Cache API (VAVOO_MAP_API_URL) con i dati freschi del catalogo.
+const VAVOO_IT_BAKED = {
+  "111-tv":"1600139819",
+  "12-tv-parma":"631792369",
+  "27-twenty-seven":"608774683",
+  "51-cusano-italia-tv":"4124613557",
+  "51-radio-tv":"4216245552",
+  "a3":"445158856",
+  "alice":"3312954721",
+  "alma-tv":"4131113723",
+  "alto-adige-tv":"3066383415",
+  "animal-planet":"1908877526",
+  "antenna-2":"1751715519",
+  "antenna-sud":"4084059868",
+  "arabi-tv":"2543257598",
+  "arancia-tv":"1792428355",
+  "arte-network":"430570853",
+  "aurora-arte":"3234095135",
+  "avengers-grimm-channel":"1506307932",
+  "baby-tv":"2265727942",
+  "bbc-series":"1640233647",
+  "bbc-top-gear-italy":"2330946937",
+  "bellla-monella-tv":"161144675",
+  "bianconera-juventus-tv":"829225574",
+  "blaze":"2532635659",
+  "bloomberg-tv":"116299718",
+  "bloomberg-tv-4k":"3911047486",
+  "bloomberg-tv-emea-live-event":"2530106969",
+  "boing":"3022771961",
+  "caccia":"1692155417",
+  "caccia-e-pesca":"3639213638",
+  "cafe-tv-24":"4268413992",
+  "camera-dei-deputati":"4253692893",
+  "canale-122":"466718273",
+  "canale-2-altamura":"1251695137",
+  "canale-21-extra":"2454558136",
+  "canale-21-lazio":"3674488455",
+  "canale-5":"1101559666",
+  "canale-7":"996680722",
+  "canale-8":"3107500995",
+  "canale-88-madeinbo":"888430169",
+  "canale-dieci":"1431729360",
+  "canale-telechiara":"3065008757",
+  "cartoon-network":"1289777017",
+  "cartoonito":"1907000512",
+  "cartoonito-backup":"2178717282",
+  "casa-italia-53":"3041825455",
+  "cg-entertainment":"3881151331",
+  "cg-grandi-film":"1754858967",
+  "cg-tv":"3966646125",
+  "cielo":"3743894403",
+  "cine-34-mediaset":"1768670187",
+  "classica":"64060922",
+  "comedy-central":"433893159",
+  "company-tv":"1225484664",
+  "crime-inv":"1968339149",
+  "dazn-2":"363506221",
+  "dazn-4":"2599051149",
+  "deakids":"3650430578",
+  "deejay-tv":"3802167244",
+  "discovery-channel":"3554841914",
+  "discovery-dmax":"3710269273",
+  "discovery-focus":"2113273064",
+  "discovery-giallo":"4257908524",
+  "discovery-k2":"3037871903",
+  "discovery-motor-trend":"97773955",
+  "discovery-nove":"1574591400",
+  "discovery-nove-backup":"626836488",
+  "discovery-science":"3088028964",
+  "dmax":"3803638765",
+  "elive-tv-brescia":"590125569",
+  "entella-tv":"1371658771",
+  "equ-tv":"2818586668",
+  "espansione-tv":"539484419",
+  "esperia-tv":"3525104604",
+  "esperia-tv-18":"1812508372",
+  "etv-rete-7":"1493820217",
+  "euro-indie-music-chart-tv":"3569731325",
+  "euro-tv":"2523270410",
+  "eurosport-1":"3448075317",
+  "eurosport-2":"2317684453",
+  "failarmy":"458018069",
+  "fano-tv":"1798700028",
+  "fashiontv":"3255207570",
+  "fm-italia":"651388134",
+  "focus":"2982550433",
+  "food-network":"2767861049",
+  "fox":"563160609",
+  "france-24-en":"2179686828",
+  "gambero-rosso":"2481284739",
+  "gambero-rosso-hd":"2373121667",
+  "giallo":"4060499455",
+  "gold-tv":"2854396316",
+  "grande-fratello":"1300189057",
+  "hgtv":"4248997029",
+  "history":"2134724757",
+  "icaro-tv":"2392139008",
+  "iris":"576490047",
+  "italia-2":"2062925095",
+  "italia-2-news":"3924446857",
+  "italia-3":"1200985239",
+  "italian-fishing-tv":"477083716",
+  "iunior-tv":"4096393677",
+  "k2":"11090349",
+  "kiss-kiss":"3815726749",
+  "kiss-kiss-napoli":"3027903278",
+  "la-5":"84139639",
+  "la-7":"775530063",
+  "la-7-cinema":"1128388142",
+  "la-7-d":"881846038",
+  "la-c-onair":"1533131501",
+  "la-nuova-tv":"3894526183",
+  "la-tr3":"2210996603",
+  "la-tr3-marsala":"3227373886",
+  "lac-news-24":"372287300",
+  "lazio-tv-13":"566527512",
+  "le-cronache-tv":"273293889",
+  "love-fm-tv":"3344963942",
+  "m2o":"215827632",
+  "m2o-tv":"1278984600",
+  "maria-vision":"448530931",
+  "mavtv-europe":"185073504",
+  "mediaset-20":"3134481201",
+  "mediaset-extra":"3752182478",
+  "mediaset-italia":"1989562337",
+  "mediaset-italia-2":"3538009430",
+  "milan-tv":"3657217948",
+  "motor-trend":"3445330307",
+  "motortrend":"3758728323",
+  "ms-motor":"3935279354",
+  "nat-geo":"179844839",
+  "nat-geo-wild":"3229664409",
+  "nautical":"4198788770",
+  "net-tv":"304085498",
+  "nickelodeon":"3073192195",
+  "ol3-radio":"68102734",
+  "onda-novara-tv":"2032058058",
+  "onda-tv":"1641481816",
+  "orler-tv":"3559987993",
+  "padre-pio-tv":"355981260",
+  "parole-di-vita":"1727695336",
+  "peer-tv-alto-adige":"1789522005",
+  "people-are-awesome":"1087345241",
+  "pesca-e-caccia":"3124512993",
+  "premium-crime":"444768053",
+  "prima-tv":"91764224",
+  "primo-canale":"3497884599",
+  "quadrifoglio-tv":"2178753297",
+  "qvc-italia":"1232565681",
+  "radio-101":"3724439861",
+  "radio-105":"679401461",
+  "radio-24":"1586498225",
+  "radio-51":"2339747193",
+  "radio-birikina-tv":"3197904019",
+  "radio-capital":"421441745",
+  "radio-freccia":"1711134994",
+  "radio-ibiza-tv":"3663515423",
+  "radio-iglesias-sardegna":"1119525899",
+  "radio-italia-trend-tv":"1569413917",
+  "radio-italia-tv":"3965701937",
+  "radio-monte-carlo":"3650422887",
+  "radio-number-one":"2094391406",
+  "radio-studio-delta-tv":"3921927915",
+  "rai":"3582607806",
+  "rai-1":"1225653759",
+  "rai-2":"246253359",
+  "rai-3":"869117599",
+  "rai-4":"2179822223",
+  "rai-5":"3163380543",
+  "rai-gulp":"1803677691",
+  "rai-movie":"1925964148",
+  "rai-news-24":"2239645272",
+  "rai-premium":"2828455552",
+  "rai-scuola":"1886684667",
+  "rai-sport":"843891896",
+  "rai-sport-live-during-events-only":"551730224",
+  "rai-storia":"57338653",
+  "rai-yoyo":"1890950169",
+  "rakuten-tv-asian-cinema-italy":"3214597554",
+  "rakuten-tv-crime-series-italy":"2528607377",
+  "rakuten-tv-drama-movies-italy":"3709565277",
+  "rakuten-tv-family-movies-italy":"3789878889",
+  "rds-social":"4031388312",
+  "real-time":"2251241999",
+  "rei-tv":"3075118500",
+  "rete-oro":"3708836688",
+  "rete-sole":"3692927513",
+  "rete-tv-italia":"904571079",
+  "retebiella-tv":"109447913",
+  "rmc-101":"2209352147",
+  "rsi-la-1":"2290395046",
+  "rsi-la-2":"3475299702",
+  "rtc-telecalabria":"639406775",
+  "rtl-102-5":"1729811452",
+  "rtm":"958797744",
+  "rtp-rete-televisiva":"4136045815",
+  "rttr-tv":"1791879692",
+  "rtv-san-marino":"2343767125",
+  "senato-tv":"2895549551",
+  "sky-arte":"1902695925",
+  "sky-atlantic":"1482866609",
+  "sky-cinema-action":"1144128726",
+  "sky-cinema-action-backup":"2242741766",
+  "sky-cinema-collection":"3525837057",
+  "sky-cinema-comedy":"3131104474",
+  "sky-cinema-due":"2330574729",
+  "sky-cinema-family":"3216516117",
+  "sky-cinema-romance":"1281264885",
+  "sky-cinema-suspense":"3060043751",
+  "sky-cinema-uno":"1759625738",
+  "sky-cinema-uno-24":"1699876530",
+  "sky-crime":"354961873",
+  "sky-investigation":"1968640789",
+  "sky-primafila-1":"1492183364",
+  "sky-primafila-10":"2268489342",
+  "sky-primafila-12":"2221901869",
+  "sky-primafila-14":"187661709",
+  "sky-primafila-2":"525374356",
+  "sky-primafila-3":"573618724",
+  "sky-primafila-4":"2416993844",
+  "sky-primafila-5":"2909818756",
+  "sky-primafila-6":"3939513684",
+  "sky-primafila-7":"3618643172",
+  "sky-primafila-8":"1440779061",
+  "sky-primafila-9":"1753260677",
+  "sky-primafila-premiere-01":"2092474700",
+  "sky-primafila-premiere-02":"991484828",
+  "sky-sport-24-live-during-events-only":"3445562519",
+  "sky-sport-arena":"2555960713",
+  "sky-sport-calcio":"449990998",
+  "sky-sport-football-live-during-events-only":"1989309231",
+  "sky-sport-motogp":"2090703806",
+  "sky-sport-nba":"326825326",
+  "sky-sport-tennis":"78546677",
+  "sky-sport-uno":"3192996672",
+  "sky-sports-24":"3493607131",
+  "sky-sports-f1":"2289038972",
+  "sky-sports-golf":"2717740015",
+  "sky-super-tennis":"558282118",
+  "sky-tg-24":"318057128",
+  "sky-uno":"322024849",
+  "sport-italia":"2881739927",
+  "sport-italia-solo-calcio-live-during-events-only":"830949486",
+  "sportitalia-plus":"3342849313",
+  "sportitalia-solocalcio":"2198410339",
+  "st-europe-channel":"2356295928",
+  "stereo-5-tv":"122008038",
+  "super":"2900362153",
+  "super-tennis":"3009377513",
+  "super-tv-aristanis":"11653719",
+  "super-tv-brescia":"58542785",
+  "supersix-lombardia":"3531610572",
+  "tele-abruzzo":"1873520896",
+  "tele-chiara":"2521825076",
+  "tele-friuli":"3551882344",
+  "tele-mantova":"4123851852",
+  "tele-mia":"1206543036",
+  "tele-tricolore":"2314613216",
+  "tele-tubbies":"2925555141",
+  "tele-tusciasabina-2000":"545707096",
+  "tele-visa":"2670870857",
+  "telearena":"4081561014",
+  "telearte":"2586615238",
+  "telebari":"1362891370",
+  "telebelluno":"3696520354",
+  "telecitta":"2676235978",
+  "telecolor":"1133239022",
+  "telemantova":"1425327889",
+  "telemia":"3243762931",
+  "telemistretta":"1438440507",
+  "telepace-1":"2876646700",
+  "telepace-2":"3973472252",
+  "telepace-3":"3518395980",
+  "telepace-4":"1670818396",
+  "telepace-trento-history-lab":"1794299695",
+  "telequattro":"1083984669",
+  "telerama":"4017608910",
+  "teleromagna":"2794392244",
+  "teletutto":"3271666551",
+  "tg-com-24":"1785098768",
+  "tg-norba-24":"3413557893",
+  "tgcom-24":"2418148449",
+  "top-calcio-24":"3835549326",
+  "top-crime":"3420407456",
+  "trg-media":"3020951967",
+  "trsport":"361314062",
+  "tv-8":"2706291008",
+  "tv-europe":"2428507022",
+  "tv-moda":"582038569",
+  "tv-qui-modena":"3845119578",
+  "tv-rete-7":"4290207480",
+  "tv2000":"1133734972",
+  "tva-vicenza":"3038112906",
+  "tvrs":"1488746638",
+  "umbria-tv":"2230919796",
+  "uninettuno":"797328723",
+  "unire-sat":"3731369487",
+  "uniresat":"979345080",
+  "vco-azzurra-tv":"2070070755",
+  "video-novara":"2791781421",
+  "videolina":"1249978054",
+  "videostar-tv":"2499488584",
+  "videotolentino":"2015312510"
+};
+const VAVOO_EXTRA_BAKED = {
+  "dazn-1":"359348667",
+  "eurosport-1":"1921488806",
+  "eurosport-2":"891809142",
+  "sky-atlantic":"2340670204",
+  "sky-cinema-action":"3129337035",
+  "sky-cinema-comedy":"2294612123",
+  "sky-cinema-drama":"2374872798",
+  "sky-cinema-family":"1091552264",
+  "sky-sport-f1":"572249867",
+  "sky-sport-golf":"1870352128",
+  "sky-sport-tennis":"2494014600",
+  "tv-8":"2196709234"
+};
+const VAVOO_MAP_API_URL='https://plcache.internal/vavoo-map-v2.json';
+let vavooMapFetching=false;
+async function vavooMapApiGet() {
+  try {
+    if (!SEGCACHE) return null;
+    const r=await SEGCACHE.match(new Request(VAVOO_MAP_API_URL));
+    if (!r) return null;
+    const j=await r.json().catch(()=>null);
+    if (!j||!j.m||!j.t) return null;
+    return j;
+  } catch (e) { return null; }
+}
+async function vavooMapApiPut(m,mapIT) {
+  try {
+    if (!SEGCACHE) return;
+    const obj={},it={};
+    for (const [k,v] of m) obj[k]=v;
+    if (mapIT) for (const [k,v] of mapIT) it[k]=v;
+    await SEGCACHE.put(new Request(VAVOO_MAP_API_URL),
+      new Response(JSON.stringify({m:obj,it,t:Date.now()}),
+        {headers:{'content-type':'application/json','cache-control':'max-age=28800'}}));
+  } catch (e) {}
+}
+function vavooBakedMap() {
+  const m=new Map();
+  for (const k in VAVOO_IT_BAKED) m.set(k,VAVOO_IT_BAKED[k]);
+  for (const k in VAVOO_EXTRA_BAKED) if (!m.has(k)) m.set(k,VAVOO_EXTRA_BAKED[k]);
+  const it=new Map();
+  for (const k in VAVOO_IT_BAKED) it.set(k,VAVOO_IT_BAKED[k]);
+  vavooMap={map:m,mIT:it,t:0,src:'baked'};
+  return m;
+}
+// v1.8: il fetch+parse in linea del catalogo completo (1,27MB / 9004 voci)
+// faceva superare il limite CPU del piano Free (error 1102 su meta' delle
+// richieste vavoo, test 23/12/2026). Ora la mappa NON si scarica MAI in
+// linea: 1) memoria isolate (8h) 2) Cache API condivisa (8h) 3) mappa
+// pre-baked nel file (sempre pronta, zero fetch). Il catalogo vero si
+// aggiorna SOLO in background e finisce in Cache API per le prossime.
 async function ensureVavooMap(force) {
   const cached=vavooMapGet();
   if (cached&&!force) return cached;
-  // 1) catalogo ufficiale (JSON, ~350 voci Italy + storie estere)
+  // 2) Cache API: la copia compatta condivisa tra isolate dello stesso colo
+  const api=await vavooMapApiGet();
+  if (api&&Date.now()-api.t<VAVOO_MAP_TTL) {
+    const m=new Map(Object.entries(api.m||{}));
+    if (m.size>200) {
+      const itArr=Object.entries(api.it||{});
+      const mapIT=itArr.length?new Map(itArr):null;
+      vavooMap={map:m,mIT:mapIT,t:api.t,src:'cache-api'};
+      return m;
+    }
+  }
+  // 3) pre-baked: sempre disponibile, zero fetch, zero parse pesanti
+  const bakedM=vavooBakedMap();
+  // refresh di fondo (max 1 per volta): la risposta e' gia' partita quando
+  // gira, quindi anche un eventuale kill CPU non si vede all'utente
+  if (!vavooMapFetching) {
+    vavooMapFetching=true;
+    bg(async()=>{ try { await vavooMapFetchFresh(); } catch (e) {} finally { vavooMapFetching=false; } });
+  }
+  return bakedM;
+}
+async function vavooMapFetchFresh() {
+  // 1) catalogo ufficiale (SOLO in background)
   try {
-    const r=await fetchT(VAVOO_CAT_URL,{headers:{'User-Agent':'VAVOO/1.0'}},10000);
+    const r=await fetchT(VAVOO_CAT_URL,{headers:{'User-Agent':'VAVOO/1.0'}},12000);
     if (r.ok) {
       const j=await r.json().catch(()=>null);
       const items=(Array.isArray(j)?j:(j&&j.items)||[]);
@@ -2523,19 +2931,21 @@ async function ensureVavooMap(force) {
           if (nm&&id) {
             const k=norm(nm.replace(/\s*\(\d+\)\s*$/,''));
             if (k&&!m.has(k)) m.set(k,id);
-            // v16.0: mappa separata per le voci del gruppo Italy (priorita'
-            // nel resolve: evita di beccare la versione tedesca/francese)
             if (k&&!mapIT.has(k)&&String(it&&it.group||'').toLowerCase()==='italy') mapIT.set(k,id);
           }
         }
-        if (m.size>200) { vavooMap={map:m,mIT:mapIT,t:Date.now(),src:'catalogo-ufficiale'}; return m; }
+        if (m.size>200) {
+          vavooMap={map:m,mIT:mapIT,t:Date.now(),src:'catalogo-ufficiale'};
+          await vavooMapApiPut(m,mapIT);
+          return m;
+        }
       }
     }
   } catch (e) {}
   // 2) liste community (fallback: il catalogo e' giu' o cambiato formato)
-  for (const src of VAVOO_SOURCES) {
+  for (const s of VAVOO_SOURCES) {
     try {
-      const r=await fetchT(src,{headers:{'User-Agent':'VAVOO/1.0'}},8000);
+      const r=await fetchT(s,{headers:{'User-Agent':'VAVOO/1.0'}},8000);
       if (!r.ok) continue;
       const t=await r.text(); const m=new Map();
       for (const b of t.split('#EXTINF')) {
@@ -2543,10 +2953,10 @@ async function ensureVavooMap(force) {
         const id=(b.match(/vavoo\/(\d+)\.m3u8/)||[])[1];
         if (nm&&id) { const k=norm(nm.replace(/\s*\(\d+\)\s*$/,'')); if (k&&!m.has(k)) m.set(k,id); }
       }
-      if (m.size>50) { vavooMap={map:m,t:Date.now(),src}; return m; }
+      if (m.size>50) { vavooMap={map:m,mIT:null,t:Date.now(),src:s}; await vavooMapApiPut(m,null); return m; }
     } catch (e) {}
   }
-  return cached; }
+  return null; }
 function vavooMapFind(query,m) {
   if (!m||!query) return null;
   const q=norm(query);
@@ -2789,6 +3199,26 @@ async function vavooPlay3Url(id) {
 // I backend vavoo FLAPPANO minuto per minuto (stesso id: 302 su backend
 // vivo o morto): dopo un candidato invalido si chiede un redirect PLAY3
 // NUOVO (token fresco, spesso un altro backend) prima di passare oltre.
+const VAVOO_URL_API_BASE='https://plcache.internal/vavoo-url?key=';
+async function vavooUrlApiGet(key) {
+  try {
+    if (!SEGCACHE||!key) return null;
+    const r=await SEGCACHE.match(new Request(VAVOO_URL_API_BASE+encodeURIComponent(key)));
+    if (!r) return null;
+    const j=await r.json().catch(()=>null);
+    if (!j||!j.url||!j.t) return null;
+    if (Date.now()-j.t>110000) return null;   // i token sunshine vivono poco
+    return {url:String(j.url),exp:Number(j.t)+110000};
+  } catch (e) { return null; }
+}
+function vavooUrlApiPut(key,url) {
+  try {
+    if (!SEGCACHE||!key||!url) return;
+    bg(()=>SEGCACHE.put(new Request(VAVOO_URL_API_BASE+encodeURIComponent(key)),
+      new Response(JSON.stringify({url:String(url),t:Date.now()}),
+        {headers:{'content-type':'application/json','cache-control':'max-age=120'}})));
+  } catch (e) {}
+}
 async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   const t0=Date.now();
   const overBudget=()=>Date.now()-t0>RESOLVE_BUDGET*2;
@@ -2811,14 +3241,21 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
     for (const cand of vavooCdnVariants(u)) {
       try {
         const t=await fetchUpstreamPl(plKey,cand,vH,6000);
-        if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); return cand; }
+        if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); vavooUrlApiPut(cacheKey,cand); return cand; }
       } catch (e) {}
       if (overBudget()) return null;
     }
     return null;
   };
-  // 1) cache: l'URL che funzionava, ri-validato (i token sunshine muoiono)
-  const cachedUrl=vavooURLCache.get(cacheKey);
+  // 1) cache: l'URL che funzionava, ri-validato (i token sunshine muoiono).
+  // v1.8: anche la copia Cache API (condivisa tra isolate): un avvio a freddo
+  // salta l'intera catena (play3 + mappa + guardia) se un backend era vivo
+  // meno di 110s fa. Token morto = 1 fetch di validazione e si prosegue.
+  let cachedUrl=vavooURLCache.get(cacheKey);
+  if (!cachedUrl) {
+    const apiUrl=await vavooUrlApiGet(cacheKey);
+    if (apiUrl) { cachedUrl=apiUrl; vavooURLCache.set(cacheKey,apiUrl); }
+  }
   if (cachedUrl&&cachedUrl.exp>t0) {
     const ok=await tryAndValidate(cachedUrl.url);
     if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
@@ -2939,9 +3376,12 @@ const SRC_DEAD_TTL = 45 * 1000;  // v1.1: era 5 minuti. Un 503 'fonte morta'
 // 503 a raffica tra t=36 e t=48s). 45s = fail-fast ma senza danno duraturo.
 const srcDeadMap = new Map();      // slug|prov -> until
 const SRC_DEAD_PATTERNS = {
-  ntv:   /channel temporarily unavailable|upstream 5\d\d|ntv api 5\d\d|temporarily banned|coda switch|pausa ban/i,
+  // v1.8: aggiunti i messaggi REALI del ponte (test 23/12: 'ponte ntv ERRORE:
+  // ntv playlist HTTP 503 playlist upstream unavailable' e 'HTTP 403 upstream
+  // error' non matchavano -> 503 senza fallback anche con daddy disponibile)
+  ntv:   /channel temporarily unavailable|ponte ntv ERRORE|playlist upstream unavailable|upstream error|upstream 5\d\d|ntv api 5\d\d|HTTP 5\d\d|temporarily banned|coda switch|pausa ban/i,
   vavoo: /nessun backend italiano|backend non-live/i,
-  daddy: /player 2 daddy non trovato|playlist KO dopo/i,
+  daddy: /player 2 daddy non trovato|playlist KO dopo|ponte daddy ERRORE/i,
   s4u:   /nessun feed|nessuna base ha servito|feed Sports4U HTTP 403|ponte s4u ERRORE/i
 };
 function srcDeadVerdict(prov,msg) {
@@ -3145,6 +3585,8 @@ async function live(u,P,env,legacy) {
       const fp=(seqm?seqm[1]:'')+'|'+(segLines.length?segLines[segLines.length-1].slice(-70):'');
       const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
       const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
+      // v1.8: lag REALE della fonte via ponte (daddy/ntv/s4u) nel memo /debug
+      try { const lagB=epochLagOf(parseMediaPl(txt)); if (lagB!=null) noteSrcLag(c.slug+'|'+chosen,lagB); } catch (eB) {}
       const fkey=chosen+'|'+c.slug;
       const prev=bridgeFp.get(fkey);
       if (prev&&prev.fp===fp) {
@@ -3384,17 +3826,22 @@ async function live(u,P,env,legacy) {
         } catch (e2) { return null; }
       };
       const t0v=Date.now();
+      let lastHevc=null;   // v1.8: ultimo backend buono SOLO H265 (audio ok)
+      const roundWhy=[];   // v1.8: motivo di ogni round, per il messaggio finale
       for (let round=0; round<=VAVOO_LANG_FLIPS; round++) {
         if (round>0 && Date.now()-t0v>12000) break;   // v16: budget flip
         let got=null;
         try { got=await fetchPl(round===0?'vavoo':('vavoo'+round)); } catch (e) {}
         if (got&&got.redir) return R('redirect vavoo',302,{Location:got.redir,...CORS()});
-        if (!got) { vavooURLCache.delete(c.slug); continue; }  // backend morto: token nuovo al round dopo
+        if (!got) { vavooURLCache.delete(c.slug); roundWhy.push('backend morto'); continue; }  // backend morto: token nuovo al round dopo
         const g=await vavooLangGuard(c.slug,got.txt,got.used);
+        if (g&&String(g.reason)==='H265') lastHevc=got;   // v1.8: resta come ultima spiaggia
         if (!g) {
           // v1.6: GUARDIA LAG. Backend ok per lingua/codec ma LONTANO dal live
           // (seq epoch). Due soglie:
-          //   >600s  = NON-live: se il canale ha un provider alternativo mappato
+          //   >240s  = NON-live (v1.8: era 600: chi ha alternative passa
+          //           prima a un provider fresco, obiettivo delay 20-30s):
+          //           se il canale ha un provider alternativo mappato
           //           si dichiara morta la fonte vavoo (srcDead 45s) e il tryList
           //           del poll passa all'alternativa (di solito daddy, ~15-40s
           //           di lag reale). Senza alternative si serve comunque.
@@ -3412,7 +3859,7 @@ async function live(u,P,env,legacy) {
           // resta permesso (lag piu' basso = meglio per lo spettatore).
           const forceLagReq=!!(ctxIn&&ctxIn.forceLag);
           const forceLagCh=forcedLagOn(c.slug);
-          if (lagNow!=null && lagNow>600 && hasAlt && !forceLagReq && !forceLagCh) {
+          if (lagNow!=null && lagNow>240 && hasAlt && !forceLagReq && !forceLagCh) {
             segStat.lagFlip++;
             whyMsg='vavoo '+c.slug+': backend non-live (ritardo '+Math.round(lagNow)+'s)';
             log('vavoo '+c.slug+' NON-LIVE ('+Math.round(lagNow)+'s): fonte dichiarata morta, fallback provider alternativo');
@@ -3443,6 +3890,7 @@ async function live(u,P,env,legacy) {
         // backend respinto (audio straniero / H265): il prossimo round prende
         // un 302 play3 NUOVO (spesso un backend diverso con audio italiano)
         log('vavoo '+c.slug+' backend respinto ('+g.reason+'), flip '+(round+1)+'/'+VAVOO_LANG_FLIPS);
+        roundWhy.push(String(g.reason));
         vavooURLCache.delete(c.slug);
         // v16.0: blacklista QUESTO backend (chiave stabile host+hash-flusso):
         // la catena di resolve saltera' questo backend e passera' al candidato
@@ -3452,10 +3900,23 @@ async function live(u,P,env,legacy) {
         vavooBadUrls.set(bk2,{t:Date.now()});
         if (Date.now()-t0v>12000) break;   // v16: budget flip (non oltremeta' deadline /live)
       }
+      // v1.8: ULTIMA SPIAGGIA H265. Esauriti i flip, se l'unico problema
+      // dell'ultimo backend e' il CODEC (audio italiano o indeterminato) si
+      // serve comunque: TV e telefoni recenti decodificano HEVC e il canale
+      // si Vede; il buio non si vede. Il player web rileva il supporto e
+      // forza H264 quando manca; l'audio straniero resta rifiutato (per
+      // quello esiste il fallback su altro provider).
+      if (lastHevc) {
+        segStat.hevcServe++;
+        noteH265(c.slug+'|vavoo',true);
+        log('vavoo '+c.slug+': nessun backend H264 (audio ok): servito H265 comunque');
+        return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',lastHevc.txt,lastHevc.used,
+          Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
+      }
       // v16.0: nessun backend italiano (o tutti morti): 503 pulito + fail-fast.
       // Il player ha le entrate Daddy/NTV del canale: l'audio straniero NON si serve.
       const vl=vavooLangLast.get(c.slug);
-      whyMsg='vavoo '+c.slug+': nessun backend italiano (audio '+(vl?vl.langs:'?')+')';
+      whyMsg='vavoo '+c.slug+': nessun backend utilizzabile ('+(roundWhy.length?roundWhy.join(' / '):'tutti morti')+', ultima lingua '+(vl?vl.langs:'?')+')';
       log('vavoo '+c.slug+' nessun backend italiano (audio '+(vl?vl.langs:'?')+')');
       noteVavooHostResult(false);
       vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo');
@@ -3982,7 +4443,10 @@ function epochLagOf(p) {
     if (!(p.upSeq > 1500000000)) return null;    // seq non-epoch: niente stima
     let tot = 0;
     for (const s of p.segs) tot += (s.dur || p.upTarget || 4);
-    const lag = Date.now()/1000 - (p.upSeq + tot);
+    // v1.8: s4u (via ponte) usa MEDIA-SEQUENCE epoch in MILLISECONDI (13
+    // cifre): prima il lag veniva 'implausibile' -> null = guardia cieca.
+    const seqSec = p.upSeq > 1e12 ? p.upSeq / 1000 : p.upSeq;
+    const lag = Date.now()/1000 - (seqSec + tot);
     if (lag < -60 || lag > 86400) return null;     // implausibile: base arbitraria (24h tetto: i replay esistono)
     return Math.max(0, lag);
   } catch (e) { return null; }
@@ -4514,13 +4978,17 @@ video{width:100%;max-width:1200px;background:#000}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
 <div>${VER} | sync ${sync}s | buffer 30-60s | cache ${SEG_CACHE_TTL}s</div>
-<div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div></div>
+<div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div><div id="cx"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
 var v=document.getElementById('v'),st=document.getElementById('st'),q=document.getElementById('q'),
 bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),
-ur=document.getElementById('ur'),dc=document.getElementById('dc');
+ur=document.getElementById('ur'),dc=document.getElementById('dc'),cx=document.getElementById('cx');
+cx.textContent='HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');
 var src='${P}/live?ch=${qs}';
+var hevcOk=false;
+try{hevcOk=!!((window.MediaSource&&MediaSource.isTypeSupported&&(MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"')||MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')))||(v.canPlayType&&(v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')||v.canPlayType('application/vnd.apple.mpegurl'))));}catch(e){}
+if(!hevcOk&&src.indexOf('strict264')<0){src+=(src.indexOf('?')>=0?'&':'?')+'strict264=1';}
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:60,
@@ -5119,7 +5587,7 @@ async function diag(u) {
   const c=findCh(q);
   if (!c) return 'Canale non trovato';
   const L=['=== DIAG '+VER+' ===','Canale: '+c.name,'',
-    'segsMin 6 | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
+    'finestra min '+PROV_CFG.daddy.segsMin+' seg | freeze time-based '+STALE_FACTOR+'x target | CB cool '+(CB_COOLDOWN/1000)+'s | cache '+SEG_CACHE_TTL+'s',
     'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s)',
     'DISCONTINUITY emesse: '+segStat.discont+' | clamp: '+segStat.clamped,''];
   const tryP=async(label,prov) => {
@@ -5167,10 +5635,10 @@ function debug() {
   const dch=Array.from(daddyCache.entries()).filter(([,e])=>Date.now()<e.exp).map(([k,e])=>k);
   return [VER,
     'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s) | cache '+SEG_CACHE_TTL+'s',
-                   'segsMin 6 | freeze max(30s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
+                   'finestra min '+PROV_CFG.daddy.segsMin+' seg (+'+EXTRA_SEGS_MAX+' adattivi) | freeze max(30s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip,
+    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
     'v1.1 PLCACHE CONDIVISA (Cache API): put='+plApiStat.put+' hit='+plApiStat.hit+' miss='+plApiStat.miss+' dead='+plApiStat.dead+' | warm vavoo salvati: guardare /cron',
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
@@ -5274,6 +5742,11 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v1.8 (23/12/2026): fix crash CPU 1102 (catalogo vavoo 1,27MB non si parsa',
+'      piu’ in linea: mappa pre-baked + Cache API), fallback NTV sui messaggi',
+'      reali del ponte, H265 servito come ultima spiaggia (audio ok) + player',
+'      con rilevamento HEVC, soglia non-live vavoo 600s->240s, lag s4u leggibile.',
+'',
     'PROVIDERS: s4u (Sports4U, via ponte) | ntv | vavoo | daddy','',
     'v13.0:    NESSUNA CASCATA: ogni canale ha un provider FISSO (campo',
     '          prov). ?p=<provider> singolo opzionale (solo se mappato).',
