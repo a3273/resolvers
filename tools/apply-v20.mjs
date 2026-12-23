@@ -8,7 +8,10 @@
 //   2. OGNI sostituzione deve trovare ESATTAMENTE una occorrenza in tutto il
 //      file (controllo piu' forte del v19: cerca anche prima del cursore)
 //   3. le sostituzioni sono applicate IN ORDINE (dall'alto verso il basso)
-//   4. alla fine verifica che il risultato contenga VER v2.0 e parentesi bilanciate
+//   4. alla fine verifica che il risultato contenga VER v2.0 e che le
+//      modifiche non introducano graffe sbilanciate (confronto sul DELTA:
+//      il conteggio assoluto non vale nulla perche' il sorgente v1.9 ha
+//      graffe non bilanciate dentro regex e stringhe, es. /\{"name":...)
 // Qualsiasi verifica fallita = lo script esce SENZA scrivere nulla.
 // Se la v2.0 e' gia' applicata, non fa niente (idempotente).
 //
@@ -171,9 +174,13 @@ if (out.indexOf("const VER = 'TVNOW-CF v2.0';") < 0) {
   console.error('ERRORE: VER v2.0 assente nel risultato: NON scrivo nulla.');
   process.exit(1);
 }
-const open = (out.match(/\{/g) || []).length, close = (out.match(/\}/g) || []).length;
-if (open !== close) {
-  console.error('ERRORE: parentesi graffe non bilanciate (' + open + ' vs ' + close + '): NON scrivo nulla.');
+// Controllo graffe sul DELTA introdotto dalle modifiche (il conteggio assoluto
+// non e' affidabile: il sorgente v1.9 contiene graffe non bilanciate dentro
+// regex e stringhe, es. /\{"name":"..."/g in testMatchora).
+const dOpen = (out.match(/\{/g) || []).length - (src.match(/\{/g) || []).length;
+const dClose = (out.match(/\}/g) || []).length - (src.match(/\}/g) || []).length;
+if (dOpen !== dClose) {
+  console.error('ERRORE: le modifiche introducono graffe non bilanciate (+' + dOpen + ' aperte vs +' + dClose + ' chiuse): NON scrivo nulla.');
   process.exit(1);
 }
 writeFileSync(PATH, out);
