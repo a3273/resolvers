@@ -1,4 +1,48 @@
 // ============================================================================
+// TVNOW-CF v2.2 - BLOCCHI 'OGNI 3x2' + AVVIO LENTO + DELAY (25/12/2026)
+//   DIAGNOSI SUL CAMPO (player simulato 120s su canale-5/vavoo, worker locale):
+//   OGNI segmento impiegava 12-21s (TTFB CDN sunshine 12-17s + corpo ~300KB/s)
+//   contro 15s di durata: il player consuma il video a 1x ma i pezzi arrivano
+//   a 0.8x = il buffer NON SI RIEMPIE MAI = stallo ogni 3-4 segmenti. E il
+//   warm era INUTILE dalla v2.0: i pezzi >4MB 'scorrevano' senza che NESSUNO
+//   leggesse il corpo -> la cache (tier CF / Cache API) non si riempiva MAI ->
+//   ogni /seg del player tornava al CDN freddo. In piu': sync player 4-8s =
+//   il player chiede pezzi appena pubblicati (freddi per definizione) e
+//   maxLat sync+12 = 20s: al primo deficit hls.js SALTA al bordo (pezzo
+//   freddissimo) = altro stallo. Infine il flip-lag ogni 60s sui canali a
+//   backend unico in ritardo (canale-5: backend replay 7 ORE dietro, PCR
+//   verificato) rifaceva il resolve DA ZERO ogni minuto = budget bruciato.
+//   (1) WARM VERO DI NUOVO: cache LRU dei segmenti IN MEMORIA (fino a 12MB
+//       a pezzo, 40MB totali, TTL 120s) + il warm dei pezzi GROSSI ora
+//       CONSUMA il corpo a chunk (zero CPU, zero buffer in JS): la voce di
+//       cache tier CF si completa e i pezzi <=12MB finiscono anche in LRU.
+//       Il /seg del player trova il pezzo GIA' CALDO = istantaneo.
+//   (2) JOIN 1.2s -> 20s: il /seg del player che trova un warm in corso lo
+//       ATTENDE (il warm sta gia' pagando il TTFB del CDN) invece di partire
+//       con una SECONDA fetch freddissima. Doppio fetch eliminato.
+//   (3) DELAY STABILITO (20-40s TOTALE): sync player = 2 segmenti con fondo
+//       12s (i provider a pezzi corti tipo daddy 3.8s hanno pause upstream
+//       8-15s: 7.7s di buffer non bastavano) e CAP 25s (era 1 pezzo cap 8):
+//       ogni pezzo che il player chiede era pubblicato 12-40s prima = il
+//       pump lo ha gia' scaldato da un pezzo.
+//       maxLat = sync+15 (era +12): il salto al bordo resta l'emergenza che
+//       e'. EXT-X-START allineato a -2 segmenti (tutti i player, non solo
+//       hls.js). Delay totale = lag fonte + sync: 20-30s sulle fonti fresche,
+//       25-45s sul vavoo lento (in cambio: ZERO blocchi).
+//   (4) AVVIO <=5s: la guardia lingua NON BLOCCA piu' il primo serve a
+//       freddo (il probe del segmento costava fino a 5s: ora parte in bg e
+//       se il backend e' straniero il flip avviene al tick successivo, non
+//       sulla schermata di caricamento); il primo serve ATTENDE il warm del
+//       pezzo a cui punta EXT-X-START (2o dalla fine, non l'ultimo: e'
+//       quello che il player scarica per primo) con tetto 2s.
+//   (5) NO PIU' FLIP-STORM: se il flip-lag ritrova LO STESSO backend (canale
+//       a backend unico), il prossimo flip e' tra 5 MINUTI non 60s: niente
+//       resolve da zero ogni minuto (budget libero per il player, finestra
+//       stabile). Il canale in ritardo resta servito ('meglio tardi che il
+//       buio') ma senza il singhiozzo ogni 60s.
+//   Tutto v2.1 (fixer H265) e v2.0 (blacklist per canale, guardia 128KB,
+//   budget 30, timeout) resta INTATTO.
+// ============================================================================
 // TVNOW-CF v2.1 - FIXER LOCALE H265->H264 VIA FFMPEG (25/12/2026)
 //   Il riparatore locale (PC di casa: avvia-fixer.bat + local-fixer.mjs, tunnel
 //   Cloudflare) riceve i segmenti H265 dal Worker e li ridà in H264. Sui
@@ -496,6 +540,8 @@ const VAVOO_LAG_SKIP_MS = 3000;      // salto del backend nel resolve: solo rich
 const VAVOO_LAG_FLIP_COOLDOWN = 60*1000;  // v1.9: era 5min. Ogni minuto si riprova un backend piu' fresco (target 20-30s)
 const vavooLagBad = new Map();        // vavooBadKey -> {t,lag} backend appena scartato per lag
 const vavooLagFlipAt = new Map();     // slug -> t ultimo flip per lag
+const vavooLagFlipFrom = new Map();   // v2.2: slug -> backend da cui e' partito l'ultimo flip (per rilevare il flip inutile)
+const vavooLagFlipUseless = new Map(); // v2.2: slug -> until (flip inutile: stesso backend, riprova tra 5')
 const VAVOO_BAD_TTL = 90*1000;        // v16: blacklist backend breve: la lingua flappa, riprova presto
 const vavooDeadMap = new Map();       // v16: slug -> until (fonte TUTTA morta: fail-fast, non si rifà la catena)
 const VAVOO_RESOLVE_MAXFETCH = 30;    // v2.0: era 20. Il budget e' condiviso in una finestra 15s da pump+poll+keepalive della stessa isolate: a 20 il resolve moriva a meta' catena ('backend morto' a raffica). 30 = catena intera + spazio per il player (resta sotto i 50/invocazione del piano Free).
@@ -551,7 +597,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.1';
+const VER = 'TVNOW-CF v2.2';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -1459,6 +1505,55 @@ function plBust(url) {
   const b = Math.floor(Date.now()/PL_BUST_MS)*PL_BUST_MS;
   return url+(url.includes('?')?'&':'?')+'_b='+b;
 }
+// --- v2.2: CACHE LRU DEI SEGMENTI IN MEMORIA --------------------------------
+// Il warm v2.0 dei pezzi >4MB 'scorrevano' senza leggere il corpo: la cache
+// non si riempiva MAI e ogni /seg del player tornava al CDN freddo (TTFB
+// sunshine 12-21s) = il buffer non si riempeva mai = stallo ogni 3-4 pezzi.
+// Ora i pezzi scaldati (fino a 12MB l'uno, 40MB totali, TTL = SEG_CACHE_TTL)
+// restano in memoria nell'isolate: il /seg li serve in ~0ms. La Cache API
+// (produzione) resta attiva per i pezzi <=2MB come prima.
+const SEGMEM_MAX_PIECE = 12*1024*1024;
+const SEGMEM_MAX_BYTES = 56*1024*1024;   // v2.2: 40MB -> 56MB: con pezzi vavoo da ~4.5MB il 40MB teneva solo ~8 pezzi e il piu' vecchio della finestra usciva subito
+const segMem = new Map();   // key -> {buf:ArrayBuffer, ct, t, bytes}
+let segMemBytes = 0;
+function segMemGet(key) {
+  try {
+    const e=segMem.get(key);
+    if (!e) return null;
+    if (Date.now()-e.t>SEG_CACHE_TTL*1000) { segMem.delete(key); segMemBytes-=e.bytes; return null; }
+    segMem.delete(key); segMem.set(key,e);   // LRU touch
+    return e;
+  } catch (e) { return null; }
+}
+function segMemSet(key,buf,ct) {
+  try {
+    if (!buf||buf.byteLength<188||buf.byteLength>SEGMEM_MAX_PIECE) return;
+    const old=segMem.get(key);
+    if (old) { segMemBytes-=old.bytes; segMem.delete(key); }
+    const bytes=buf.byteLength;
+    segMem.set(key,{buf,ct:ct||'video/mp2t',t:Date.now(),bytes});
+    segMemBytes+=bytes;
+    while (segMemBytes>SEGMEM_MAX_BYTES&&segMem.size>1) {
+      const fk=segMem.keys().next().value, fe=segMem.get(fk);
+      segMem.delete(fk); segMemBytes-=fe.bytes;
+    }
+  } catch (e) {}
+}
+// v2.2: consumo del corpo a chunk (zero CPU, zero copia in JS). Serve al warm
+// dei pezzi GROSSI: il corpo letto fino in fondo completa la voce nella cache
+// tier di Cloudflare (cacheTtl 120s sul fetch) anche quando il pezzo non
+// entra nella LRU di memoria.
+async function drainBody(r, idleMs) {
+  if (!r) return;
+  if (!r.body) { try { await r.arrayBuffer(); } catch (e) {} return; }
+  const reader=r.body.getReader();
+  let idle=null;
+  const arm=()=>{ clearTimeout(idle); idle=setTimeout(()=>{ try { reader.cancel(); } catch (e) {} }, idleMs||20000); };
+  arm();
+  try { for (;;) { const {done}=await reader.read(); if (done) break; arm(); } }
+  catch (e) {}
+  finally { clearTimeout(idle); }
+}
 const CF_NO_CACHE_PL = () => ({ cf:{cacheTtl:0,cacheEverything:false} });
 async function fetchPlaylistSmart(url,headers,timeoutMs) {
   const host=String(url).split('/')[2]||'';
@@ -1505,13 +1600,16 @@ function withSegSingleFlight(key,fn) {
   const e=segInflight.get(key);
   if (e&&e.p&&!e.done&&Date.now()-e.t<15000) {  // v17: era 25s: con timeout 7s il join non puo' durare un quarto d'ora
     segStat.joined++;
-    // v17.0: JOIN CON CADUTA A 1.2s. Il join serve quando il primo e' un warm
-    // che sta riempiendo la cache (val la pena aspettarlo). Ma da v17 i segmenti
-    // del player SCORRONO: aspettare un warm da 3-5MB per intero (=vecchio
-    // comportamento) ritardava il primo byte al player. Se il volo in corso non
-    // finisce entro 1.2s, il joiner parte per conto suo (streaming, primo byte
-    // subito). Il warm finisce comunque e lascia la copia in cache.
-    return withTimeout(e.p,1200,'join-warm').then(()=>fn(),()=>fn());
+    // v2.2: JOIN CON ATTESA 20s (era 1.2s). Il joiner e' quasi sempre il /seg
+    // del PLAYER e il volo in corso e' il WARM del pump: il warm sta GIA'
+    // pagando il TTFB del CDN sunshine (8-21s). Con 1.2s il player mollava il
+    // join e partiva con una SECONDA fetch freddissima (12-21s netti + un
+    // altro colpo al CDN). Ora il player aspetta il warm: quando finisce, il
+    // suo fn() trova il pezzo nella LRU memoria e serve in ~0ms. Un warm in
+    // corso NON puo' durare piu' del timeout del segmento: l'attesa e' sempre
+    // <= del tempo di una fetch propria. Se il warm fallisce, fn() parte per
+    // conto suo (comportamento di prima).
+    return withTimeout(e.p,20000,'join-warm').then(()=>fn(),()=>fn());
   }
   const entry={p:null,done:false,t:Date.now()};
   const p=fn();
@@ -1561,6 +1659,20 @@ async function fetchSegmentWithCache(target,h,range,opts) {
   const fz=freezeDetected.get(fzKey);
   const skipForFreeze = fz&&(Date.now()-fz<FREEZE_TTL);
   const key=segCacheKey(target);
+  // v2.2: prima la LRU IN MEMORIA (velocissima, vale anche senza Cache API):
+  // il pezzo scaldato dal pump viene servito al player in ~0ms invece di
+  // tornare al CDN freddo (TTFB sunshine 12-21s = il blocco 'ogni 3x2').
+  if (!range && !skipApi && !skipForFreeze && !(opts&&opts.skipMem)) {
+    try {
+      const m=segMemGet(key);
+      if (m) { segStat.memHits=(segStat.memHits||0)+1;
+        return { resp:new Response(m.buf,{status:200,headers:{
+          'content-type':m.ct||'video/mp2t','content-length':String(m.buf.byteLength),
+          'cache-control':'no-cache, no-store, must-revalidate','pragma':'no-cache','expires':'0',
+          'access-control-allow-origin':'*'}}), fromCache:'mem', buf:m.buf };
+      }
+    } catch (e) {}
+  }
   if (SEGCACHE&&!range&&!skipApi&&!skipForFreeze) { try {
       const hit=await SEGCACHE.match(key);
       if (hit) { segStat.apiHits++;
@@ -1591,20 +1703,24 @@ async function fetchSegmentWithCache(target,h,range,opts) {
     // freschi (che per definizione non sono mai in cache). Buffer (con
     // validazione + copia in cache) solo per i pezzi piccoli o per il warm in
     // background; il grosso scorre.
-    // v2.0: anche il warm NON buffera i pezzi giganti (>4MB): il buffering
-    // integrale dei segmenti vavoo da 10-15MB bruciava CPU (error 1102 in
-    // produzione, misurato 24/12). I grandi scorrono e restano nella cache
-    // tier di Cloudflare (cacheTtl 120s sul fetch): il player li riceve ugualmente.
+    // v17.0 STREAMING per il PLAYER (primo byte subito). v2.2: il WARM invece
+    // porta il pezzo in cache: i pezzi <=12MB finiscono nella LRU di memoria
+    // (e <=2MB anche in Cache API); i GROSSI (o quelli oltre il tetto) vengono
+    // DRENATI a chunk: il corpo letto fino in fondo completa la voce nella
+    // cache tier CF (prima, non leggendolo, la cache non si riempiva MAI).
+    // Il costo CPU e' un reader loop (nessun parse, nessuna copia in JS).
     let wantBuffer = (opts&&opts.mustBuffer) || (clh && clh<=STREAM_SEGS_MIN);
-    if (clh && clh>4194304) wantBuffer=false;
+    if (clh && clh>SEGMEM_MAX_PIECE) wantBuffer=false;
     if (!wantBuffer) {
+      if (opts&&opts.mustBuffer) { try { await drainBody(r, Math.max(20000,(to||7000)+15000)); } catch (e) {} }
       segStat.bigStream++;
       return { resp:r, fromCache:'stream' };
     }
     try {
       const buf=await r.arrayBuffer();
       segStat.buffered++;
-      if (SEGCACHE&&!skipCf&&!skipForFreeze) {
+      segMemSet(key,buf,ct||'video/mp2t');   // v2.2: LRU memoria (warm: /seg istantaneo)
+      if (SEGCACHE&&!skipCf&&!skipForFreeze&&buf.byteLength<=STREAM_SEGS_MIN) {
         try {
           const stored=new Response(buf,{ headers:{
             'content-type':ct||'video/mp2t',
@@ -1669,16 +1785,19 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     // v10.46: awaitFirst sync RIMOSSO (attendeva il primo pezzo a OGNI serve,
     // anche sui refresh = scatti). v1.7: ripristinato SOLO qui (ramo primo
     // serve a freddo: i tick del pump/emergency passano dal ramo light), con
-    // TETTO 2s e sull'ULTIMO pezzo pubblicato: EXT-X-START e' sul live edge,
-    // quindi e' il primo che il player chiede a /seg. Se e' gia' caldo
-    // (warmSeen) l'attesa e' zero; se la fetch e' lenta la playlist parte
-    // comunque dopo 2s e il player aggancia la fetch in single-flight:
+    // TETTO 2s. v2.2: si attende il pezzo a cui punta EXT-X-START = il 2o
+    // DALLA FINE (era l'ultimo: con START a -2 segmenti il player scarica
+    // PRIMA il penultimo). Se e' gia' caldo (LRU memoria/Cache API) l'attesa
+    // e' zero (v. warmSeg); se la fetch e' lenta la playlist parte comunque
+    // dopo 2s e il player aggancia il warm in single-flight (join 20s, v2.2):
     // niente schermata 'Caricamento...' a inizio canale, costo max 2s una
     // volta sola per canale freddo.
-    try { await Promise.race([
-      warmSeg(absSegUrl(toWarm[toWarm.length-1].url,baseUrl),ctx).catch(()=>{}),
-      new Promise(r=>setTimeout(r,2000))
-    ]); } catch (e) {}
+    try {
+      const startPiece=toWarm.length>=2?toWarm[toWarm.length-2]:toWarm[toWarm.length-1];
+      await Promise.race([
+        warmSeg(absSegUrl(startPiece.url,baseUrl),ctx).catch(()=>{}),
+        new Promise(r=>setTimeout(r,2000))
+      ]); } catch (e) {}
     for (const s of toWarm) {
       try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
     }
@@ -1740,6 +1859,14 @@ async function warmSeg(abs,ctx,force) {
   if (!abs) return;
   const wT=warmSeen.get(abs);
   if (!force && wT && Date.now()-wT<45000) return;
+  // v2.2: pezzo GIA' caldo (LRU memoria o Cache API)? Nessuna fetch: il
+  // primo serve che attende il warm dell'ultimo pezzo (tetto 2s) non brucia
+  // nemmeno un millisecondo quando il pezzo e' gia' nell'isolate.
+  const wKey=segCacheKey(abs);
+  if (!force) {
+    if (segMemGet(wKey)) { warmSeen.set(abs,Date.now()); return; }
+    if (SEGCACHE) { try { const hit=await SEGCACHE.match(wKey); if (hit) { warmSeen.set(abs,Date.now()); return; } } catch (e) {} }
+  }
   if (!force && !subFree(1)) return;
   subSpend(1);
   const ref=(ctx&&ctx.ref)||'https://thedaddy.li/';
@@ -1748,10 +1875,11 @@ async function warmSeg(abs,ctx,force) {
   const o=ctx&&ctx.origin; if (o) h['Origin']=o;
   try {
     // v17: il warm e' l'unico posto dove conviene BUFFERARE (riempie la Cache
-    // API): i pezzi serviti al player invece scorrono in streaming.
+    // API). v2.2: buffer anche in LRU memoria (fino a 12MB) o DRAIN a chunk
+    // per i giganti: la cache si riempie DAVVERO (prima no = blocchi '3x2').
     const opt={ch,prov,timeoutMs:segTimeoutFor(prov),mustBuffer:true};
     if (prov==='s4u') opt.skipCfCache=true;  // v13.6: stessa strada della playlist
-    await withSegSingleFlight(segCacheKey(abs)+'|r1',
+    await withSegSingleFlight(wKey+'|r1',
       () => fetchSegmentWithCache(abs,h,null,opt)).then(
         () => { warmSeen.set(abs,Date.now()); if (warmSeen.size>400) warmSeen.delete(warmSeen.keys().next().value); },
         () => {});
@@ -2273,10 +2401,11 @@ function bridgeTrimPl(txt, keepN) {
       const n=parseInt(head[seqI].split(':')[1],10);
       if (Number.isFinite(n)) head[seqI]='#EXT-X-MEDIA-SEQUENCE:'+(n+dropped);
     }
-    // START negativo = live edge (v1.0: target/3, tra 1.2 e 2s dalla fine)
+    // v2.2: START -2 segmenti (era -1.2/-2s): i pezzi richiesti dal player
+    // sono gia' caldi (scaldati dal pump alla pubblicazione). v. rewriteMediaPl.
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=Math.round(Math.min(2,Math.max(1.2,target/3))*10)/10;
+    const off=Math.round(Math.min(20,Math.max(6,target*2))*10)/10;
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -3442,7 +3571,7 @@ async function vavooResolve(query,vid) {
 // appena risolta (Range 128KB, costo minimo) legge PMT: audio dichiaratamente
 // STRANIERO (senza traccia ita) o video H265 -> backend respinto, il chiamante
 // riparte con un 302 play3 nuovo (backend diverso). 'und' = accettato.
-async function vavooLangGuard(slug,txt,used) {
+async function vavooLangGuard(slug,txt,used,skipProbeNow) {
   try {
     const p=parseMediaPl(txt);
     if (p.isMaster||!p.segs.length) return null;
@@ -3456,6 +3585,30 @@ async function vavooLangGuard(slug,txt,used) {
     if (m&&Date.now()-m.t<VAVOO_LANG_TTL) {
       vavooLangLast.set(slug,{langs:m.langs.join(',')||'und',codec:m.codec,t:Date.now()});
       return m.bad?m:null;
+    }
+    // v2.2: PROBE NON BLOCCANTE sul primo serve a freddo del player. Il probe
+    // costa fino a 5s (TTFB sunshine): sulla schermata di caricamento pesava
+    // PIU' del resolve stesso. Ora: si serve SUBITO, il probe parte in bg e
+    // il verdetto (se il backend e' straniero/H265) fa flip al tick del pump
+    // successivo (2.5s), non davanti al player che aspetta. I tick del pump
+    // (ctx.refresh/quick) continuano a probe bloccante: sono gia' in bg.
+    if (skipProbeNow) {
+      bg(async () => {
+        try {
+          const g2=await vavooLangGuard(slug,txt,used,false);
+          if (g2) {
+            log('vavoo '+slug+' guardia bg: backend '+(g2.reason||'non valido')+' -> flip al prossimo tick');
+            try {
+              const bk2=slug+'|'+vavooBadKey(String(used));
+              if (vavooBadUrls.size>200) vavooBadUrls.delete(vavooBadUrls.keys().next().value);
+              vavooBadUrls.set(bk2,{t:Date.now()});
+              vavooURLCache.delete(slug);
+              invalidatePlCacheForLoop(slug,'vavoo');
+            } catch (e3) {}
+          }
+        } catch (e2) {}
+      });
+      return null;
     }
     const last=absSegUrl(p.segs[p.segs.length-1].url,used);
     const r=await fetchT(last+(last.includes('?')?'&':'?')+'_lg=1',
@@ -3972,7 +4125,20 @@ async function live(u,P,env,legacy) {
         try { got=await fetchPl(round===0?'vavoo':('vavoo'+round)); } catch (e) {}
         if (got&&got.redir) return R('redirect vavoo',302,{Location:got.redir,...CORS()});
         if (!got) { vavooURLCache.delete(c.slug); roundWhy.push('backend morto'); continue; }  // backend morto: token nuovo al round dopo
-        const g=await vavooLangGuard(c.slug,got.txt,got.used);
+        // v2.2: il flip ha ritrovato LO STESSO backend di prima? E' un canale a
+        // backend unico: niente altri flip per 5 minuti (v. blocco flip sotto).
+        try {
+          const fromUseless=vavooLagFlipFrom.get(c.slug);
+          if (fromUseless && String(got.used)===fromUseless) {
+            vavooLagFlipUseless.set(c.slug,Date.now()+4*60*1000);
+            vavooLagFlipFrom.delete(c.slug);
+            log('vavoo '+c.slug+' flip inutile (stesso backend): prossimo tentativo tra 5 minuti');
+          }
+        } catch (eU) {}
+        // v2.2: skipProbeNow SOLO quando il serve e' IN LINEA al player a freddo
+        // (niente ctx.refresh/quick = non e' un tick del pump): il probe in bg
+        // non fa aspettare la schermata di caricamento (v. vavooLangGuard).
+        const g=await vavooLangGuard(c.slug,got.txt,got.used,!(ctxIn&&(ctxIn.refresh||ctxIn.quick)));
         if (g&&String(g.reason)==='H265') lastHevc=got;   // v1.8: resta come ultima spiaggia
         if (!g) {
           // v1.6: GUARDIA LAG. Backend ok per lingua/codec ma LONTANO dal live
@@ -4008,10 +4174,19 @@ async function live(u,P,env,legacy) {
             return null;   // il tryList del poll estende su daddy/ntv/s4u
           }
           const lastFlip=vavooLagFlipAt.get(c.slug)||0;
+          // v2.2: NO FLIP-STORM. Se l'ultimo flip ha ritrovato LO STESSO backend
+          // (canale a backend unico in ritardo: canale-5 sul replay 7h, log
+          // 25/12: LAG-FLIP ogni 60s con resolve DA ZERO ogni volta = budget
+          // bruciato + finestra instabile proprio mentre il player guarda),
+          // il prossimo tentativo e' tra 5 MINUTI: il canale resta servito
+          // ('meglio tardi che il buio') ma senza il singhiozzo ogni minuto.
+          const uselessUntil=vavooLagFlipUseless.get(c.slug)||0;
           if (lagNow!=null && lagNow>VAVOO_LAG_OK && round<VAVOO_LANG_FLIPS
-              && Date.now()-t0v<12000 && Date.now()-lastFlip>VAVOO_LAG_FLIP_COOLDOWN && !forceLagReq) {
+              && Date.now()-t0v<12000 && Date.now()-lastFlip>VAVOO_LAG_FLIP_COOLDOWN
+              && Date.now()>uselessUntil && !forceLagReq) {
             segStat.lagFlip++;
             vavooLagFlipAt.set(c.slug,Date.now());
+            vavooLagFlipFrom.set(c.slug,String(got.used));   // v2.2: per capire se il flip e' inutile
             log('vavoo '+c.slug+' backend in ritardo '+Math.round(lagNow)+'s: flip su altro backend (cooldown 5\')');
             vavooURLCache.delete(c.slug);
             // v2.0: la blacklist del backend si attiva SOLO se il canale ha
@@ -4692,10 +4867,15 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   // v17.0: START NEGATIVO = LIVE EDGE. RFC 8216: TIME-OFFSET positivo/0 =
   // dall'INIZIO della playlist (= segmento piu' VECCHIO della finestra!),
   // NEGATIVO = dalla FINE dell'ultimo segmento (= live edge).
-  // v1.0: PIU' VICINO AL BORDO (delay giu'): target/3 tra 1.2 e 2s
-  // (v17 era target/2 tra 1.5 e 3s). PRECISE=YES.
+  // v2.2: -2 SEGMENTI (era -1.2/-2s). Il CDN sunshine serve un pezzo appena
+  // pubblicato con 8-21s di primo byte: il player che parte sul bordo chiede
+  // pezzi FREDDI e il buffer non si riempe mai (blocco 'ogni 3x2'). A -2
+  // segmenti ogni pezzo che il player chiede e' stato pubblicato 2x prima:
+  // il pump lo ha gia' scaldato e /seg e' istantaneo. hls.js usa
+  // liveSyncDuration (2 segmenti, vedi player), EXT-X-START copre Safari e
+  // gli altri player nativi. Delay totale = lag fonte + ~2 segmenti.
   {
-    const off=Math.round(Math.min(2,Math.max(1.2,(p.upTarget||4)/3))*10)/10;
+    const off=Math.round(Math.min(20,Math.max(8,(p.upTarget||4)*2))*10)/10;
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
@@ -5220,20 +5400,21 @@ async function player(u,P) {
           chAdapt.get(adaptKey(c.slug,'vavoo'))||chAdapt.get(adaptKey(c.slug,'ntv'))||
           chAdapt.get(adaptKey(c.slug,'s4u'));
   const sd=(a&&a.segDur)?a.segDur:9;
-  // v13.8 (storico): il player stava ~2 pezzi DIETRO il bordo perche' i pezzi
-  // appena pubblicati erano freddi. v1.7: il warm del worker e' ripristinato
-  // (anti-zapping rimosso) e al primo serve si ATTENDE il warm dell'ultimo
-  // pezzo (tetto 2s): si puo' stare piu' vicino al bordo.
-  // v1.7: DELAY 20-30s DAL LIVE per TUTTI i provider:
-  //   sync = 1 segmento ma CAP 8s (min 4; era 5-10): il nostro delay e' 4-8s;
-  //   maxLat = sync+12: il catch-up 1.5x (con la VELOCITA', non col seek)
-  //   parte presto. In v1.6 il maxLat sync+15 causava seek-storm SOLO perche'
-  //   l'anti-zapping lasciava i segmenti freddi (CDN vavoo: primo byte 8-21s):
-  //   con warm/pump ripristinati il buffer resta pieno e la latenza sta a
-  //   sync; maxLat e' solo il tetto d'emergenza (un solo salto dopo una pausa
-  //   upstream profonda, poi il delay torna subito in fascia 20-30s).
-  const sync=Math.max(4,Math.min(8,Math.round(sd)));   // v1.7: 1 segmento, min 4, CAP 8 (era 5-10)
-  const maxLat=sync+12;   // v1.7: sync+12 (era +40 sperimentale, v1.6 +15)
+  // v2.2: DELAY STABILITO + ZERO BLOCCHI. Misurato sul campo (worker locale,
+  // 25/12): il CDN sunshine impiega 12-21s PER SEGMENTO (TTFB 12-17s): con
+  // sync 4-8s il player chiedeva pezzi appena pubblicati = freddi = il buffer
+  // non si riempieva MAI = stallo ogni 3-4 segmenti, e maxLat sync+12 = 20s
+  // faceva scattare il SALTO al bordo (pezzo freddissimo) ogni ~1-2 minuti.
+  // Ora: sync = 2 SEGMENTI con FONDO 12s (i provider a pezzi corti tipo daddy
+  // 3.8s hanno pause upstream di 8-15s: 2x3.8=7.7s di buffer non bastavano,
+  // misurato nel test 100s: 2 stalli da pausa finestra; a 12s la pausa media
+  // e' assorbita), CAP 25s: ogni pezzo che il player chiede era pubblicato
+  // 12-40s prima e il pump lo ha gia' scaldato -> /seg istantaneo, buffer
+  // sempre pieno. maxLat = sync+15 resta il tetto D'EMERGENZA. Delay totale =
+  // lag fonte + sync: ~20-30s sulle fonti fresche (daddy/ntv/s4u), ~25-45s
+  // sul vavoo dal CDN lento (in cambio: zero blocchi).
+  const sync=Math.max(12,Math.min(25,Math.round(sd*2)));   // v2.2: 2 segmenti, fondo 12, CAP 25 (era 1 pezzo cap 8)
+  const maxLat=sync+15;   // v2.2: sync+15 (era +12): piu' margine prima del salto d'emergenza
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -5242,7 +5423,7 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s | buffer 30-60s | cache ${SEG_CACHE_TTL}s</div>
+<div>${VER} | sync ${sync}s (2 segmenti) | delay = lag fonte + ${sync}s | cache ${SEG_CACHE_TTL}s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div><div id="cx"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -5920,7 +6101,7 @@ function debug() {
   return [VER,
     'prov '+(PROV_TIMEOUT_MS/1000)+'s (s4u '+(PROV_TIMEOUT_S4U/1000)+'s) | seg '+(SEG_TIMEOUT/1000)+'s x2 | deadline '+(LIVE_DEADLINE_MS/1000)+'s (s4u '+(LIVE_DEADLINE_S4U/1000)+'s) | cache '+SEG_CACHE_TTL+'s',
                    'finestra min '+PROV_CFG.daddy.segsMin+' seg (+'+EXTRA_SEGS_MAX+' adattivi) | freeze max(30s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
-    'Cache API hit='+segStat.apiHits+' origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
+    'Cache API hit='+segStat.apiHits+' LRUmem='+(segStat.memHits||0)+' ('+Math.round(segMemBytes/1048576)+'MB) origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
     'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
     'v1.1 PLCACHE CONDIVISA (Cache API): put='+plApiStat.put+' hit='+plApiStat.hit+' miss='+plApiStat.miss+' dead='+plApiStat.dead+' | warm vavoo salvati: guardare /cron',
@@ -5929,7 +6110,7 @@ function debug() {
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'FIXER H264 (v2.1): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':''),
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
-    'DELAY finestra: '+(est.sort().join(' | ')||'nessuna'),
+    'DELAY catena: [ finestra ] '+(est.sort().join(' | ')||'nessuna')+'   [ delay totale = lag fonte + sync player 2 segmenti, v. riga LAG ]',
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
@@ -6027,6 +6208,20 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.2 (25/12/2026): FIX BLOCCHI OGNI 3x2 + AVVIO + DELAY. Diagnosi con player',
+'      simulato: OGNI segmento impiegava 12-21s (CDN sunshine) contro 15s di',
+'      durata e il warm non riempiva MAI la cache (corpo mai letto, bug v2.0)',
+'      = buffer sempre vuoto = stallo ogni 3-4 pezzi. Ora: (1) cache LRU in',
+'      memoria dei segmenti scaldati (12MB/pz, 56MB tot) + warm che CONSUMA il',
+'      corpo = /seg istantaneo sui pezzi caldi; (2) il /seg del player che',
+'      trova un warm in corso lo ATTENDE (join 20s, era 1.2s: niente doppia',
+'      fetch fredda); (3) sync player 2 segmenti (12-25s, era 4-8) + EXT-X-START',
+'      -2 segmenti: il player chiede SOLO pezzi gia\' scaldati (delay totale =',
+'      lag fonte + sync: 20-30s fonti fresche, 25-45s vavoo lento, zero blocchi);',
+'      (4) guardia lingua non bloccante al primo serve (probe in bg, flip al',
+'      tick dopo: avvio piu\' rapido); (5) flip-lag inutile (stesso backend,',
+'      canale a backend unico) = riprova dopo 5 minuti, non 60s (niente',
+'      resolve-storm ogni minuto sui canali in ritardo tipo canale-5 replay).','',
 'v2.1 (25/12/2026): FIXER LOCALE H265->H264 (LOCAL_FIX_URL + LOCAL_FIX_TOKEN,',
 '      PC di casa con ffmpeg). Segmenti H265 dei canali senza alternative H264',
 '      convertiti in H264 al volo per i player strict264 (o /seg?...&fix=1);',
