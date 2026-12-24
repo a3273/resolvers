@@ -8,19 +8,25 @@ keep_vars = true
 [triggers]
 crons = ["*/5 * * * *"]
 
-# Variabili lette dal worker (tutte opzionali). Impostale da Cloudflare:
+# Variabili lette dal worker. Impostale SOLO dal pannello Cloudflare:
 # Workers & Pages > resolvers > Settings > Variables and Secrets.
 #
 # NON mettere qui le variabili e NON metterle come Secret con lo stesso nome:
 # una variabile scritta in questo file (o in [vars]) sostituisce il Secret.
 # Con keep_vars = true basta aggiungerle dal pannello e restano dopo il deploy.
 #
-# LOCAL_FIX_URL     URL del riparatore locale (tunnel cloudflared), senza / finale
-# LOCAL_FIX_TOKEN   password del riparatore (= FIXER_TOKEN nel .bat). Metterla come Secret
-# ADMIN_TOKEN       protegge le rotte di diagnostica (/why, /grep, /rawu, /test, /cron?run=1)
-# S4U_BRIDGE        URL del ponte Sports4U; se manca resta quello scritto nel codice; vuota = ponte spento
-# DADDY_BRIDGE      URL del ponte Daddy; se manca resta quello scritto nel codice; vuota = ponte spento
-# NTV_BRIDGE        URL del ponte NTV; se manca resta quello scritto nel codice; vuota = ponte spento
+# --- ESSENZIALI (per il riparatore locale) ---------------------------------
+# LOCAL_FIX_URL     Testo   https://fixer.miofixer.ccwu.cc  (senza / finale)
+# LOCAL_FIX_TOKEN   Secret  Fixer-2026-7Kq9xLm2  (= FIXER_TOKEN nel .bat)
+# ADMIN_TOKEN       Secret  password per /debug /why /grep /rawu /test /cron /segtest ecc.
+#                            Si usa aggiungendo &k=<ADMIN_TOKEN> al link.
+#                            Playlist (/live /seg /player /m3u /ch) NON cambiano: niente k.
+#                            Vuota = pagine di controllo aperte a tutti.
+#
+# --- FACOLTATIVE (di solito NON servono) -----------------------------------
+# S4U_BRIDGE        URL ponte Sports4U; assente = default nel codice; vuota = ponte spento
+# DADDY_BRIDGE      URL ponte Daddy; assente = default nel codice; vuota = ponte spento
+# NTV_BRIDGE        URL ponte NTV; assente = default nel codice; vuota = ponte spento
 # BRIDGE_TOKEN      password condivisa con i ponti (opzionale; qui non serve)
-# KA_FETCH_BUDGET   quanti fetch fare per ogni giro del cron (default 40; 900 sul piano a pagamento)
+# KA_FETCH_BUDGET   quanti fetch per ogni giro del cron (default 40; 900 sul piano a pagamento)
 # ALLOW_H265        lasciare vuota; 1 = accetta H265 dal player (non serve col riparatore)
