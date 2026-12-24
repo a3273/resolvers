@@ -1,4 +1,32 @@
 // ============================================================================
+// TVNOW-CF v2.0 - CANALI KO IN BLOCCO + FREEZE/503 DURANTE IL PLAY + CPU 1102 (24/12/2026)
+//   Test sul DEPLOY reale (resolvers.simone-scorrano-2011.workers.dev, 24/12):
+//   canale-5/la7/tv8/italia-1/nove/rai-4k KO o intermittenti, rai-1 a 503
+//   ogni pochi poll con 'error 1102' (CPU), finestra vavoo ferma 3,7 ORE.
+//   (1) BUG CRITICO vavooBadKey: la blacklist backend era chiavata
+//       'host|index.m3u8' = UGUALE per TUTTI i canali vavoo: il rifiuto di UN
+//       backend di UN canale (audio straniero/H265) toglieva il CDN a TUTTI
+//       i canali per 90s = canali KO in blocco. Ora la chiave e' per canale.
+//   (2) FREEZE FALSO: soglia minima 30s con segmenti vavoo da 12-18s (la
+//       finestra avanza ogni 12-18s, pause upstream normali 20-50s) = ogni
+//       pausa normale era FREEZE = srcDead = 503 durante il play. Minimo 60s.
+//   (3) CPU 1102: la guardia lingua leggeva il corpo INTERO del segmento (il
+//       CDN sunshine ignora Range: 10-15MB a sonda!) e la memo non colpiva
+//       mai (chiave = URL col token rotante). Ora: sola lettura primi 128KB
+//       (readHead) + memo stabile per canale. Anche il warm non buffera
+//       pezzi >4MB e l'auto-keepalive salta i canali col pump attivo.
+//   (4) 'NESSUN BACKEND UTILIZZABILE': budget resolve 20 fetch/15s condiviso
+//       pump+poll+keepalive si esauriva ('backend morto' x4). Ora 30 e
+//       l'auto-ka non duplica i canali caldi. Inoltre la cache APPENA
+//       rinfrescata resta servibile anche con fonte dichiarata morta.
+//   (5) TIMEOUT: validazione playlist 6s->10s e race 8s->10s (primo byte
+//       sunshine documentato 8-21s: i backend lenti ma VIVI venivano scartati
+//       = 'backend morto' = canali che non partono).
+//   (6) 'morte dichiarata' solo con alternative mappate (senza, il memoserve
+//       buttava la cache buona = 503 per 45s; il fail-fast resta attivo).
+//   TUTTO il resto di v1.9 resta INTATTO (firme, canali, catene, H264
+//   garantito via selezione fonte, fallback su morte dichiarata).
+// ============================================================================
 // TVNOW-CF v1.9 - AVVIO + STABILITA' + DELAY 20-30s + H264 GARANTITO (23/12/2026)
 //   (1) AVVIO 'parte non parte': il messaggio reale 'nessun backend utilizzabile'
 //       (tutti i backend vavoo morti) NON matchava SRC_DEAD_PATTERNS.vavoo ->
@@ -270,6 +298,10 @@
 //     cooldown 90s dopo 3 KO, retry a freddo, SWR, ping keep-warm cron
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
+// v2.0-fixer: RIPARATORE LOCALE. true quando env.LOCAL_FIX_URL e' impostato: i flussi
+// H265 e i segmenti rotti non vengono piu' rifiutati ma mandati al PC di casa
+// (POST dei byte, risposta H264). Senza LOCAL_FIX_URL si comporta come la v2.0.
+let FIX_ON = false;
 const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) { MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); return; } } catch (e) {}
@@ -282,6 +314,7 @@ function withTimeout(p, ms, label) {
 export default { async fetch(req, env, ctx) {
     MODULE_CTX = ctx || null;
     SUB_BUDGET = 45; DADDY_FETCHES = 0;
+    FIX_ON = !!(env && env.LOCAL_FIX_URL);
     const u = new URL(req.url);
     const P = u.origin; const path = u.pathname;
     if (path === '/' || path === '/player') heartbeat();
@@ -312,6 +345,13 @@ export default { async fetch(req, env, ctx) {
         return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
       return new Response(null, { status: 200, headers: CORS() });
     }
+    // v2.0-fixer: TUTTE le pagine di controllo chiedono ?k=<ADMIN_TOKEN> (se impostato).
+    // Playlist, player, segmenti e canali restano aperti e con gli stessi link.
+    { const ADMIN_PATHS = ['/cron','/grep','/rawu','/why','/test','/debug','/bytetest','/freezetest',
+        '/segtest','/checkseg','/diag','/probe','/codec','/adapt','/vlang','/vmap','/dump',
+        '/s4ufeeds','/warm','/ip'];
+      if (ADMIN_PATHS.includes(path) && !diagOk(u, env))
+        return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT()); }
     try { switch (path) {
         case '/live':  return await live(u, P, env, null);
         case '/ntv':   return await live(u, P, env, 'ntv');
@@ -375,7 +415,7 @@ const CLEAN_DECAY_MS = 3 * 60 * 1000;
 const LAT_RISK_RATIO = 0.25;
 const SEG_TIMEOUT = 7000;   // deadline del PRIMO BYTE (il corpo poi scorre in
 // streaming): un pezzo appeso va tagliato presto, refresh e retry veloci.
-const SEG_TIMEOUT_VAVOO = 20000;  // v1.4: era 15s ma sunshine arriva fino a 21s: uccidere il pezzo a 15s = blocco
+const SEG_TIMEOUT_VAVOO = 25000;  // v2.0: era 20s ma sunshine arriva fino a 21s sul primo byte (il commento stesso lo diceva): +5s di margine
 const segTimeoutFor = prov => prov==='vavoo'?SEG_TIMEOUT_VAVOO:SEG_TIMEOUT;
 const STREAM_SEGS_MIN = 2*1024*1024;  // v17.0: sotto i 2MB buffer+validazione+cache; sopra: STREAMING
 // v13.1: deadline per provider. s4u a freddo: feeds 18s + gate 22s + watch
@@ -450,7 +490,7 @@ const vavooLagBad = new Map();        // vavooBadKey -> {t,lag} backend appena s
 const vavooLagFlipAt = new Map();     // slug -> t ultimo flip per lag
 const VAVOO_BAD_TTL = 90*1000;        // v16: blacklist backend breve: la lingua flappa, riprova presto
 const vavooDeadMap = new Map();       // v16: slug -> until (fonte TUTTA morta: fail-fast, non si rifà la catena)
-const VAVOO_RESOLVE_MAXFETCH = 20;    // v1.9: tetto fetch del resolve vavoo (piano Free: 50 subrequest/invocazione — vedi vavooResolveDual)
+const VAVOO_RESOLVE_MAXFETCH = 30;    // v2.0: era 20. Il budget e' condiviso in una finestra 15s da pump+poll+keepalive della stessa isolate: a 20 il resolve moriva a meta' catena ('backend morto' a raffica). 30 = catena intera + spazio per il player (resta sotto i 50/invocazione del piano Free).
 const vavooFetchBudget = new Map();   // v1.9: cacheKey -> {n,t} fetch contati in finestre di 15s (i round di flip e i tick del pump condividono il budget dell'invocazione)
 function vFetchTake(key, n) {
   const now = Date.now();
@@ -503,7 +543,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v1.9';
+const VER = 'TVNOW-CF v2.0+fixer';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -1236,7 +1276,7 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug,lastSeg,stale) {
     }
     return;
   }
-  const maxAge = Math.max(30,(upTarget||4)*STALE_FACTOR)*1000;  // v1.2: min 60s->30s (misurato: finestre morte servite fino a 60s)
+  const maxAge = Math.max(60,(upTarget||4)*STALE_FACTOR)*1000;  // v2.0: min 30->60s. Con segmenti da 12-18s (vavoo) la finestra avanza ogni 12-18s e le pause upstream documentate durano 20-50s: a 30s di minimo ogni pausa normale era un falso FREEZE = srcDead = 503 durante la riproduzione (visto dal vivo su rai-1). 60s = solo i congelamenti VERI.
   if (now-st.t>maxAge) {
     freezeDetected.set(key,now);
     cbForceCooldown(slug,prov);
@@ -1387,10 +1427,50 @@ async function probeH265(slug,prov,absUrl,ctx) {
     h['Range']='bytes=0-32767';
     const r=await fetchT(absUrl+(absUrl.includes('?')?'&':'?')+'_p265=1',{headers:h},7000);
     if (!r.ok) return;
-    const ab=await r.arrayBuffer();
-    const codec=tsParseVideoCodec(new Uint8Array(ab.slice(0,131072)));
+    const b=await readHead(r,131072);   // v2.0: solo i primi 128KB (il corpo intero brucia CPU)
+    if (!b||b.length<188) return;
+    const codec=tsParseVideoCodec(b);
     if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; }
   } catch (e) {}
+}
+
+// --- RIPARATORE LOCALE (v2.0-fixer) -----------------------------------------
+// Manda un segmento (byte) al PC di casa: POST <LOCAL_FIX_URL>/fix?mode=auto|repair
+// Header x-fixer-token = env.LOCAL_FIX_TOKEN. Tornano i byte in H264 (MPEG-TS).
+// Se il PC e' spento/irraggiungibile si mette in pausa (fixDownUntil) per non
+// aspettare 9s a ogni segmento, e il chiamante usa il comportamento di prima.
+let fixDownUntil = 0;
+async function localFix(ab, mode, env) {
+  if (!ab || !env || !env.LOCAL_FIX_URL) return null;
+  if (Date.now() < fixDownUntil) return null;
+  const base = String(env.LOCAL_FIX_URL).replace(/\/+$/, '');
+  try {
+    const r = await fetchT(base + '/fix?mode=' + encodeURIComponent(mode || 'auto'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-fixer-token': String(env.LOCAL_FIX_TOKEN || '') },
+      body: ab,
+      cf: { cacheTtl: 0, cacheEverything: false }
+    }, 9000);
+    if (!r.ok) {
+      const t = await r.text().catch(() => '');
+      if (r.status === 401 || r.status === 403) { fixDownUntil = Date.now() + 60000; log('local-fix: token rifiutato dal PC (' + r.status + ')'); }
+      else if (r.status >= 500) { fixDownUntil = Date.now() + 20000; }
+      log('local-fix ' + mode + ' HTTP ' + r.status + ' ' + String(t).replace(/\s+/g, ' ').slice(0, 100));
+      return null;
+    }
+    const out = await Promise.race([
+      r.arrayBuffer(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('local-fix body timeout')), 8000))
+    ]);
+    const ob = new Uint8Array(out);
+    if (ob.byteLength < 188 || ob[0] !== 0x47) { log('local-fix ' + mode + ': risposta non valida'); return null; }
+    segStat.fixOk = (segStat.fixOk || 0) + 1;
+    return out;
+  } catch (e) {
+    fixDownUntil = Date.now() + 15000;
+    log('local-fix ' + mode + ' errore: ' + (e && e.message));
+    return null;
+  }
 }
 
 // --- CACHE -----------------------------------------------------------------
@@ -1542,7 +1622,12 @@ async function fetchSegmentWithCache(target,h,range,opts) {
     // freschi (che per definizione non sono mai in cache). Buffer (con
     // validazione + copia in cache) solo per i pezzi piccoli o per il warm in
     // background; il grosso scorre.
-    const wantBuffer = (opts&&opts.mustBuffer) || (clh && clh<=STREAM_SEGS_MIN);
+    // v2.0: anche il warm NON buffera i pezzi giganti (>4MB): il buffering
+    // integrale dei segmenti vavoo da 10-15MB bruciava CPU (error 1102 in
+    // produzione, misurato 24/12). I grandi scorrono e restano nella cache
+    // tier di Cloudflare (cacheTtl 120s sul fetch): il player li riceve ugualmente.
+    let wantBuffer = (opts&&opts.mustBuffer) || (clh && clh<=STREAM_SEGS_MIN);
+    if (clh && clh>4194304) wantBuffer=false;
     if (!wantBuffer) {
       segStat.bigStream++;
       return { resp:r, fromCache:'stream' };
@@ -3218,7 +3303,7 @@ async function vavooPlay3Url(id) {
   for (const base of ['https://vavoo.to','https://vavoo.net','https://voltop.net']) {
     try {
       const src=base+'/live2/play3/'+encodeURIComponent(id)+'.m3u8';
-      const r=await fetchT(src,{headers:vavooHeaders({'User-Agent':'VAVOO/1.0'}),redirect:'manual'},7000);
+      const r=await fetchT(src,{headers:vavooHeaders({'User-Agent':'VAVOO/1.0'}),redirect:'manual'},5000);   // v2.0: 7s -> 5s per mirror (3 mirror: il failover tra mirror e' piu' rapido del timeout singolo)
       if (r&&r.status>=300&&r.status<400) {
         const loc=r.headers&&r.headers.get&&r.headers.get('location');
         if (loc) return vavooFixIpUrl(loc);
@@ -3282,9 +3367,14 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
   const tryAndValidate=async u=>{
     if (!u) return null;
     // v16.0: backend gia' respinto dalla guardia lingua (audio straniero / H265):
-    // salta QUESTO backend (chiave stabile host+hash-flusso, il token cambia
-    // a ogni 302) e passa al candidato successivo della catena.
-    const bk=vavooBadKey(u);
+    // salta QUESTO backend e passa al candidato successivo della catena.
+    // v2.0: BUG CRITICO RISOLTO. La chiave era vavooBadKey(u) che per le URL di
+    // PLAYLIST (.../hls/index.m3u8) vale 'host|index.m3u8' UGUALE PER TUTTI I
+    // CANALI: il rifiuto di UN backend di UN canale metteva in blacklist il
+    // CDN intero per TUTTI i canali vavoo per 90s = canali KO in blocco
+    // (canale-5, tv8, italia-1, nove... visti nei test 24/12). Ora la chiave
+    // e' <slug>|<host>: la blacklist vale SOLO per il canale che l'ha subita.
+    const bk=cacheKey+'|'+vavooBadKey(u);
     const be=vavooBadUrls.get(bk);
     if (be&&Date.now()-be.t<VAVOO_BAD_TTL) return null;
     // v1.6: backend appena scartato per LAG nel giro corrente (marker 3s):
@@ -3295,7 +3385,10 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
     for (const cand of vavooCdnVariants(u)) {
       if (!vFetchOk(1)) return null;
       try {
-        const t=await fetchUpstreamPl(plKey,cand,vH,6000);
+        // v2.0: 6s -> 10s. Il CDN sunshine impiega 8-21s sul primo byte
+        // (documentato in SEG_TIMEOUT_VAVOO): a 6s i backend VIVI ma lenti
+        // venivano dichiarati 'backend morti' = canali che non partono.
+        const t=await fetchUpstreamPl(plKey,cand,vH,10000);
         if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); vavooUrlApiPut(cacheKey,cand); return cand; }
       } catch (e) {}
       if (overBudget()) return null;
@@ -3362,7 +3455,13 @@ async function vavooResolveDual(slug,query,vid6,vid7,vvFull) {
 // wrapper per channel object: passa anche il full-id v11.0
 async function vavooResolveCh(c,query) {
   if (!c) return null;
-  return await vavooResolveDual(c.slug,query||c.vavoo||'',c.vid6,c.vid7,c.vv);
+  // v2.0: senza query esplicita e senza c.vavoo si usa il NOME del canale:
+  // la lookup nel catalogo (baked/Cache API) trova l'id play3 della
+  // generazione attuale (rai-1, canale-5, sky-atlantic, sky-uno...), molto
+  // piu' affidabile della sola catena legacy full-id mediahubmx (i token
+  // full-id nascono morti su alcuni canali: 'Unavailable 1'). Con piu'
+  // candidati in catena il canale parte anche quando un percorso e' giu'.
+  return await vavooResolveDual(c.slug,query||c.vavoo||c.name||'',c.vid6,c.vid7,c.vv);
 }
 async function vavooResolve(query,vid) {
   const c=findCh(query);
@@ -3378,7 +3477,12 @@ async function vavooLangGuard(slug,txt,used) {
   try {
     const p=parseMediaPl(txt);
     if (p.isMaster||!p.segs.length) return null;
-    const ck=slug+'|'+strHash(stripBust(String(used)));
+    // v2.0: memo con chiave STABILE. Prima era strHash(used): l'URL sunshine
+    // contiene un token NUOVO a ogni 302, quindi la memo non colpiva MAI e la
+    // guardia ri-scaricava il segmento a OGNI round di ogni resolve (con il
+    // CDN che ignora Range = corpo intero da 10-15MB = CPU 1102 + round lenti).
+    // Ora la chiave e' slug|host: il verdetto dura 10 minuti per canale.
+    const ck=slug+'|'+vavooBadKey(String(used));
     const m=vavooLangMemo.get(ck);
     if (m&&Date.now()-m.t<VAVOO_LANG_TTL) {
       vavooLangLast.set(slug,{langs:m.langs.join(',')||'und',codec:m.codec,t:Date.now()});
@@ -3388,10 +3492,17 @@ async function vavooLangGuard(slug,txt,used) {
     const r=await fetchT(last+(last.includes('?')?'&':'?')+'_lg=1',
       {headers:vavooHeaders({'User-Agent':'VAVOO/1.0','Range':'bytes=0-131071'})},5000);   // v1.9: era 7s (flip piu' rapido)
     if (!r.ok) return null;   // segmento non leggibile: playlist valida, lascia passare
-    const b=new Uint8Array((await r.arrayBuffer()).slice(0,131072));
+    // v2.0: NON si legge il corpo intero. Il CDN sunshine IGNORA Range e
+    // risponde con il segmento COMPLETO (fino a 15MB): leggerlo tutto bruciava
+    // CPU (error 1102 in produzione). Si leggono SOLO i primi 128KB dallo
+    // stream e si chiude la connessione: il PMT sta nei primi pacchetti.
+    const b=await readHead(r,131072);
+    if (!b||b.length<188) return null;
     const langs=tsParseAudioLangs(b);
     const codec=tsParseVideoCodec(b);
-    const bad = codec==='h265' || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
+    // v2.0-fixer: con il riparatore locale attivo un backend H265 non si scarta
+    // (H265 non e' audio straniero): viene servito e /seg lo converte.
+    const bad = (!FIX_ON && codec==='h265') || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
     const ent={langs,codec,bad,reason:bad?(codec==='h265'?'H265':'audio '+langs.join('+')):'',t:Date.now()};
     if (vavooLangMemo.size>300) vavooLangMemo.delete(vavooLangMemo.keys().next().value);
     vavooLangMemo.set(ck,ent);
@@ -3872,7 +3983,8 @@ async function live(u,P,env,legacy) {
         // vince (il CDN singolo risponde in 2-6s, spesso 8-21s: mediana /live
         // v17 = 5.2s). Il vincitore va in plFetchCache per i poll successivi.
         const tryOne=async(cand)=>{
-          const r=await fetchPlaylistSmart(cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),8000);
+          // v2.0: 8s -> 10s (primo byte sunshine fino a 21s: v. tryAndValidate)
+          const r=await fetchPlaylistSmart(cand,vavooHeaders({'User-Agent':'VAVOO/1.0'}),10000);
           const txt=r.ok?await r.text():'';
           if (txt.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); return {txt,used:cand}; }
           throw new Error('vavoo CDN HTTP '+r.status);
@@ -3935,10 +4047,20 @@ async function live(u,P,env,legacy) {
             vavooLagFlipAt.set(c.slug,Date.now());
             log('vavoo '+c.slug+' backend in ritardo '+Math.round(lagNow)+'s: flip su altro backend (cooldown 5\')');
             vavooURLCache.delete(c.slug);
-            const bkL=vavooBadKey(String(got.used));
-            if (vavooLagBad.size>200) vavooLagBad.delete(vavooLagBad.keys().next().value);
-            vavooLagBad.set(bkL,{t:Date.now(),lag:lagNow});
-            continue;   // round successivo: resolve NUOVO (salta questo backend)
+            // v2.0: la blacklist del backend si attiva SOLO se il canale ha
+            // provider alternativi. Senza alternative il flip e' inutile (il
+            // round dopo ri-prende LO STESSO backend) e la blacklist da 3s
+            // faceva fallire TUTTI i round -> 'nessun backend italiano' ->
+            // vavooDeadMap 20s = 503 per 20s OGNI MINUTO su canali a backend
+            // unico in ritardo (rai-1 in produzione: outage a raffica, log
+            // 24/12). Senza blacklist il round dopo rivalida lo stesso backend
+            // e il cooldown del flip (60s) lo fa servire ('si serve comunque').
+            if (hasAlt) {
+              const bkL=c.slug+'|'+vavooBadKey(String(got.used));   // v2.0: chiave per canale (v. tryAndValidate)
+              if (vavooLagBad.size>200) vavooLagBad.delete(vavooLagBad.keys().next().value);
+              vavooLagBad.set(bkL,{t:Date.now(),lag:lagNow});
+            }
+            continue;   // round successivo: resolve NUOVO (cerca un backend piu' fresco)
           }
           // v1.9: TARGET DELAY 20-30s. Flip non possibile (ultimo round, cooldown
           // o budget) e backend oltre 45s dal live: se il canale ha alternative
@@ -3969,7 +4091,7 @@ async function live(u,P,env,legacy) {
         // v16.0: blacklista QUESTO backend (chiave stabile host+hash-flusso):
         // la catena di resolve saltera' questo backend e passera' al candidato
         // successivo (altro id / altro backend, lingua diversa)
-        const bk2=vavooBadKey(String(got.used));
+        const bk2=c.slug+'|'+vavooBadKey(String(got.used));   // v2.0: chiave per canale (v. tryAndValidate)
         if (vavooBadUrls.size>200) vavooBadUrls.delete(vavooBadUrls.keys().next().value);
         vavooBadUrls.set(bk2,{t:Date.now()});
         if (Date.now()-t0v>12000) break;   // v16: budget flip (non oltremeta' deadline /live)
@@ -3985,7 +4107,7 @@ async function live(u,P,env,legacy) {
       // il player riceve sempre H264 quando esiste da qualche parte.
       if (lastHevc) {
         const hevcHasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
-        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag)) {
+        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag) && !FIX_ON) {   // v2.0-fixer: con il fixer si serve e si converte
           segStat.hevcFallback=(segStat.hevcFallback||0)+1;
           noteH265(c.slug+'|vavoo',true);
           whyMsg='vavoo '+c.slug+': solo backend H265 (il canale ha alternative H264)';
@@ -4154,7 +4276,7 @@ async function live(u,P,env,legacy) {
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
           // v1.9: H264 GARANTITO anche qui: master solo-HEVC con alternative
           // mappate -> fallback invece di servire H265.
-          if (['vavoo','ntv','s4u'].some(ap=>hasId(ap))) {
+          if (['vavoo','ntv','s4u'].some(ap=>hasId(ap)) && !FIX_ON) {   // v2.0-fixer: con il fixer si serve e si converte
             whyMsg='daddy '+c.slug+': master solo H265 (il canale ha alternative H264)';
             log('daddy '+c.slug+': master solo H265 con alternative: fallback provider H264');
             markSrcDead(c.slug,'daddy');
@@ -4229,10 +4351,15 @@ async function live(u,P,env,legacy) {
       // morta' (srcDead 45s) NON viene servito da cache neanche se la sua
       // finestra e' fresca: prima la cache appena riempita da bridgeServe
       // eludeva il fallback e la finestra congelata restava in play.
-      if (srcDeadHit(c.slug,prov0)) continue;
+      // v2.0: ...MA una finestra APPENA rinfrescata (eta <= PL_FRESH, quindi
+      // viva e avanzante fino a un attimo fa) si serve lo stesso: quando il
+      // resolve cade per budget condiviso (pump+poll+keepalive) la cache era
+      // buttata via e il canale faceva 503 con la finestra buona in mano
+      // (visto dal vivo su rai-1/canale-5, test 24/12).
       let ent0=plCache.get(ck0);
       if (!ent0) { const api0=await plApiGet(ck0); if (api0) { ent0=api0; plCache.set(ck0,api0); } }
       if (!ent0) continue;
+      if (srcDeadHit(c.slug,prov0) && Date.now()-ent0.t>(PL_FRESH[prov0]||2500)) continue;
       const age0=Date.now()-ent0.t;
       const freshMs=PL_FRESH[prov0]||2500;
       const graceMs=PL_GRACE[prov0]||12000;   // v1.4: eta' reale per provider (v1.2: min 45s = finestre morte servite troppo a lungo)
@@ -4251,10 +4378,12 @@ async function live(u,P,env,legacy) {
     // /seg rinnova i token al 404. Oltre i 75s si rivaluta davvero in linea.
     let emergency=null;
     for (const [prov0,ck0] of cacheCands) {
-      if (srcDeadHit(c.slug,prov0)) continue;   // v1.5: come sopra, morte dichiarata > cache
+      // v1.5: come sopra, morte dichiarata > cache (v2.0: finestra appena
+      // rinfrescata <= PL_FRESH resta servibile, v. loop di grazia)
       let ent0=plCache.get(ck0);
       if (!ent0) { const api0=await plApiGet(ck0); if (api0) { ent0=api0; plCache.set(ck0,api0); } }
       if (!ent0) continue;
+      if (srcDeadHit(c.slug,prov0) && Date.now()-ent0.t>(PL_FRESH[prov0]||2500)) continue;
       const age0=Date.now()-ent0.t;
       if (age0<=EMERGENCY_STALE_MS) { emergency={prov0,ent0,age0}; break; }
     }
@@ -4329,14 +4458,20 @@ async function live(u,P,env,legacy) {
       if (res) { srcDeadMap.delete(c.slug+'|'+prov); swrPoll(pumpSpecOf(prov)); return res; }
       lastErr=whyMsg||(prov+': null');
       roomRecordFail(c.slug,prov);
-      if (srcDeadVerdict(prov,lastErr)) { markSrcDead(c.slug,prov); if (/backend non-live/.test(String(lastErr))) markSrcNonLive(c.slug,prov); extendTryList(prov); }
+      // v2.0: la 'morte dichiarata' si memoizza SOLO se il canale ha un
+      // provider alternativo mappato (il memo serve al FALLBACK: senza
+      // alternative serve solo a buttare la cache buona e sparare 503 per
+      // 45s — visto dal vivo su rai-1/canale-5/tv8). Il fail-fast resta:
+      // vavooDeadMap 20s, CB, emergency serve.
+      if (srcDeadVerdict(prov,lastErr)) { if (ALT_ORDER.some(ap=>ap!==prov&&hasId(ap))) markSrcDead(c.slug,prov); if (/backend non-live/.test(String(lastErr))) markSrcNonLive(c.slug,prov); extendTryList(prov); }
     } catch (e) {
       const msg=e&&e.message?e.message:String(e);
       lastErr=prov+': '+msg;
       roomRecordFail(c.slug,prov);
       if (!firstErrObj&&/FREEZE/i.test(msg)) firstErrObj=msg;
       if (msg.indexOf('timeout')>=0) cbRecordFail(c.slug,prov);
-      if (srcDeadVerdict(prov,msg)) { markSrcDead(c.slug,prov); extendTryList(prov); }
+      // v2.0: come sopra, memo solo con alternative mappate
+      if (srcDeadVerdict(prov,msg)) { if (ALT_ORDER.some(ap=>ap!==prov&&hasId(ap))) markSrcDead(c.slug,prov); extendTryList(prov); }
     }
   }
 
@@ -4500,6 +4635,16 @@ function rewriteMaster(txt,baseUrl,ctx) {
   }
   if (maxBw&&ctx&&ctx.ch) log('quality '+ctx.ch+': max '+maxRes+' @ '+Math.round(maxBw/1000)+'kbps');
   const allVideo=variants.filter(v=>!v.audioOnly).sort((a,b)=>b.bw-a.bw);
+  // v2.0-fixer: con il riparatore locale il master HEVC viene riscritto dichiarando
+  // H264 (i segmenti saranno davvero H264 dopo la conversione): cosi' hls.js
+  // non scarta il livello prima ancora di chiedere il segmento.
+  const fixCodecs=line=>{
+    if (!FIX_ON) return line;
+    const m=line.match(/CODECS="([^"]+)"/); if (!m) return line;
+    if (!/(hevc|hvc1|hev1|h265|dvh)/i.test(m[1])) return line;
+    const nw=m[1].split(',').map(c=>/(hevc|hvc1|hev1|h265|dvh)/i.test(c)?'avc1.4d401f':c.trim()).join(',');
+    return line.replace(/CODECS="[^"]+"/,'CODECS="'+nw+'"');
+  };
   const isHevc=v=>/CODECS="/.test(v.line)&&/(hevc|hvc1|hev1|h265|dvh)/i.test(v.line);
   const hasExplicit=allVideo.some(v=>/CODECS="/.test(v.line));
   const hasAvc=allVideo.some(v=>!isHevc(v));
@@ -4512,7 +4657,7 @@ function rewriteMaster(txt,baseUrl,ctx) {
     log('h264 '+((ctx&&ctx.ch)||'?')+': tenute '+video.length+'/'+allVideo.length);
   const audio=variants.filter(v=>v.audioOnly);
   const out=['#EXTM3U']; out.push(...media);
-  for (const v of video) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
+  for (const v of video) out.push(fixCodecs(v.line),proxUrl(absSegUrl(v.url,baseUrl),ctx));
   for (const v of audio) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
   out.push(...iframes);
   return out.join('\n');
@@ -4719,11 +4864,11 @@ async function seg(u,req,env) { countReq('seg');
   if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
-  let r=null, attempts=0, validatedBuf=null, signed=null;
+  let r=null, attempts=0, validatedBuf=null, signed=null, segFixed=false;
   const maxAttempts = prov==='s4u' ? 3 : 2;  // v13.7: s4u 3 tentativi
   while (attempts<maxAttempts) {
     attempts++;
-    validatedBuf=null;
+    validatedBuf=null; segFixed=false;
     const o2={ch,prov,timeoutMs:segTimeoutFor(prov)};
     // v13.6: per s4u niente tier cache CF (esce da un altro indirizzo del
     // biglietto -> 'fuck off'). Il cache API (caches.default) resta attivo.
@@ -4808,24 +4953,50 @@ async function seg(u,req,env) { countReq('seg');
     }
     // v13.8: validazione su OGNI tentativo se il corpo e' gia' in memoria
     // (prima solo al secondo tentativo: il primo pezzo guasto passava).
-    if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf)) {
+    // v2.0-fixer: con il riparatore locale (FIX_ON) si bufferizza anche cio' che non
+    // ha content-length e i pezzi grandi dei canali noti H265 (h265Bad), per
+    // poter leggere il codec e mandarli al PC.
+    const needFix = FIX_ON && !!ch && !!prov && h265Bad(ch+'|'+prov);
+    if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf || FIX_ON)) {
       try {
         // v17.0: buffer di controllo solo se piccolo (<=STREAM_SEGS_MIN) o gia'
         // in memoria; i grandi restano in streaming (valutarli tutti = di nuovo
         // il buffer integrale che gelava il player).
         let ab = signed.buf || null;
-        if (!ab && parseInt(r.headers.get('content-length')||'0',10)<=STREAM_SEGS_MIN)
+        const clN = parseInt(r.headers.get('content-length')||'0',10);
+        if (!ab && (attempts>=2 || needFix || !clN || clN<=STREAM_SEGS_MIN))
           ab=await r.arrayBuffer();
         if (ab) {
-          const v = validateSegment(new Uint8Array(ab));
+          let v = validateSegment(new Uint8Array(ab));
+          let fixMode = '';
+          if (v.ok && FIX_ON) {
+            const ub = new Uint8Array(ab);
+            const cd = ub[0]===0x47 ? tsParseVideoCodec(ub.slice(0,131072)) : 'unknown';
+            if (cd==='h265'||cd==='both') fixMode='auto';
+          }
           if (!v.ok) {
             segStat.segCorrupt++;
             log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);
             recordSegFail(ch,prov);
-            if (attempts<maxAttempts) continue;
-            return R('upstream corrotto: '+v.reason,502,TXT());
+            if (FIX_ON) fixMode='repair';
+            if (!fixMode) { if (attempts<maxAttempts) continue; return R('upstream corrotto: '+v.reason,502,TXT()); }
           }
-          validatedBuf = ab;
+          if (fixMode) {
+            const fx = await localFix(ab, fixMode, env);
+            const fv = fx ? validateSegment(new Uint8Array(fx)) : { ok:false, reason:'nessun risultato' };
+            if (fx && fv.ok) {
+              validatedBuf = fx; segFixed = true;
+              log('local-fix '+fixMode+' OK '+(ch||'?')+'/'+(prov||'?')+' '+ab.byteLength+'->'+fx.byteLength+'B');
+            } else if (v.ok) {
+              segStat.hevcBlock=(segStat.hevcBlock||0)+1;
+              log('local-fix '+fixMode+' KO '+(ch||'?')+'/'+(prov||'?')+': H265 non convertito');
+              if (attempts<maxAttempts) continue;
+              return R('upstream H265 non convertito (riparatore locale non disponibile)',502,TXT());
+            } else {
+              if (attempts<maxAttempts) continue;
+              return R('upstream corrotto: '+v.reason,502,TXT());
+            }
+          } else validatedBuf = ab;
         }
       } catch (e) {}
     }
@@ -4839,8 +5010,19 @@ async function seg(u,req,env) { countReq('seg');
       return R('upstream '+r.status,r.status,TXT());
     }
     break; }
+  // v2.0-fixer: il segmento riparato/converito dal PC si mette in cache al posto
+  // dell'originale: la richiesta dopo (stesso pezzo) non rifa' upstream e ffmpeg.
+  if (segFixed && validatedBuf && SEGCACHE && !range) {
+    try {
+      const fb = new Uint8Array(validatedBuf.slice(0));
+      bg(() => SEGCACHE.put(segCacheKey(effTarget), new Response(fb, { headers: {
+        'content-type': 'video/mp2t',
+        'cache-control': 'public, max-age=' + SEG_API_TTL,
+        'x-content-length': String(fb.byteLength) } })));
+    } catch (e) {}
+  }
   const hh={
-    'content-type':r.headers.get('content-type')||'video/mp2t',
+    'content-type': segFixed ? 'video/mp2t' : (r.headers.get('content-type')||'video/mp2t'),
     'access-control-allow-origin':'*','access-control-allow-methods':'GET, HEAD, OPTIONS',
     'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept',
     'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges',
@@ -5080,10 +5262,10 @@ video{width:100%;max-width:1200px;background:#000}
 var v=document.getElementById('v'),st=document.getElementById('st'),q=document.getElementById('q'),
 bf=document.getElementById('bf'),sn=document.getElementById('sn'),pt=document.getElementById('pt'),
 ur=document.getElementById('ur'),dc=document.getElementById('dc'),cx=document.getElementById('cx');
-cx.textContent='HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');
 var src='${P}/live?ch=${qs}';
 var hevcOk=false;
 try{hevcOk=!!((window.MediaSource&&MediaSource.isTypeSupported&&(MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"')||MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')))||(v.canPlayType&&(v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')||v.canPlayType('application/vnd.apple.mpegurl'))));}catch(e){}
+cx.textContent='HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');   // v2.0: ora DOPO il calcolo (prima stampava sempre 'non supportato')
 if(!hevcOk&&src.indexOf('strict264')<0){src+=(src.indexOf('?')>=0?'&':'?')+'strict264=1';}
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
@@ -5489,6 +5671,20 @@ async function keepAlive(opts) {
   let pairs = await kaPairs();
   if (onlyP) pairs = pairs.filter(x => x.p === onlyP);
   if (opts.noNtv) pairs = pairs.filter(x => x.p !== 'ntv');   // v1.1: le fette automatiche NON fanno switch NTV
+  // v2.0: SKIP-HOT per l'auto-keepalive sul traffico: le coppie con pump
+  // attivo (servite <60s fa) hanno gia' il loro refresh in corso; rifarlo in
+  // bg bruciava il budget vavoo CONDIVISO del canale stesso (poll in 'backend
+  // morto' = 503) e la CPU (error 1102). L'auto-keepalive scalda solo cio'
+  // che NON e' gia' caldo; il cron vero continua a fare i passaggi pieni.
+  if (opts.skipHot) {
+    const hotNow = Date.now();
+    pairs = pairs.filter(x => {
+      try {
+        const st = SWR_PUMP.get(x.slug + '|' + x.p + '|');
+        return !(st && hotNow - (st.lastServe || 0) < 60000);
+      } catch (e) { return true; }
+    });
+  }
   // v1.1: RECENT-FIRST. Le fette automatiche scaldano PRIMA i canali guardati
   // negli ultimi 10 minuti (quelli in cui lo spettatore rientra con lo
   // zapping): tornare su un canale appena lasciato = istantaneo.
@@ -5579,7 +5775,12 @@ function autoKaSlice(env) {
       try {
         // v1.2: PIU' PRUDENTE (era 8/20s/4): durante la visione il budget
         // dell'evento serve al pump del canale guardato, non al parco.
-        await keepAlive({ env: env || {}, trigger: 'auto', budget: 6, deadlineMs: 15000, maxPairs: 2, noNtv: true, recentFirst: true });
+        // v2.0: skipHot: i canali guardati DA ADESSO (pump attivo <60s) hanno
+        // gia' il loro refresh in corso: rifare il resolve+guardia in parallelo
+        // bruciava il budget vavoo CONDIVISO del canale stesso (i poll finivano
+        // 'backend morto' = 503) e la CPU (error 1102). L'auto-keepalive scalda
+        // solo cio' che NON e' gia' caldo.
+        await keepAlive({ env: env || {}, trigger: 'auto', budget: 6, deadlineMs: 15000, maxPairs: 2, noNtv: true, recentFirst: true, skipHot: true });
       } catch (e) {}
     });
   } catch (e) {}
@@ -5739,6 +5940,7 @@ function debug() {
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
+    'LOCAL-FIX: '+(FIX_ON?'ON':'off')+' | segmenti riparati ok='+((segStat.fixOk||0)),
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
     'DELAY finestra: '+(est.sort().join(' | ')||'nessuna'),
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
@@ -5838,6 +6040,12 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.0 (24/12/2026): fix canali KO in blocco (blacklist vavoo era globale:',
+'      ora per canale), fix 503/CPU-1102 durante il play (guardia lingua',
+'      legge 128KB non 15MB, memo stabile, warm senza buffer giganti,',
+'      auto-ka non duplica i canali caldi), falso FREEZE 30->60s, timeout',
+'      playlist vavoo 10s, cache fresca servibile anche a fonte dichiarata',
+'      morta, morte dichiarata solo con alternative mappate.','',
 'v1.9 (23/12/2026): avvio (fallback anche su \'nessun backend',
 '      utilizzabile\'/FREEZE), delay 20-30s (non-live vavoo 45s con alternative,',
 '      flip lag ogni 60s, warm solo fresco), H264 garantito (H265 servito solo',
@@ -5970,6 +6178,42 @@ async function fetchT(url,opt,ms) {
     try { return await fetch(url,o); } finally { clearTimeout(t); }
   }
   return fetch(url,o); }
+// v2.0: legge SOLO i primi <max> byte dello stream e chiude la connessione.
+// I CDN vavoo (sunshine) e alcuni edge daddy IGNORANO l'header Range: un
+// arrayBuffer() sulla risposta scaricava l'INTERO segmento (10-15MB) solo per
+// leggere il PMT nei primi pacchetti = CPU bruciata (error 1102 in produzione,
+// misurato 24/12) + round del resolve lentissimi. Qui si legge il necessario
+// e si cancella il resto: costo fisso ~128KB comunque grande sia il pezzo.
+async function readHead(r,max) {
+  try {
+    if (!r || !r.body) {
+      const ab = await r.arrayBuffer();
+      return new Uint8Array(ab.slice(0, max));
+    }
+    const rd = r.body.getReader();
+    const chunks = [];
+    let n = 0;
+    while (n < max) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      chunks.push(value);
+      n += value.length;
+    }
+    // v2.0: si chiude SOLO tramite il reader (il body e' locked sul reader:
+    // body.cancel() diretto lancia ERR_INVALID_STATE; e cancel() va atteso,
+    // altrimenti una sua rejection resta non gestita).
+    try { await rd.cancel(); } catch (e) {}
+    const out = new Uint8Array(Math.min(n, max));
+    let o = 0;
+    for (const c of chunks) {
+      const t = Math.min(c.length, out.length - o);
+      out.set(c.subarray(0, t), o);
+      o += t;
+      if (o >= out.length) break;
+    }
+    return out;
+  } catch (e) { return null; }
+}
 // v1.2: TIMEOUT SU TUTTA LA RISPOSTA (header + corpo). fetchT copre solo
 // fino alla ricezione degli header: un origine che risponde 200 e poi si
 // inchioda lasciava il Worker appeso sul body (arrayBuffer del warm o stream
