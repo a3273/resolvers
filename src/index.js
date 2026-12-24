@@ -1,4 +1,24 @@
 // ============================================================================
+// TVNOW-CF v2.1 - FIXER LOCALE H265->H264 VIA FFMPEG (25/12/2026)
+//   Il riparatore locale (PC di casa: avvia-fixer.bat + local-fixer.mjs, tunnel
+//   Cloudflare) riceve i segmenti H265 dal Worker e li ridà in H264. Sui
+//   Workers la transcodifica e' impossibile (niente ffmpeg, limiti CPU): finora
+//   i canali H265 senza alternative venivano serviti 'meglio del buio' =
+//   schermo nero sui player senza HEVC.
+//   (1) /seg: player strict264 su canale H265 (memo h265Bad, la setta la
+//       guardia lingua vavoo / il probe / il master daddy) oppure &fix=1
+//       esplicito -> il pezzo va in POST al fixer (header x-fixer-token da
+//       env LOCAL_FIX_TOKEN) e torna H264. Il codec si legge dal pezzo REALE
+//       (primi 128KB): i pezzi H264 sani NON passano dal PC di casa.
+//   (2) RIPARAZIONE: pezzo corrotto all'ultimo tentativo -> mode=repair
+//       (ricodifica ffmpeg) invece del 502 subito.
+//   (3) FIXER OFFLINE (PC spento / tunnel giù): si serve l'originale come
+//       prima + 60s di pausa tra i tentativi (nessuna latenza aggiunta).
+//       Contatori in /stats (riga FIXER H264).
+//   Config: variabili Worker LOCAL_FIX_URL (Text) + LOCAL_FIX_TOKEN (Secret).
+//   NESSUNA modifica a catene/selezione/fallback di v2.0: il fixer e' solo
+//   l'ultimo gradino tra la fonte e il player.
+// ============================================================================
 // TVNOW-CF v2.0 - CANALI KO IN BLOCCO + FREEZE/503 DURANTE IL PLAY + CPU 1102 (24/12/2026)
 //   Test sul DEPLOY reale (resolvers.simone-scorrano-2011.workers.dev, 24/12):
 //   canale-5/la7/tv8/italia-1/nove/rai-4k KO o intermittenti, rai-1 a 503
@@ -298,10 +318,6 @@
 //     cooldown 90s dopo 3 KO, retry a freddo, SWR, ping keep-warm cron
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45; let DADDY_FETCHES = 0;  // v10.59: 45 sotto il limite reale CF di 50
-// v2.0-fixer: RIPARATORE LOCALE. true quando env.LOCAL_FIX_URL e' impostato: i flussi
-// H265 e i segmenti rotti non vengono piu' rifiutati ma mandati al PC di casa
-// (POST dei byte, risposta H264). Senza LOCAL_FIX_URL si comporta come la v2.0.
-let FIX_ON = false;
 const subFree = n => SUB_BUDGET >= n;
 const subSpend = n => { SUB_BUDGET = Math.max(0, SUB_BUDGET - n); };
 const bg = fn => { try { if (MODULE_CTX && MODULE_CTX.waitUntil) { MODULE_CTX.waitUntil(Promise.resolve().then(fn).catch(() => {})); return; } } catch (e) {}
@@ -314,7 +330,6 @@ function withTimeout(p, ms, label) {
 export default { async fetch(req, env, ctx) {
     MODULE_CTX = ctx || null;
     SUB_BUDGET = 45; DADDY_FETCHES = 0;
-    FIX_ON = !!(env && env.LOCAL_FIX_URL);
     const u = new URL(req.url);
     const P = u.origin; const path = u.pathname;
     if (path === '/' || path === '/player') heartbeat();
@@ -345,13 +360,6 @@ export default { async fetch(req, env, ctx) {
         return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-cache', ...CORS() }});
       return new Response(null, { status: 200, headers: CORS() });
     }
-    // v2.0-fixer: TUTTE le pagine di controllo chiedono ?k=<ADMIN_TOKEN> (se impostato).
-    // Playlist, player, segmenti e canali restano aperti e con gli stessi link.
-    { const ADMIN_PATHS = ['/cron','/grep','/rawu','/why','/test','/debug','/bytetest','/freezetest',
-        '/segtest','/checkseg','/diag','/probe','/codec','/adapt','/vlang','/vmap','/dump',
-        '/s4ufeeds','/warm','/ip'];
-      if (ADMIN_PATHS.includes(path) && !diagOk(u, env))
-        return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT()); }
     try { switch (path) {
         case '/live':  return await live(u, P, env, null);
         case '/ntv':   return await live(u, P, env, 'ntv');
@@ -543,7 +551,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.0+fixer';
+const VER = 'TVNOW-CF v2.1';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -1432,45 +1440,6 @@ async function probeH265(slug,prov,absUrl,ctx) {
     const codec=tsParseVideoCodec(b);
     if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; }
   } catch (e) {}
-}
-
-// --- RIPARATORE LOCALE (v2.0-fixer) -----------------------------------------
-// Manda un segmento (byte) al PC di casa: POST <LOCAL_FIX_URL>/fix?mode=auto|repair
-// Header x-fixer-token = env.LOCAL_FIX_TOKEN. Tornano i byte in H264 (MPEG-TS).
-// Se il PC e' spento/irraggiungibile si mette in pausa (fixDownUntil) per non
-// aspettare 9s a ogni segmento, e il chiamante usa il comportamento di prima.
-let fixDownUntil = 0;
-async function localFix(ab, mode, env) {
-  if (!ab || !env || !env.LOCAL_FIX_URL) return null;
-  if (Date.now() < fixDownUntil) return null;
-  const base = String(env.LOCAL_FIX_URL).replace(/\/+$/, '');
-  try {
-    const r = await fetchT(base + '/fix?mode=' + encodeURIComponent(mode || 'auto'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/octet-stream', 'x-fixer-token': String(env.LOCAL_FIX_TOKEN || '') },
-      body: ab,
-      cf: { cacheTtl: 0, cacheEverything: false }
-    }, 9000);
-    if (!r.ok) {
-      const t = await r.text().catch(() => '');
-      if (r.status === 401 || r.status === 403) { fixDownUntil = Date.now() + 60000; log('local-fix: token rifiutato dal PC (' + r.status + ')'); }
-      else if (r.status >= 500) { fixDownUntil = Date.now() + 20000; }
-      log('local-fix ' + mode + ' HTTP ' + r.status + ' ' + String(t).replace(/\s+/g, ' ').slice(0, 100));
-      return null;
-    }
-    const out = await Promise.race([
-      r.arrayBuffer(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('local-fix body timeout')), 8000))
-    ]);
-    const ob = new Uint8Array(out);
-    if (ob.byteLength < 188 || ob[0] !== 0x47) { log('local-fix ' + mode + ': risposta non valida'); return null; }
-    segStat.fixOk = (segStat.fixOk || 0) + 1;
-    return out;
-  } catch (e) {
-    fixDownUntil = Date.now() + 15000;
-    log('local-fix ' + mode + ' errore: ' + (e && e.message));
-    return null;
-  }
 }
 
 // --- CACHE -----------------------------------------------------------------
@@ -3500,9 +3469,7 @@ async function vavooLangGuard(slug,txt,used) {
     if (!b||b.length<188) return null;
     const langs=tsParseAudioLangs(b);
     const codec=tsParseVideoCodec(b);
-    // v2.0-fixer: con il riparatore locale attivo un backend H265 non si scarta
-    // (H265 non e' audio straniero): viene servito e /seg lo converte.
-    const bad = (!FIX_ON && codec==='h265') || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
+    const bad = codec==='h265' || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
     const ent={langs,codec,bad,reason:bad?(codec==='h265'?'H265':'audio '+langs.join('+')):'',t:Date.now()};
     if (vavooLangMemo.size>300) vavooLangMemo.delete(vavooLangMemo.keys().next().value);
     vavooLangMemo.set(ck,ent);
@@ -4107,7 +4074,7 @@ async function live(u,P,env,legacy) {
       // il player riceve sempre H264 quando esiste da qualche parte.
       if (lastHevc) {
         const hevcHasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
-        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag) && !FIX_ON) {   // v2.0-fixer: con il fixer si serve e si converte
+        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag)) {
           segStat.hevcFallback=(segStat.hevcFallback||0)+1;
           noteH265(c.slug+'|vavoo',true);
           whyMsg='vavoo '+c.slug+': solo backend H265 (il canale ha alternative H264)';
@@ -4276,7 +4243,7 @@ async function live(u,P,env,legacy) {
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
           // v1.9: H264 GARANTITO anche qui: master solo-HEVC con alternative
           // mappate -> fallback invece di servire H265.
-          if (['vavoo','ntv','s4u'].some(ap=>hasId(ap)) && !FIX_ON) {   // v2.0-fixer: con il fixer si serve e si converte
+          if (['vavoo','ntv','s4u'].some(ap=>hasId(ap))) {
             whyMsg='daddy '+c.slug+': master solo H265 (il canale ha alternative H264)';
             log('daddy '+c.slug+': master solo H265 con alternative: fallback provider H264');
             markSrcDead(c.slug,'daddy');
@@ -4635,16 +4602,6 @@ function rewriteMaster(txt,baseUrl,ctx) {
   }
   if (maxBw&&ctx&&ctx.ch) log('quality '+ctx.ch+': max '+maxRes+' @ '+Math.round(maxBw/1000)+'kbps');
   const allVideo=variants.filter(v=>!v.audioOnly).sort((a,b)=>b.bw-a.bw);
-  // v2.0-fixer: con il riparatore locale il master HEVC viene riscritto dichiarando
-  // H264 (i segmenti saranno davvero H264 dopo la conversione): cosi' hls.js
-  // non scarta il livello prima ancora di chiedere il segmento.
-  const fixCodecs=line=>{
-    if (!FIX_ON) return line;
-    const m=line.match(/CODECS="([^"]+)"/); if (!m) return line;
-    if (!/(hevc|hvc1|hev1|h265|dvh)/i.test(m[1])) return line;
-    const nw=m[1].split(',').map(c=>/(hevc|hvc1|hev1|h265|dvh)/i.test(c)?'avc1.4d401f':c.trim()).join(',');
-    return line.replace(/CODECS="[^"]+"/,'CODECS="'+nw+'"');
-  };
   const isHevc=v=>/CODECS="/.test(v.line)&&/(hevc|hvc1|hev1|h265|dvh)/i.test(v.line);
   const hasExplicit=allVideo.some(v=>/CODECS="/.test(v.line));
   const hasAvc=allVideo.some(v=>!isHevc(v));
@@ -4657,7 +4614,7 @@ function rewriteMaster(txt,baseUrl,ctx) {
     log('h264 '+((ctx&&ctx.ch)||'?')+': tenute '+video.length+'/'+allVideo.length);
   const audio=variants.filter(v=>v.audioOnly);
   const out=['#EXTM3U']; out.push(...media);
-  for (const v of video) out.push(fixCodecs(v.line),proxUrl(absSegUrl(v.url,baseUrl),ctx));
+  for (const v of video) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
   for (const v of audio) out.push(v.line,proxUrl(absSegUrl(v.url,baseUrl),ctx));
   out.push(...iframes);
   return out.join('\n');
@@ -4805,6 +4762,27 @@ async function refreshSegUrl(ch, prov, target, ref) {
   } catch (e) { log('refresh ' + prov + ' ' + ch + ' fallito: ' + (e && e.message)); }
   return null;
 }
+// --- v2.1: FIXER LOCALE H265->H264 (PC di casa via tunnel Cloudflare) -------
+//   POST {LOCAL_FIX_URL}/fix?mode=auto|repair  header x-fixer-token
+//   body = byte del segmento -> risposta video/mp2t H264 (pass se era gia'
+//   H264, conversione ffmpeg se H265, riparazione se rotto con mode=repair).
+const FIXER_MAX_IN=40*1024*1024;      // = MAX_INPUT del fixer
+let fixerDeadUntil=0;                 // fixer KO: niente tentativi fino a qui
+const fixerStat={sent:0,fixed:0,repair:0,fail:0};
+function fixerCfg(env) {
+  const url=String((env&&env.LOCAL_FIX_URL)||'');
+  const tok=String((env&&env.LOCAL_FIX_TOKEN)||'');
+  return (url&&tok)?{url:url.replace(/\/+$/,''),tok}:null;
+}
+async function fixerFix(cfg,buf,mode) {
+  try {
+    const r=await fetchT(cfg.url+'/fix?mode='+(mode==='repair'?'repair':'auto'),
+      {method:'POST',headers:{'x-fixer-token':cfg.tok,'content-type':'video/mp2t'},body:buf},32000);
+    if (!r.ok) return null;
+    const out=new Uint8Array(await r.arrayBuffer());
+    return (out&&out.length>=188&&out[0]===0x47)?out:null;
+  } catch (e) { return null; }
+}
 async function seg(u,req,env) { countReq('seg');
   const target=u.searchParams.get('u');
   if (!target) return R('uso: /seg?u=<url>',200,TXT());
@@ -4864,11 +4842,11 @@ async function seg(u,req,env) { countReq('seg');
   if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
-  let r=null, attempts=0, validatedBuf=null, signed=null, segFixed=false;
+  let r=null, attempts=0, validatedBuf=null, signed=null;
   const maxAttempts = prov==='s4u' ? 3 : 2;  // v13.7: s4u 3 tentativi
   while (attempts<maxAttempts) {
     attempts++;
-    validatedBuf=null; segFixed=false;
+    validatedBuf=null;
     const o2={ch,prov,timeoutMs:segTimeoutFor(prov)};
     // v13.6: per s4u niente tier cache CF (esce da un altro indirizzo del
     // biglietto -> 'fuck off'). Il cache API (caches.default) resta attivo.
@@ -4953,50 +4931,37 @@ async function seg(u,req,env) { countReq('seg');
     }
     // v13.8: validazione su OGNI tentativo se il corpo e' gia' in memoria
     // (prima solo al secondo tentativo: il primo pezzo guasto passava).
-    // v2.0-fixer: con il riparatore locale (FIX_ON) si bufferizza anche cio' che non
-    // ha content-length e i pezzi grandi dei canali noti H265 (h265Bad), per
-    // poter leggere il codec e mandarli al PC.
-    const needFix = FIX_ON && !!ch && !!prov && h265Bad(ch+'|'+prov);
-    if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf || FIX_ON)) {
+    if (r.ok && !range && isVideoCt(ct) && (attempts>=2 || signed.buf)) {
       try {
         // v17.0: buffer di controllo solo se piccolo (<=STREAM_SEGS_MIN) o gia'
         // in memoria; i grandi restano in streaming (valutarli tutti = di nuovo
         // il buffer integrale che gelava il player).
         let ab = signed.buf || null;
-        const clN = parseInt(r.headers.get('content-length')||'0',10);
-        if (!ab && (attempts>=2 || needFix || !clN || clN<=STREAM_SEGS_MIN))
+        if (!ab && parseInt(r.headers.get('content-length')||'0',10)<=STREAM_SEGS_MIN)
           ab=await r.arrayBuffer();
         if (ab) {
-          let v = validateSegment(new Uint8Array(ab));
-          let fixMode = '';
-          if (v.ok && FIX_ON) {
-            const ub = new Uint8Array(ab);
-            const cd = ub[0]===0x47 ? tsParseVideoCodec(ub.slice(0,131072)) : 'unknown';
-            if (cd==='h265'||cd==='both') fixMode='auto';
-          }
+          const v = validateSegment(new Uint8Array(ab));
           if (!v.ok) {
             segStat.segCorrupt++;
             log('seg-corrupt '+(ch||'?')+'/'+(prov||'?')+': '+v.reason);
             recordSegFail(ch,prov);
-            if (FIX_ON) fixMode='repair';
-            if (!fixMode) { if (attempts<maxAttempts) continue; return R('upstream corrotto: '+v.reason,502,TXT()); }
-          }
-          if (fixMode) {
-            const fx = await localFix(ab, fixMode, env);
-            const fv = fx ? validateSegment(new Uint8Array(fx)) : { ok:false, reason:'nessun risultato' };
-            if (fx && fv.ok) {
-              validatedBuf = fx; segFixed = true;
-              log('local-fix '+fixMode+' OK '+(ch||'?')+'/'+(prov||'?')+' '+ab.byteLength+'->'+fx.byteLength+'B');
-            } else if (v.ok) {
-              segStat.hevcBlock=(segStat.hevcBlock||0)+1;
-              log('local-fix '+fixMode+' KO '+(ch||'?')+'/'+(prov||'?')+': H265 non convertito');
-              if (attempts<maxAttempts) continue;
-              return R('upstream H265 non convertito (riparatore locale non disponibile)',502,TXT());
-            } else {
-              if (attempts<maxAttempts) continue;
-              return R('upstream corrotto: '+v.reason,502,TXT());
+            if (attempts<maxAttempts) continue;
+            // v2.1: ultima spiaggia: RIPARAZIONE sul fixer locale (mode=repair
+            // = ricodifica ffmpeg del pezzo rotto). Se riesce il player riceve
+            // un pezzo sano invece di un 502.
+            const fc0=fixerCfg(env);
+            if (fc0 && Date.now()>fixerDeadUntil && ab.byteLength>=188) {
+              fixerStat.sent++;
+              const rep=await fixerFix(fc0,ab,'repair');
+              if (rep) { fixerStat.repair++;
+                return new Response(rep,{status:200,headers:{'content-type':'video/mp2t',
+                  'access-control-allow-origin':'*','cache-control':'no-cache, no-store, must-revalidate'}});
+              }
+              fixerStat.fail++;
             }
-          } else validatedBuf = ab;
+            return R('upstream corrotto: '+v.reason,502,TXT());
+          }
+          validatedBuf = ab;
         }
       } catch (e) {}
     }
@@ -5010,19 +4975,8 @@ async function seg(u,req,env) { countReq('seg');
       return R('upstream '+r.status,r.status,TXT());
     }
     break; }
-  // v2.0-fixer: il segmento riparato/converito dal PC si mette in cache al posto
-  // dell'originale: la richiesta dopo (stesso pezzo) non rifa' upstream e ffmpeg.
-  if (segFixed && validatedBuf && SEGCACHE && !range) {
-    try {
-      const fb = new Uint8Array(validatedBuf.slice(0));
-      bg(() => SEGCACHE.put(segCacheKey(effTarget), new Response(fb, { headers: {
-        'content-type': 'video/mp2t',
-        'cache-control': 'public, max-age=' + SEG_API_TTL,
-        'x-content-length': String(fb.byteLength) } })));
-    } catch (e) {}
-  }
   const hh={
-    'content-type': segFixed ? 'video/mp2t' : (r.headers.get('content-type')||'video/mp2t'),
+    'content-type':r.headers.get('content-type')||'video/mp2t',
     'access-control-allow-origin':'*','access-control-allow-methods':'GET, HEAD, OPTIONS',
     'access-control-allow-headers':'Range, User-Agent, Referer, Origin, Accept',
     'access-control-expose-headers':'Content-Length, Content-Range, Accept-Ranges',
@@ -5036,7 +4990,40 @@ async function seg(u,req,env) { countReq('seg');
     const clH=r.headers.get('content-length');
     if (clH) hh['content-length']=clH;
   }
-  const outBuf = validatedBuf || (signed && signed.buf);
+  // v2.1: FIXER H264. Player senza HEVC (strict264) su canale H265 (o fix=1
+  // esplicito): il pezzo va al riparatore locale e torna H264. I pezzi H264
+  // sani NON toccano il fixer (zero carico sul PC di casa); se il fixer non
+  // risponde si serve l'originale (meglio H265 che buio) e si riprova dopo 60s.
+  let outBuf = validatedBuf || (signed && signed.buf);
+  const fixForced=u.searchParams.get('fix')==='1';
+  const fc=fixerCfg(env);
+  if (fc && !range && r.ok && (fixForced||(strict264&&ch&&prov&&h265Bad(ch+'|'+prov)))
+      && Date.now()>fixerDeadUntil) {
+    let src=outBuf, readBody=false;
+    if (!src && parseInt(r.headers.get('content-length')||'0',10)<=FIXER_MAX_IN) {
+      try { src=new Uint8Array(await r.arrayBuffer()); readBody=true; } catch (e) { src=null; }
+    }
+    if (src && !(src instanceof Uint8Array)) src=new Uint8Array(src);   // ArrayBuffer (validatedBuf) -> view
+    if (src && src.length>=188 && src[0]===0x47) {
+      const codec=tsParseVideoCodec(src.subarray(0,131072));
+      if (fixForced||codec==='h265'||codec==='both') {
+        noteH265(ch+'|'+prov,true);
+        fixerStat.sent++;
+        const fixed=await fixerFix(fc,src,'auto');
+        if (fixed) {
+          fixerStat.fixed++;
+          hh['content-length']=String(fixed.byteLength);
+          hh['content-type']='video/mp2t';
+          return new Response(fixed,{status:200,headers:hh});
+        }
+        fixerStat.fail++;
+        fixerDeadUntil=Date.now()+60000;   // PC spento / tunnel giù: pausa 60s
+      }
+      outBuf=src;   // corpo gia' in mano: si serve l'originale (H265 meglio del buio)
+    } else if (readBody) {
+      return R('upstream corrotto',502,TXT());   // corpo letto e non valido
+    }
+  }
   if (outBuf) {
     hh['content-length']=String(outBuf.byteLength);
     return new Response(outBuf,{status:200,headers:hh});
@@ -5940,7 +5927,7 @@ function debug() {
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
-    'LOCAL-FIX: '+(FIX_ON?'ON':'off')+' | segmenti riparati ok='+((segStat.fixOk||0)),
+    'FIXER H264 (v2.1): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':''),
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
     'DELAY finestra: '+(est.sort().join(' | ')||'nessuna'),
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
@@ -6040,6 +6027,11 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.1 (25/12/2026): FIXER LOCALE H265->H264 (LOCAL_FIX_URL + LOCAL_FIX_TOKEN,',
+'      PC di casa con ffmpeg). Segmenti H265 dei canali senza alternative H264',
+'      convertiti in H264 al volo per i player strict264 (o /seg?...&fix=1);',
+'      segmenti corrotti riparati (mode=repair); gli H264 non toccano il fixer;',
+'      fixer offline = originale servito + riprova dopo 60s. V. /stats riga FIXER.','',
 'v2.0 (24/12/2026): fix canali KO in blocco (blacklist vavoo era globale:',
 '      ora per canale), fix 503/CPU-1102 durante il play (guardia lingua',
 '      legge 128KB non 15MB, memo stabile, warm senza buffer giganti,',
