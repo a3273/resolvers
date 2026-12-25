@@ -1,40 +1,36 @@
 // ============================================================================
-// TVNOW-CF v2.5 - 90% CANALI DADDY/NTV MORTI: PONTE DADDY DI DEFAULT + FAIL-FAST CATENA DIRETTA (25/12/2026)
-//   DIAGNOSI SUL DEPLOY REALE (25/12, prove ripetute con curl + /why + /debug):
-//   (A) DADDY: la variabile DADDY_BRIDGE e' ANDATA PERSA (i deploy GitHub
-//       cancellavano le variabili del pannello prima di keep_vars=true): i 19
-//       canali ?p=daddy sono finiti sulla catena DIRETTA, il cui embed player 2
-//       (chaosdie.net) risponde 403 LENTO (5-8s) dagli IP Cloudflare = 16-24s
-//       sprecati PER OGNI POLL prima del fallback (misurato: /live 28,5s) = il
-//       player muore prima di vedere la playlist. Il ponte v7
-//       (channels-bridge.hostless.app, ?p=daddy) e' VIVO e serve la playlist
-//       in 1-2s (testato). FIX: DADDY_BRIDGE di DEFAULT nel codice (come gia'
-//       S4U_BRIDGE); env vuota ('') lo spegne, assente = default. I SEGMENTI
-//       del ponte (?seg=) vengono sfidati dalla challenge Cloudflare di
-//       hostless (403 + pagina challenge ai client non-browser, test 25/12):
-//       rimappati sul /seg del worker, che va DIRETTO all'edge CDN col
-//       Referer giusto (provato: 200 e TS valido da IP datacenter) = il ponte
-//       porta solo le playlist e i seg daddy guadagnano warm/LRU + fixer H264.
-//   (B) NTV: l'API banna per 'too many channel switches' per IP (ban
-//       auto-inflitto dai burst di token: verificato in test, 6 resolve
-//       paralleli = 2x502 + ban) e sotto burst risponde 502 'stream resolve
-//       failed'. FIX: pausa API 75s al primo ban + max 2 API contemporanee
-//       per isolate (coda FIFO) + in pausa si servono anche token appena
-//       scaduti (max 10') invece del 503 secco.
-//   (C) FALLBACK: cap 8 canali per provider lasciava 11 dei 19 canali daddy
-//       al 503 (il '90% non parte'). FIX: cap ntv 8->26 (ntv e' il fallback
-//       NATURALE dei canali daddy: stesso stream DLHD, id identici); per i
-//       canali daddy l'alternativa ntv passa SEMPRE prima; 15s di budget
-//       riservati alle alternative (era 12).
-//   (D) CATENA DIRETTA DADDY: quando resta l'ultima spiaggia (ponte in
-//       cooldown), ora fallisce in 0ms: memo per-isolate 'catena morta'
-//       (embed 403 = blocco IP, non caso sfortunato) con sonda bg 1/min che
-//       riapre appena l'embed torna a rispondere. E UNA sola catena per
-//       tentativo (era 2: il round-robin edge interno v2.4 copre gia' il caso
-//       'edge sfortunato', la seconda catena erano solo altri 16-24s sprecati).
-//   Tutto v2.4 (fallback alternative canale + anti-cascata + edge round-robin),
-//   v2.3 (single-flight, budget catena, token ntv bg), v2.2 (warm LRU, delay),
-//   v2.1 (fixer H265), v2.0 (blacklist per canale, budget, timeout) INTATTI.
+// TVNOW-CF v2.6 - FIXER H265->H264: IL FLUSSO NON PASSAVA MAI DAL PC (25/12/2026)
+//   Sintomo: 'il flusso H265 non passa proprio dal pc in locale, non esce
+//   nemmeno nei logs'. Diagnosi sul codice in produzione (v2.5):
+//   (1) BUG PRINCIPALE: i 19 canali DADDY (quelli HEVC: sky sport, dazn,
+//       cinema...) prendono la playlist dal ponte e daddySegsViaWorker()
+//       rimappa i segmenti sugli URL /seg del worker SENZA '&strict264=1'.
+//       Il player senza HEVC chiede H264, la playlist daddy PERDE il flag,
+//       /seg non sa che deve convertire: il fixer non viene MAI chiamato,
+//       zero log ovunque, schermo nero sui device senza HEVC. FIX: il flag
+//       strict264 viene propagato anche ai seg rimappati del ponte daddy.
+//   (2) CONFIG PERSA: LOCAL_FIX_URL/LOCAL_FIX_TOKEN vivevano solo nel
+//       pannello: assenti/persi = fixer spento IN SILENZIO (stessa storia di
+//       DADDY_BRIDGE in v2.5). FIX: URL e token DI DEFAULT nel codice
+//       (env assente = default; LOCAL_FIX_URL='' = spento; env = pannello).
+//   (3) SELF-HEALING: la memo 'canale H265' nasceva solo da probe bg o
+//       master; il probe scriveva 'non-H265' PRIMA di provarci e se poi
+//       falliva (param _p265 rifiutato, CDN giu') il canale restava bloccato
+//       'non-H265' per 30 MINUTI = fixer mai attivato. FIX: il probe non
+//       avvelena piu' la memo (retry anche senza _p265, dedup 8s, verdetto
+//       positivo pure per H264) e /seg con strict264+memo sconosciuta legge
+//       il pezzo UNA volta e decide da solo (H265 -> fixer, H264 -> memo).
+//       Re-sonda ogni 5' mentre si guarda (flip di backend vavoo).
+//   (4) PLAYER: l'indicatore HEVC dell'overlay ora e' CLICCABILE (forza
+//       H264 dal PC / torna a HEVC, ricordato in localStorage): test
+//       immediato della catena da qualunque browser, anche con GPU che
+//       decodifica HEVC da sola (Chrome 107+ non settava piu' strict264).
+//   (5) DIAGNOSTICA: /debug?fixer=1 fa un PING live al fixer (GET /health)
+//       e mostra config (pannello/default/spento) + verdetto H265/H264 per
+//       canale. Il local-fixer v2.1 (lato PC) ora LOGGA anche i 401 token
+//       sbagliato: 'non esce niente nei log' diventa impossibile.
+//   Tutto v2.5 (ponte daddy default, fail-fast catena, anti-ban NTV, cap
+//   fallback 26), v2.4-v2.0 INTATTI.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -108,7 +104,7 @@ export default { async fetch(req, env, ctx) {
         case '/adapt':      return R(adaptReport(u), 200, TXT());
         case '/diag':  return R(await diag(u), 200, TXT());
         case '/test':  return await testEp(u, env);
-        case '/debug': return R(debug(), 200, TXT());
+        case '/debug': return R(await debug(u,env), 200, TXT());
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
         case '/ip': {
@@ -275,7 +271,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.5';
+const VER = 'TVNOW-CF v2.6';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -762,6 +758,7 @@ const lagMemo=new Map();
 const LAG_BAD_S=25, LAG_TTL_MS=5*60*1000;   // v1.7: 25 (era 45): lag 'cattivo' = oltre il target delay 20-30s
 const h265Memo=new Map();
 const H265_TTL = 30*60*1000;
+const h265Probing=new Map();   // v2.6: sonde probeH265 in volo (dedup 8s)
 const segInflight=new Map();
 const servedSeq=new Map();
 function cleanupStaleState(force) {
@@ -1037,6 +1034,8 @@ function checkFreshOrThrow(key,upSeq,upTarget,prov,slug,lastSeg,stale) {
 // --- H265 ------------------------------------------------------------------
 const h265Bad = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<H265_TTL&&e.bad); };
 const noteH265 = (key,bad) => { if (key) h265Memo.set(key,{bad:!!bad,t:Date.now()}); };
+const h265Known = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<H265_TTL); };   // v2.6: verdetto fresco (vero o falso che sia)
+const h265MemoAge = key => { const e=h265Memo.get(key); return e?Date.now()-e.t:Infinity; };     // v2.6: eta' del verdetto (per la re-sonda)
 function tsParseVideoCodec(b) {
   try {
     const nPkts=Math.min(Math.floor(b.length/188),140);
@@ -1165,18 +1164,31 @@ async function probeH265(slug,prov,absUrl,ctx) {
   const key=slug+'|'+prov;
   const e=h265Memo.get(key);
   if (e&&Date.now()-e.t<H265_TTL) return;
-  noteH265(key,false);
+  // v2.6: NESSUN memo prematuro. Prima si scriveva noteH265(key,false) PRIMA
+  // di fare il probe: un probe fallito (param _p265 rifiutato dal CDN
+  // tokenizzato, CDN giu') lasciava il canale 'non-H265' per 30 MINUTI =
+  // fixer mai attivato, in silenzio. Ora il verdetto si scrive SOLO se il
+  // pezzo e' stato letto davvero; senza verdetto ci pensa il self-healing
+  // di /seg (memo sconosciuta -> controllo inline del primo pezzo).
+  const prAt=h265Probing.get(key);
+  if (prAt&&Date.now()-prAt<8000) return;   // v2.6: gia' in volo
+  h265Probing.set(key,Date.now());
   try {
     const ref=(ctx&&ctx.ref)||'https://thedaddy.li/';
     const h=getBrowserHeaders(ref,slug+'|'+prov);
     const o=ctx&&ctx.origin; if (o) h['Origin']=o;
     h['Range']='bytes=0-32767';
-    const r=await fetchT(absUrl+(absUrl.includes('?')?'&':'?')+'_p265=1',{headers:h},7000);
-    if (!r.ok) return;
+    // v2.6: prima la URL TALE QUALE (i CDN tokenizzati possono rifiutare
+    // query con parametri extra); se non risponde si riprova col
+    // cache-buster _p265=1.
+    let r=await fetchT(absUrl,{headers:h},7000);
+    if (!r.ok) r=await fetchT(absUrl+(absUrl.includes('?')?'&':'?')+'_p265=1',{headers:h},7000);
+    if (!r.ok) return;   // resta SCONOSCIUTO (niente veleno nella memo)
     const b=await readHead(r,131072);   // v2.0: solo i primi 128KB (il corpo intero brucia CPU)
     if (!b||b.length<188) return;
     const codec=tsParseVideoCodec(b);
     if (codec==='h265'||codec==='both') { noteH265(key,true); segStat.hevcBlock++; }
+    else if (codec==='h264') noteH265(key,false);   // v2.6: verdetto POSITIVO anche per H264
   } catch (e) {}
 }
 
@@ -2146,7 +2158,9 @@ function daddyBridgePool(env) { return bridgePool(env,'DADDY_BRIDGE','https://ch
 // per le playlist (pochi bytes, niente challenge) = sostenibile anche col
 // piano free di hostless. BONUS: i seg daddy ora passano dal percorso /seg
 // del worker = warm/LRU v2.2, retry, codec probe e fixer H264 v2.1 attivi.
-function daddySegsViaWorker(txt, origin, slug) {
+// v2.6: propaga anche strict264 (era IL bug: il flag si perdeva qui e il
+// fixer non partiva MAI sui canali daddy, che sono i piu' HEVC).
+function daddySegsViaWorker(txt, origin, slug, strict264) {
   try {
     if (!txt || txt.indexOf('seg=') < 0) return txt;
     const lines = String(txt).split(/\r?\n/);
@@ -2163,7 +2177,8 @@ function daddySegsViaWorker(txt, origin, slug) {
         daddyNoteCastHost(segU);   // future famiglie CDN daddy -> whitelist /seg
         lines[i] = (origin || '') + '/seg?u=' + encodeURIComponent(segU) +
                    '&ref=' + encodeURIComponent(rr) +
-                   '&ch=' + encodeURIComponent(slug || '') + '&p=daddy';
+                   '&ch=' + encodeURIComponent(slug || '') + '&p=daddy' +
+                   (strict264 ? '&strict264=1' : '');   // v2.6: IL FLAG ARRIVA AL /seg (era perso qui: fixer mai attivato sui daddy)
         n++;
       } catch (e) {}
     }
@@ -4340,7 +4355,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug));
+            return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264));
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
@@ -5044,10 +5059,30 @@ async function refreshSegUrl(ch, prov, target, ref) {
 const FIXER_MAX_IN=40*1024*1024;      // = MAX_INPUT del fixer
 let fixerDeadUntil=0;                 // fixer KO: niente tentativi fino a qui
 const fixerStat={sent:0,fixed:0,repair:0,fail:0};
+// v2.6: FIXER DI DEFAULT NEL CODICE (stessa cura di DADDY_BRIDGE in v2.5).
+// Le variabili del pannello sono gia' andate perse una volta (deploy GitHub
+// senza keep_vars) e quando mancano il fixer resta SPENTO senza dire niente
+// = 'il flusso H265 non passa dal PC, non esce nemmeno nei log'. Ora:
+//   LOCAL_FIX_URL assente  -> default qui sotto
+//   LOCAL_FIX_URL = ''     -> fixer SPENTO (pannello: stringa vuota)
+//   LOCAL_FIX_URL = url    -> usa quella del pannello
+//   LOCAL_FIX_TOKEN assente/vuoto -> default (= FIXER_TOKEN del .bat)
+// Se cambi password: cambiala QUI e nel avvia-fixer.bat insieme.
+const LOCAL_FIX_URL_DEF='https://fixer.miofixer.ccwu.cc';
+const LOCAL_FIX_TOKEN_DEF='Fixer-2026-7Kq9xLm2';
 function fixerCfg(env) {
-  const url=String((env&&env.LOCAL_FIX_URL)||'');
-  const tok=String((env&&env.LOCAL_FIX_TOKEN)||'');
-  return (url&&tok)?{url:url.replace(/\/+$/,''),tok}:null;
+  const hasU=!!(env&&Object.prototype.hasOwnProperty.call(env,'LOCAL_FIX_URL'));
+  const u=hasU?String(env.LOCAL_FIX_URL||''):'';
+  if (hasU&&u==='') return null;          // stringa vuota nel pannello = SPENTO
+  const url=u||LOCAL_FIX_URL_DEF;         // assente = default nel codice
+  const t=String((env&&env.LOCAL_FIX_TOKEN)||'');
+  return {url:String(url).replace(/\/+$/,''),tok:t||LOCAL_FIX_TOKEN_DEF};
+}
+function fixerCfgSource(env) {   // v2.6: per /debug (non mostra la password)
+  const hasU=!!(env&&Object.prototype.hasOwnProperty.call(env,'LOCAL_FIX_URL'));
+  if (hasU&&String(env.LOCAL_FIX_URL||'')==='') return 'SPENTO (LOCAL_FIX_URL vuota nel pannello)';
+  const url=String((hasU&&env.LOCAL_FIX_URL)||LOCAL_FIX_URL_DEF).replace(/\/+$/,'');
+  return url+' [url '+(hasU?'pannello':'default nel codice')+' | token '+((env&&env.LOCAL_FIX_TOKEN)?'pannello':'default nel codice')+']';
 }
 async function fixerFix(cfg,buf,mode) {
   try {
@@ -5114,7 +5149,11 @@ async function seg(u,req,env) { countReq('seg');
       }
     } catch (e) { log('seg s4u pre-biglietto fallito ' + ch + ': ' + (e && e.message)); }
   }
-  if (strict264 && ch && prov && !h265Bad(ch+'|'+prov)) {
+  // v2.6: sonda in bg quando il verdetto MANCA o e' VECCHIO (>5'): un
+  // backend vavoo puo' flippare su H265 a meta' stream e la memo ferma su
+  // 'H264' teneva il fixer spento fino a 30 minuti. Con verdetto fresco non
+  // si fa nulla (costo zero).
+  if (strict264 && ch && prov && (!h265Known(ch+'|'+prov) || h265MemoAge(ch+'|'+prov)>5*60*1000)) {
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
@@ -5269,20 +5308,31 @@ async function seg(u,req,env) { countReq('seg');
   // esplicito): il pezzo va al riparatore locale e torna H264. I pezzi H264
   // sani NON toccano il fixer (zero carico sul PC di casa); se il fixer non
   // risponde si serve l'originale (meglio H265 che buio) e si riprova dopo 60s.
+  // v2.6: SELF-HEALING. Con strict264 e memo SCONOSCIUTA (prima poteva nascere
+  // solo da probe/master: un probe fallito = canale 'non-H265' per 30 minuti
+  // = fixer mai attivato) si legge il corpo del pezzo UNA volta (poi il
+  // verdetto vale 30'): H265 -> fixer + memo; H264 -> memo negativa e i
+  // pezzi dopo scorrono senza toccare il fixer. Copre OGNI provider, ponte
+  // compreso (daddy: prima il flag strict264 non arrivava proprio al /seg).
   let outBuf = validatedBuf || (signed && signed.buf);
   const fixForced=u.searchParams.get('fix')==='1';
   const fc=fixerCfg(env);
-  if (fc && !range && r.ok && (fixForced||(strict264&&ch&&prov&&h265Bad(ch+'|'+prov)))
-      && Date.now()>fixerDeadUntil) {
+  const fk=ch+'|'+prov;
+  const memoKnown=(ch&&prov)&&h265Known(fk);
+  const wantFix=fixForced||(strict264&&ch&&prov&&(h265Bad(fk)||!memoKnown));
+  if (fc && !range && r.ok && wantFix && Date.now()>fixerDeadUntil) {
+    // self-check (memo sconosciuta): si bufferizza solo fino a 12MB; con memo
+    // H265 confermata restano i 40MB di sempre (MAX_INPUT del fixer)
+    const maxIn=h265Bad(fk)?FIXER_MAX_IN:SEGMEM_MAX_PIECE;
     let src=outBuf, readBody=false;
-    if (!src && parseInt(r.headers.get('content-length')||'0',10)<=FIXER_MAX_IN) {
+    if (!src && parseInt(r.headers.get('content-length')||'0',10)<=maxIn) {
       try { src=new Uint8Array(await r.arrayBuffer()); readBody=true; } catch (e) { src=null; }
     }
     if (src && !(src instanceof Uint8Array)) src=new Uint8Array(src);   // ArrayBuffer (validatedBuf) -> view
     if (src && src.length>=188 && src[0]===0x47) {
       const codec=tsParseVideoCodec(src.subarray(0,131072));
       if (fixForced||codec==='h265'||codec==='both') {
-        noteH265(ch+'|'+prov,true);
+        noteH265(fk,true);
         fixerStat.sent++;
         const fixed=await fixerFix(fc,src,'auto');
         if (fixed) {
@@ -5293,6 +5343,8 @@ async function seg(u,req,env) { countReq('seg');
         }
         fixerStat.fail++;
         fixerDeadUntil=Date.now()+60000;   // PC spento / tunnel giù: pausa 60s
+      } else if (codec==='h264') {
+        noteH265(fk,false);   // v2.6: verdetto H264: questo canale non tocca piu' il fixer (per 30')
       }
       outBuf=src;   // corpo gia' in mano: si serve l'originale (H265 meglio del buio)
     } else if (readBody) {
@@ -5538,7 +5590,11 @@ ur=document.getElementById('ur'),dc=document.getElementById('dc'),cx=document.ge
 var src='${P}/live?ch=${qs}';
 var hevcOk=false;
 try{hevcOk=!!((window.MediaSource&&MediaSource.isTypeSupported&&(MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"')||MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')))||(v.canPlayType&&(v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')||v.canPlayType('application/vnd.apple.mpegurl'))));}catch(e){}
-cx.textContent='HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');   // v2.0: ora DOPO il calcolo (prima stampava sempre 'non supportato')
+var h264forced=false;try{h264forced=localStorage.getItem('tvnow-h264')==='1';}catch(e){}
+if(h264forced)hevcOk=false;   // v2.6: scelta manuale (vince sul rilevamento)
+cx.style.cursor='pointer';cx.title='clicca per cambiare';
+cx.textContent=h264forced?'H264 FORZATO dal PC (clicca: torna HEVC)':'HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');   // v2.0: ora DOPO il calcolo (prima stampava sempre 'non supportato')
+cx.onclick=function(){try{localStorage.setItem('tvnow-h264',h264forced?'0':'1');}catch(e){}location.reload();};
 if(!hevcOk&&src.indexOf('strict264')<0){src+=(src.indexOf('?')>=0?'&':'?')+'strict264=1';}
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
@@ -6188,12 +6244,27 @@ async function diag(u) {
   if (c.daddy) await tryP('DADDY','daddy');
   L.push('/why?ch='+c.slug+' | /probe?ch='+c.slug);
   return L.join('\n'); }
-function debug() {
+async function debug(u,env) {
   const now=Date.now();
+  // v2.6: PING OPZIONALE del fixer (?fixer=1): una GET /health (tetto 6s)
+  // che dice subito se il PC e' raggiunto dal worker (tunnel su, porta aperta).
+  let fixerPing='';
+  if (u&&u.searchParams&&u.searchParams.get('fixer')==='1') {
+    const fcp=fixerCfg(env);
+    if (!fcp) fixerPing=' | ping: SPENTO (LOCAL_FIX_URL vuota nel pannello)';
+    else {
+      try {
+        const tp0=Date.now();
+        const rp=await fetchT(fcp.url+'/health',{},6000);
+        const bb=rp.ok?String(await rp.text()).replace(/\s+/g,' ').slice(0,110):'';
+        fixerPing=' | ping: HTTP '+rp.status+' in '+(Date.now()-tp0)+'ms '+(rp.ok?bb:'(PC spento / tunnel giu?)');
+      } catch (e) { fixerPing=' | ping: ERRORE '+String((e&&e.message)||e).slice(0,60); }
+    }
+  }
   const sf=[];
   for (const [k,arr] of segFails) { const l=arr.filter(t=>now-t<SEGFAIL_TTL); if (l.length) sf.push(k+'='+l.length); }
   const cds=[]; for (const [k,u] of cbCooldown) if (u>now) cds.push(k);
-  const h265=Array.from(h265Memo.entries()).filter(([,e])=>e.bad&&now-e.t<H265_TTL).map(([k])=>k);
+  const h265=Array.from(h265Memo.entries()).filter(([,e])=>now-e.t<H265_TTL).map(([k,e])=>k+'='+(e.bad?'H265':'H264')).slice(0,14);
   const fz=Array.from(freezeDetected.entries()).filter(([,t])=>now-t<FREEZE_TTL).map(([k])=>k);
   const est=[];
   for (const [k,a] of chAdapt) {
@@ -6212,7 +6283,7 @@ function debug() {
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
-    'FIXER H264 (v2.1): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':''),
+    'FIXER H264 (v2.6): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':'')+' | '+fixerCfgSource(env)+fixerPing,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
     'DELAY catena: [ finestra ] '+(est.sort().join(' | ')||'nessuna')+'   [ delay totale = lag fonte + sync player 2 segmenti, v. riga LAG ]',
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
@@ -6220,7 +6291,7 @@ function debug() {
     'DADDY v2.5: catena diretta '+(daddyChainDead()?'IN PAUSA '+Math.ceil((daddyChainDeadUntil-Date.now())/1000)+'s (embed 403, sonda bg 1/min)':'attiva')+(Date.now()<ntvApiPauseUntil?' | NTV api IN PAUSA switch-ban '+Math.ceil((ntvApiPauseUntil-Date.now())/1000)+'s':'')+' | fallback cap: daddy/vavoo/s4u=8 ntv='+FALLBACK_CAP_NTV,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'PONTI: '+(bridgeStateText()||'nessuno configurato/mai contattato'),
-    'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'H265 (memo canali, v2.6): '+(h265.join(', ')||'nessuna: guarda un canale con un player strict264')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
@@ -6313,6 +6384,21 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.6 (25/12/2026): FIX "IL FLUSSO H265 NON PASSA DAL PC, NON ESCE NEMMENO',
+'      NEI LOGS". Causa vera (codice v2.5 in produzione): i segmenti dei',
+'      canali DADDY (i piu\' HEVC) venivano rimappati dal ponte sugli URL /seg',
+'      del worker SENZA il flag strict264 -> il /seg non sapeva che il player',
+'      chiedeva H264 -> il riparatore locale non veniva MAI chiamato, zero',
+'      log, schermo nero sui device senza HEVC. Ora: (1) strict264 propagato',
+'      anche ai seg daddy; (2) LOCAL_FIX_URL/LOCAL_FIX_TOKEN DI DEFAULT nel',
+'      codice (pannello vuoto = spento, assente = default: la config non si',
+'      puo\' piu\' perdere); (3) SELF-HEALING: con strict264 e memo sconosciuta',
+'      il primo pezzo viene letto e il codec deciso sul posto (H265 -> fixer,',
+'      H264 -> memo), il probe non avvelena piu\' la memo e si ri-sonda ogni',
+'      5 minuti; (4) overlay player: la riga HEVC e\' CLICCABILE (forza H264',
+'      dal PC / torna a HEVC); (5) /debug?fixer=1: ping live al fixer +',
+'      config visibile + verdetto H265/H264 per canale. Il local-fixer v2.1',
+'      logga anche i 401 TOKEN ERRATO.','',
 'v2.5 (25/12/2026): FIX 90% CANALI DADDY/NTV MORTI. Causa vera trovata sul',
 '      deploy: la variabile DADDY_BRIDGE era ANDATA PERSA (i deploy GitHub',
 '      cancellavano le variabili prima di keep_vars=true) e i 19 canali',
