@@ -1,41 +1,40 @@
 // ============================================================================
-// TVNOW-CF v2.4 - 'NON SI VEDE NIENTE': FALLBACK RISTABILITO SENZA CASCATA (25/12/2026)
-//   Sintomo dopo la v2.3: buio quasi totale sul deploy reale. Verificato sul
-//   worker di produzione: la catena diretta DADDY dagli IP Cloudflare e' KO
-//   (403 degli edge CDN su ogni catena) e S4U da' seg 403 (gate PoW anti-
-//   datacenter): senza piu' fallback, i 19 canali ?p=daddy + i 2 s4u erano
-//   MORTI, e i canali vavoo con backend giu' (italia-1) idem = 'un disastro'.
-//   La v2.3 aveva capito male la richiesta: 'togli l'effetto a cascata TRA
-//   CANALI' non significa 'togli le alternative del canale'. La correzione:
-//   (1) FALLBACK RISTABILITO, MA SOLO SULLE ALTERNATIVE DEL CANALE STESSO
-//       (c.daddy/c.ntv/c.vv...): il provider fisso (c.prov / ?p=) resta IL
-//       PRIMARIO, si prova SEMPRE per primo e si RIPRENDE il canale da solo
-//       appena guarisce (memo 45s + sonda bg ogni 5s). Mai provider non
-//       mappati del canale, mai migrazione definitiva.
-//   (2) ANTI-CASCATA VERA (quella che intasava tutto nella v18): (a) CAP di
-//       8 canali per provider in fallback ATTIVO (90s): quando un provider
-//       muore in blocco, i primi 8 canali migrano, gli altri fanno 503
-//       PULITO invece di invadere e soffocare i canali veri di quel provider
-//       (switch-count NTV, cooldown ponti); (b) ordine alternative per
-//       SALUTE del provider (per-isolate): chi ha appena servito passa
-//       prima, chi ha 2+ KO di fila finisce in coda; (c) il primario non si
-//       mangia piu' tutto il budget: 12s riservati al fallback (v2.3: catena
-//       daddy appesa 28s = 503 senza manco provare ntv/vavoo).
-//   (3) DADDY: EDGE ROUND-ROBIN DENTRO LA CATENA. L'_econfig cambia a ogni
-//       fetch dell'iframe e certi edge CDN rifiutano SEMPRE (403, es.
-//       e8975o.7odxv0l067ka.net nel test 25/12). Al 403 della playlist si
-//       ri-chiede l'iframe (nuovo _econfig = edge NUOVO) fino a 3 draw per
-//       base, e gli edge che rifiutano finiscono in memo 10min (saltati
-//       subito). In piu' DADDY_CHAIN_MAX 6->12: con 6 la catena provava UNA
-//       sola base (regressione v2.3: la v2.2 con budget 8 ne provava due).
-//   (4) VAVOO NON-LIVE (>120s di ritardo) CON alternative: invalidata anche
-//       la cache finestra (prima il canale restava appiccicato al backend
-//       in ritardo per ore, es. rai-1 a 7273s): al poll dopo serve
-//       l'alternativa FRESCA; senza alternative resta l'ultima chance v1.7.
-//   (5) H265: ristabilito il fallback su alternative H264 del canale
-//       (v1.9); il fixer H264 (v2.1) resta per i canali SENZA alternative.
-//   Tutto il resto di v2.3 (single-flight, budget per catena, keepalive solo
-//   su serve da cache, token NTV in bg, self-heal, prewarm) resta INTATTO.
+// TVNOW-CF v2.5 - 90% CANALI DADDY/NTV MORTI: PONTE DADDY DI DEFAULT + FAIL-FAST CATENA DIRETTA (25/12/2026)
+//   DIAGNOSI SUL DEPLOY REALE (25/12, prove ripetute con curl + /why + /debug):
+//   (A) DADDY: la variabile DADDY_BRIDGE e' ANDATA PERSA (i deploy GitHub
+//       cancellavano le variabili del pannello prima di keep_vars=true): i 19
+//       canali ?p=daddy sono finiti sulla catena DIRETTA, il cui embed player 2
+//       (chaosdie.net) risponde 403 LENTO (5-8s) dagli IP Cloudflare = 16-24s
+//       sprecati PER OGNI POLL prima del fallback (misurato: /live 28,5s) = il
+//       player muore prima di vedere la playlist. Il ponte v7
+//       (channels-bridge.hostless.app, ?p=daddy) e' VIVO e serve la playlist
+//       in 1-2s (testato). FIX: DADDY_BRIDGE di DEFAULT nel codice (come gia'
+//       S4U_BRIDGE); env vuota ('') lo spegne, assente = default. I SEGMENTI
+//       del ponte (?seg=) vengono sfidati dalla challenge Cloudflare di
+//       hostless (403 + pagina challenge ai client non-browser, test 25/12):
+//       rimappati sul /seg del worker, che va DIRETTO all'edge CDN col
+//       Referer giusto (provato: 200 e TS valido da IP datacenter) = il ponte
+//       porta solo le playlist e i seg daddy guadagnano warm/LRU + fixer H264.
+//   (B) NTV: l'API banna per 'too many channel switches' per IP (ban
+//       auto-inflitto dai burst di token: verificato in test, 6 resolve
+//       paralleli = 2x502 + ban) e sotto burst risponde 502 'stream resolve
+//       failed'. FIX: pausa API 75s al primo ban + max 2 API contemporanee
+//       per isolate (coda FIFO) + in pausa si servono anche token appena
+//       scaduti (max 10') invece del 503 secco.
+//   (C) FALLBACK: cap 8 canali per provider lasciava 11 dei 19 canali daddy
+//       al 503 (il '90% non parte'). FIX: cap ntv 8->26 (ntv e' il fallback
+//       NATURALE dei canali daddy: stesso stream DLHD, id identici); per i
+//       canali daddy l'alternativa ntv passa SEMPRE prima; 15s di budget
+//       riservati alle alternative (era 12).
+//   (D) CATENA DIRETTA DADDY: quando resta l'ultima spiaggia (ponte in
+//       cooldown), ora fallisce in 0ms: memo per-isolate 'catena morta'
+//       (embed 403 = blocco IP, non caso sfortunato) con sonda bg 1/min che
+//       riapre appena l'embed torna a rispondere. E UNA sola catena per
+//       tentativo (era 2: il round-robin edge interno v2.4 copre gia' il caso
+//       'edge sfortunato', la seconda catena erano solo altri 16-24s sprecati).
+//   Tutto v2.4 (fallback alternative canale + anti-cascata + edge round-robin),
+//   v2.3 (single-flight, budget catena, token ntv bg), v2.2 (warm LRU, delay),
+//   v2.1 (fixer H265), v2.0 (blacklist per canale, budget, timeout) INTATTI.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -93,7 +92,7 @@ export default { async fetch(req, env, ctx) {
         case '/m3u': return R(m3uGen(u, P), 200, { 'content-type':'application/x-mpegurl; charset=utf-8', ...CORS() });
         case '/seg':   return await seg(u, req, env);
         case '/grep':  return await grepEp(u, env);
-        case '/player': return await player(u, P);
+        case '/player': return await player(u, P, env);
         case '/warm':  return await warm();
         case '/cron':  return R(await cronEp(u, env), 200, TXT());
         case '/rawu':  return await rawu(u, env);
@@ -276,7 +275,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.4';
+const VER = 'TVNOW-CF v2.5';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -300,6 +299,16 @@ const DADDY_EDGE_BAD_TTL = 10 * 60 * 1000;  // v2.4: un edge CDN che risponde 40
 const daddyEdgeBadMap = new Map();   // v2.4: host edge daddy che rifiutano sempre -> t
 function daddyEdgeBad(u) { try { const h = new URL(u).host.toLowerCase(); const t = daddyEdgeBadMap.get(h); return !!t && Date.now() - t < DADDY_EDGE_BAD_TTL; } catch (e) { return false; } }
 function daddyNoteEdgeBad(u) { try { const h = new URL(u).host.toLowerCase(); daddyEdgeBadMap.set(h, Date.now()); if (daddyEdgeBadMap.size > 40) daddyEdgeBadMap.delete(daddyEdgeBadMap.keys().next().value); } catch (e) {} }
+// v2.5: MEMO 'catena diretta daddy morta' (per-isolate). L'embed del player 2
+// rifiuta gli IP datacenter con 403 LENTO (5-8s): una catena completa morta
+// costa 16-24s PER OGNI POLL. Con la memo si salta tutto (0ms) finche' la
+// sonda bg (max 1/min) non ritrova l'embed raggiungibile. Il ponte DADDY
+// (v2.5, default) non passa da qui: questa memo vale solo per l'ultima
+// spiaggia (ponte in cooldown/spento).
+const DADDY_CHAIN_DEAD_TTL = 3 * 60 * 1000;
+let daddyChainDeadUntil = 0;
+let daddyChainProbeAt = 0;
+function daddyChainDead() { return Date.now() < daddyChainDeadUntil; }
 const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (con e senza porta)
 function daddyNoteCastHost(u) {
   try { const x=new URL(u); daddyCastHosts.add(x.host.toLowerCase()); daddyCastHosts.add(x.hostname.toLowerCase()); } catch (e) {}
@@ -1603,7 +1612,7 @@ function warmNext(n,reserve) {
   const p=Promise.all(jobs).catch(() => {});
   if (MODULE_CTX) { try { MODULE_CTX.waitUntil(p); } catch (e) {} }
   return p; }
-async function preWarmProv(p,c) {
+async function preWarmProv(p,c,env) {
   if (!subFree(6)) return;
   subSpend(4); try {
     if (p==='ntv'&&c.ntv) {
@@ -1636,6 +1645,33 @@ async function preWarmProv(p,c) {
       }
     }
     else if (p==='daddy'&&c.daddy) {
+      // v2.5: prewarm via PONTE (se configurato): playlist + warm DIRETTO dei
+      // 2 ultimi pezzi sull'edge CDN (i seg ?seg= del ponte sono sfidati dalla
+      // challenge CF di hostless: si estrae l'URL edge e si scalda quello, col
+      // Referer giusto). Senza ponte resta la catena diretta (memo v2.5).
+      const daddBridges=daddyBridgePool(env);
+      const bridgeTok=(env&&env.BRIDGE_TOKEN)?('&k='+encodeURIComponent(env.BRIDGE_TOKEN)):'';
+      let done=false;
+      for (const base of daddBridges) {
+        if (bridgeCooling(base)) continue;
+        try {
+          const txt=await bridgePlaylistSwr(base,'p=daddy&ch='+encodeURIComponent(c.daddy)+bridgeTok,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
+          bridgeNote(base,true);
+          const segs=String(txt).split(/\r?\n/).filter(l=>l&&!l.startsWith('#'));
+          for (const sl of segs.slice(-2)) {
+            try {
+              let abs=null, ref='https://chaosdie.net/';
+              if (sl.indexOf('seg=')>=0) {
+                try { const bu=new URL(sl); const su2=bu.searchParams.get('seg'); const r2=bu.searchParams.get('r'); if (su2&&/^https?:/i.test(su2)) { abs=su2; if (r2) ref=r2; } } catch (eB) {}
+              }
+              if (!abs&&/^https?:/i.test(sl)) abs=sl;
+              if (abs) { const wctx={ch:c.slug,prov:'daddy',ref,origin:''}; bg(()=>warmSeg(abs,wctx)); }
+            } catch (e) {}
+          }
+          done=true; break;
+        } catch (e) { if (!(e&&e.ponteAlive)) bridgeNote(base,false); else { done=true; break; } }
+      }
+      if (done) return;
       // v2.3: prewarm COMPLETO (resolve + playlist + warm 2 pezzi, v. ntv).
       const du=await daddyResolve(c.daddy,c.slug);
       if (du&&/\.m3u8/i.test(du)) {
@@ -1669,6 +1705,10 @@ async function ntvToken(id,slug) {
       bg(() => ntvTokenRefresh(id,slug).catch(()=>{}));
     return c;
   }
+  // v2.5: in pausa switch-ban si serve anche un token appena scaduto (max
+  // 10'): la playlist che non risponde si auto-ripara al giro dopo, ma il
+  // canale non muore in linea per un ban temporaneo dell'API.
+  if (Date.now()<ntvApiPauseUntil && c && c.exp-now>-600) return c;
   return ntvTokenRefresh(id,slug);
 }
 async function ntvTokenRefresh(id,slug) {
@@ -1686,8 +1726,31 @@ async function ntvTokenRefresh(id,slug) {
 // failed"). Prima si arrendeva al primo errore. v2.3: 2 tentativi (era 3:
 // il terzo portava il caso morto a ~33s contro il tetto del provider di 28s
 // = attesa inutile) con pausa 900ms e messaggio chiaro nel 503.
+// v2.5: BAN SWITCH NTV + GATE CONCORRENZA. L'API conta gli switch canale per
+// IP e banna ('too many channel switches', verificato 25/12: burst di 6
+// resolve paralleli = 2x502 + ban sull'IP) e sotto carico risponde 502
+// 'stream resolve failed'. (a) Al primo 'too many channel switches' (in body
+// o in errore) si mette l'API in pausa 75s per isolate: niente retry che
+// allungherebbero il ban, i token in cache continuano a servire; (b) max 2
+// API NTV contemporanee per isolate (le altre in coda FIFO): i burst di token
+// (player + prewarm + cron sovrapposti) erano autoinflitti.
+let ntvApiPauseUntil = 0;
+let ntvApiActive = 0; const ntvApiWaiters = [];
+function ntvApiRelease() { const w = ntvApiWaiters.shift(); if (w) w(); else ntvApiActive = Math.max(0, ntvApiActive - 1); }
+async function ntvApiSlot() { if (ntvApiActive < 2) { ntvApiActive++; return; } await new Promise(res => ntvApiWaiters.push(res)); }
+function ntvApiNoteBan(msg) {
+  if (/too many channel switch/i.test(String(msg || ''))) {
+    ntvApiPauseUntil = Date.now() + 75000;
+    log('NTV API switch-ban: pausa 75s (i token in cache continuano a servire)');
+    return true;
+  }
+  return false;
+}
 async function ntvApiCall(id,slug,now) {
+  if (Date.now() < ntvApiPauseUntil) throw new Error('ntv api in pausa switch-ban (' + Math.ceil((ntvApiPauseUntil - Date.now()) / 1000) + 's): token in cache se presenti');
+  await ntvApiSlot();
   let lastErr = null;
+  try {
   for (let a = 0; a < 2; a++) {
     if (a) await new Promise(r => setTimeout(r, 900));
     ntvStats.resolve++;
@@ -1698,14 +1761,24 @@ async function ntvApiCall(id,slug,now) {
     if (!r.ok) {
       const body = await r.text().catch(() => '');
       let msg = ''; try { msg = (JSON.parse(body)||{}).error || ''; } catch (e) {}
-      if (r.status===401 || r.status===403) { ntvStats.err++; throw new Error('ntv transient '+r.status); }
+      if (r.status===401 || r.status===403) {
+        if (ntvApiNoteBan(msg)) { ntvStats.err++; throw new Error('ntv api switch-ban (pausa 75s)'); }
+        ntvStats.err++; throw new Error('ntv transient '+r.status);
+      }
       lastErr = new Error('ntv api '+r.status+(msg?' ('+msg+')':''));
-      if (r.status===429 || r.status>=500) { ntvStats.err++; continue; }
+      if (r.status===429 || r.status>=500) {
+        if (ntvApiNoteBan(msg)) { ntvStats.err++; throw new Error('ntv api switch-ban (pausa 75s)'); }
+        ntvStats.err++; continue;
+      }
       ntvStats.err++; cbRecordFail(slug,'ntv'); throw lastErr;
     }
     const j=await r.json().catch(() => null);
     const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
-    if (!m3u8) { lastErr = new Error('ntv senza m3u8'); continue; }
+    if (!m3u8) {
+      // v2.5: 200 con error in body (forma reale del ban switch, test 25/12)
+      if (ntvApiNoteBan(j && j.error)) { ntvStats.err++; throw new Error('ntv api switch-ban (pausa 75s)'); }
+      lastErr = new Error('ntv senza m3u8'+(j&&j.error?' ('+j.error+')':'')); continue;
+    }
     let exp=+(String(m3u8).match(/[?&]e=(\d+)/)||[])[1]||(now+3600);
     if (exp-now < 120) exp = now + 120;
     const entry={m3u8,exp,ref:(j&&j.referer)||'https://tvnow247.today/'};
@@ -1715,6 +1788,7 @@ async function ntvApiCall(id,slug,now) {
   ntvStats.err++;
   if (lastErr) throw lastErr;
   throw new Error('ntv api errore');
+  } finally { ntvApiRelease(); }
 }
 async function ntvPlaylist(id,slug) {
   let tk=await ntvToken(id,slug);
@@ -1810,10 +1884,28 @@ function daddyCf() { return { cacheTtl: 0, cacheEverything: false }; }
 // Catena: watch.php -> data-url cast/stream-ID.php -> iframe embed
 // (reportswop.net) -> window._econfig -> stream_url. I segmenti vogliono il
 // Referer dell'embed (es. https://reportswop.net/).
-async function daddyCastResolve(id, slug, fb) {
+async function daddyCastResolve(id, slug, fb, probe) {
   const sk2 = (slug || id || '') + '|daddy';
   const cf = daddyCf();
   const t0 = Date.now();
+  // v2.5: catena diretta memoizzata morta (embed 403 = blocco IP, 25/12):
+  // salto tutto (0ms) e lascio a una sonda bg (1/min) il compito di riaprire.
+  if (!probe && daddyChainDead()) {
+    const pnow = Date.now();
+    if (pnow - daddyChainProbeAt > 60000) {
+      daddyChainProbeAt = pnow;
+      try {
+        bg(async () => {
+          try {
+            const r = await daddyCastResolve(id, slug, { n: 0 }, true);
+            if (r) { daddyChainDeadUntil = 0; log('daddy: sonda bg OK, catena diretta riaperta'); }
+          } catch (e) {}
+        });
+      } catch (e2) {}
+    }
+    return null;
+  }
+  let embed403 = 0;
   for (const base of DADDY_WATCH_BASES) {
     try {
       if (fb.n >= DADDY_CHAIN_MAX - 3) break;
@@ -1835,7 +1927,7 @@ async function daddyCastResolve(id, slug, fb) {
       if (!/^https?:/i.test(iu)) { log('daddy cast: nessun iframe player 2'); continue; }
       if (fb.n >= DADDY_CHAIN_MAX - 1) break;
       const fr = await fetchD(iu, { headers: getNavHeaders(cr.url || castUrl, sk2), cf }, 8000, fb);
-      if (!fr.ok) { log('daddy cast embed HTTP ' + fr.status + ' su ' + dlhdOriginOf(iu)); continue; }
+      if (!fr.ok) { if (fr.status === 403) embed403++; log('daddy cast embed HTTP ' + fr.status + ' su ' + dlhdOriginOf(iu)); continue; }
       const fh = await fr.text();
       const em = fh.match(/window\._econfig\s*=\s*["']([^"']+)["']/);
       if (!em) { log('daddy cast: _econfig assente su ' + dlhdOriginOf(iu)); continue; }
@@ -1878,9 +1970,17 @@ async function daddyCastResolve(id, slug, fb) {
         break;   // 5xx/timeout: non e' l'edge, cambia BASE
       }
       if (!winUrl) continue;
+      daddyChainDeadUntil = 0;   // v2.5: la catena FUNZIONA: memo pulita
       log('daddy cast ' + id + ' OK (player 2, ' + refOrigin + ')');
       return { url: winUrl, ref, origin: refOrigin, idx: 1, ms: Date.now() - t0 };
     } catch (e) { log('daddy cast err: ' + (e && e.message)); }
+  }
+  // v2.5: fallita con embed 403 = blocco IP verso il player 2 (deterministico,
+  // non sfortuna): memo 3' + sonda bg. Gli altri KO restano gestiti dalla memo
+  // fonte-morta per canale (45s, verdetto 'playlist KO dopo').
+  if (embed403 > 0) {
+    daddyChainDeadUntil = Date.now() + DADDY_CHAIN_DEAD_TTL;
+    log('daddy: embed 403 x' + embed403 + ' -> catena diretta in pausa ' + (DADDY_CHAIN_DEAD_TTL / 1000) + 's (sonda bg ogni 60s)');
   }
   return null;
 }
@@ -2027,7 +2127,50 @@ function bridgePool(env,key,def) {
   return s.split(',').map(x=>x.trim()).filter(Boolean);
 }
 function s4uBridgePool(env) { return bridgePool(env,'S4U_BRIDGE',S4U_BRIDGE); }
-function daddyBridgePool(env) { return bridgePool(env,'DADDY_BRIDGE',''); }
+// v2.5: PONTE DADDY DI DEFAULT. La catena diretta e' morta dagli IP Cloudflare
+// (embed player 2 = 403 lento, verificato sul deploy 25/12: 3 basi KO, 16-24s
+// a catena) e la variabile DADDY_BRIDGE del pannello e' andata persa dai
+// deploy GitHub (prima di keep_vars=true). Il ponte v7
+// (channels-bridge.hostless.app) serve ?p=daddy&ch=<id> in 1-2s; i segmenti
+// vengono rimappati sul /seg del worker che va diretto all'edge CDN (v.
+// daddySegsViaWorker qui sotto). env DADDY_BRIDGE: assente = questo default;
+// vuota ('') = spento
+function daddyBridgePool(env) { return bridgePool(env,'DADDY_BRIDGE','https://channels-bridge.hostless.app/'); }
+// v2.5: SEG DADDY DIRETTI ATTRAVERSO IL WORKER. Il proxy Cloudflare davanti a
+// hostless sfida con challenge JS i client non-browser sugli URL ?seg= (test
+// 25/12: 403 + pagina challenge) = il player NON riuscirebbe a scaricare i
+// pezzi dal ponte. Si rimappano i seg del ponte (?p=daddy&seg=<edge>&r=<ref>)
+// sul /seg del worker, che va DIRETTO all'edge CDN col Referer giusto (provato
+// 25/12: 200 e TS valido anche da IP datacenter; i pezzi non hanno token
+// IP-affini, e' la PLAYLIST che l'edge protegge per IP). Il ponte resta solo
+// per le playlist (pochi bytes, niente challenge) = sostenibile anche col
+// piano free di hostless. BONUS: i seg daddy ora passano dal percorso /seg
+// del worker = warm/LRU v2.2, retry, codec probe e fixer H264 v2.1 attivi.
+function daddySegsViaWorker(txt, origin, slug) {
+  try {
+    if (!txt || txt.indexOf('seg=') < 0) return txt;
+    const lines = String(txt).split(/\r?\n/);
+    let n = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (!/^https?:\/\//i.test(l) || l.indexOf('seg=') < 0) continue;
+      try {
+        const bu = new URL(l);
+        if (bu.searchParams.get('p') !== 'daddy') continue;
+        const segU = bu.searchParams.get('seg');
+        const rr = bu.searchParams.get('r') || 'https://chaosdie.net/';
+        if (!segU || !/^https?:/i.test(segU)) continue;
+        daddyNoteCastHost(segU);   // future famiglie CDN daddy -> whitelist /seg
+        lines[i] = (origin || '') + '/seg?u=' + encodeURIComponent(segU) +
+                   '&ref=' + encodeURIComponent(rr) +
+                   '&ch=' + encodeURIComponent(slug || '') + '&p=daddy';
+        n++;
+      } catch (e) {}
+    }
+    if (n) log('daddy: ' + n + ' seg rimappati dal ponte al /seg worker (diretti all\'edge CDN)');
+    return lines.join('\n');
+  } catch (e) { return txt; }
+}
 function ntvBridgePool(env) { return bridgePool(env,'NTV_BRIDGE',''); }  // v14.22: NTV via ponte a IP fisso
 // v14.21: STATO PONTI. Dopo BRIDGE_KO_MAX KO consecutivi il ponte entra in
 // pausa BRIDGE_COOLDOWN_MS: /live lo salta (errore rapido invece di 25s di
@@ -3479,6 +3622,11 @@ function provNote(prov, ok) {
 // pulito finche' non si libera un posto (o il primario guarisce, sonda 5s).
 const fallbackActive = new Map();   // slug|provAlternativo -> t ultimo serve
 const FALLBACK_CAP = 8;
+// v2.5: ntv ha cap piu' alto: e' il fallback NATURALE dei canali daddy
+// (stesso stream DLHD, id identici). Con cap 8, 11 dei 19 canali ?p=daddy
+// restavano al 503 col provider morto = 'il 90% dei canali non parte'.
+const FALLBACK_CAP_NTV = 26;
+const fbCapOf = p => (p === 'ntv' ? FALLBACK_CAP_NTV : FALLBACK_CAP);
 function fbCount(prov) {
   const now = Date.now(); let n = 0;
   for (const [k, t] of fallbackActive) if (k.endsWith('|' + prov) && now - t < 90000) n++;
@@ -4192,7 +4340,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return bridgeServe(ckOf('daddy'),txt);
+            return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug));
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
@@ -4224,7 +4372,11 @@ async function live(u,P,env,legacy) {
       // al KO della playlist si riapre la catena UNA volta (edge nuovo, budget
       // catena nuovo): recupero in ~3-6s senza passare dal 503. Solo sul serve
       // del player (i tick del pump/warm restano a 1 tentativo: leggeri).
-      const daddyMaxAtt=(ctxIn&&(ctxIn.refresh||ctxIn.quick||ctxIn.warm))?1:2;
+      // v2.5: UNA sola catena per tentativo (era 2 sul serve). Il round-robin
+      // edge interno (v2.4: 3 draw per base) copre gia' il caso 'edge
+      // sfortunato'; la seconda catena erano solo altri 16-24s sprecati con
+      // l'embed 403 da IP Cloudflare.
+      const daddyMaxAtt=1;
       let du=null, dr=null, txt=null;
       for (let datt=0; datt<daddyMaxAtt && !txt; datt++) {
         du=await daddyResolve(c.daddy,c.slug);
@@ -4457,13 +4609,17 @@ async function live(u,P,env,legacy) {
     // prima; chi ha 2+ KO di fila senza successi recenti finisce in coda
     // (resta provabile: e' solo ordine, mai esclusione).
     const score=p=>{ const h=provHealth.get(p); if (!h) return 1; if (h.streak>=2 && Date.now()-h.ko<45000 && (!h.ok||h.ko>h.ok)) return 0; return h.ok?2:1; };
-    return alts.sort((a,b)=>score(b)-score(a));
+    alts.sort((a,b)=>score(b)-score(a));
+    // v2.5: per un canale DADDY l'alternativa naturale e' NTV (stesso stream,
+    // id identici): passa SEMPRE per prima, le altre restano in ordine di salute.
+    if (tryList[0]==='daddy') { const ix=alts.indexOf('ntv'); if (ix>0) alts.splice(0,0,alts.splice(ix,1)[0]); }
+    return alts;
   };
   const tryList=[chosen];
   const extendTryList=()=>{
     for (const ap of orderedAlts()) {
       if (tryList.includes(ap)) continue;
-      if (fbCount(ap)>=FALLBACK_CAP) { log('fallback '+ap+' pieno (cap '+FALLBACK_CAP+'): '+c.slug+' resta sul suo provider'); continue; }
+      if (fbCount(ap)>=fbCapOf(ap)) { log('fallback '+ap+' pieno (cap '+fbCapOf(ap)+'): '+c.slug+' resta sul suo provider'); continue; }
       tryList.push(ap);
     }
   };
@@ -4509,7 +4665,10 @@ async function live(u,P,env,legacy) {
     // alternative: 12s restano per il fallback (v2.3: catena daddy appesa
     // per 28s = 503 senza manco arrivare a provare ntv/vavoo).
     let effTimeout=Math.min(provTimeout,remaining);
-    if (ti===0 && tryList.length===1 && altListOf().length) effTimeout=Math.min(effTimeout,Math.max(12000,remaining-12000));
+    // v2.5: 15s riservati alle alternative (era 12): con il primario lento il
+    // fallback partiva stretto e moriva col timeout in mano. s4u escluso: la
+    // sua catena gate+watch e' lunga per costruzione (65s di budget suo).
+    if (ti===0 && tryList.length===1 && altListOf().length && prov!=='s4u') effTimeout=Math.min(effTimeout,Math.max(9000,remaining-15000));
     try {
       const res=await withTimeout(provs[prov]({}),effTimeout,prov+' timeout');
       if (res) {
@@ -5322,7 +5481,7 @@ async function codecScan(u) {
   if (start+per<CHANNELS.length) L.push('>>> /codec?all=1&page='+(page+1));
   return L.join('\n');
 }
-async function player(u,P) {
+async function player(u,P,env) {
   const ch=u.searchParams.get('ch')||'sky-sport-f1';
   const c=findCh(ch);
   if (!c) return R('Canale non trovato: '+ch,404,TXT());
@@ -5334,7 +5493,7 @@ async function player(u,P) {
   // vavoo (s4u non si tocca: rate limit del gate PoW).
   try {
     const pp=String(c.prov||'').toLowerCase();
-    if (pp==='ntv'||pp==='daddy'||pp==='vavoo') bg(() => preWarmProv(pp, c));
+    if (pp==='ntv'||pp==='daddy'||pp==='vavoo') bg(() => preWarmProv(pp, c, env));
   } catch (e) {}
   const wide=u.searchParams.get('w')==='1';
   const strict264=u.searchParams.get("strict264")==="1";
@@ -6058,6 +6217,7 @@ function debug() {
     'DELAY catena: [ finestra ] '+(est.sort().join(' | ')||'nessuna')+'   [ delay totale = lag fonte + sync player 2 segmenti, v. riga LAG ]',
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
     'Cache: NTV='+tokenCache.size+' Daddy='+daddyCache.size+' ['+(dch.slice(0,8).join(',')||'-')+'] VavooURL='+vavooURLCache.size+' plCache='+plCache.size+'/'+MAX_PLCACHE,
+    'DADDY v2.5: catena diretta '+(daddyChainDead()?'IN PAUSA '+Math.ceil((daddyChainDeadUntil-Date.now())/1000)+'s (embed 403, sonda bg 1/min)':'attiva')+(Date.now()<ntvApiPauseUntil?' | NTV api IN PAUSA switch-ban '+Math.ceil((ntvApiPauseUntil-Date.now())/1000)+'s':'')+' | fallback cap: daddy/vavoo/s4u=8 ntv='+FALLBACK_CAP_NTV,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'PONTI: '+(bridgeStateText()||'nessuno configurato/mai contattato'),
     'H265: '+(h265.join(', ')||'nessuno')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
@@ -6153,6 +6313,23 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.5 (25/12/2026): FIX 90% CANALI DADDY/NTV MORTI. Causa vera trovata sul',
+'      deploy: la variabile DADDY_BRIDGE era ANDATA PERSA (i deploy GitHub',
+'      cancellavano le variabili prima di keep_vars=true) e i 19 canali',
+'      ?p=daddy restavano sulla catena diretta, il cui embed player 2 risponde',
+'      403 LENTO dagli IP Cloudflare (16-24s sprecati per OGNI poll: /live',
+'      misurato a 28,5s = il player rinuncia). Ora: (1) PONTE DADDY di default',
+'      nel codice (channels-bridge.hostless.app v7, vivo e testato: playlist',
+'      in 1-2s; DADDY_BRIDGE vuota nel pannello = spento); i SEGMENTI del',
+'      ponte (?seg=) sono sfidati dalla challenge Cloudflare di hostless:',
+'      rimappati sul /seg del worker -> DIRETTI all\'edge CDN col Referer',
+'      giusto (il ponte resta solo per le playlist); (2) catena diretta',
+'      daddy con MEMO fail-fast (embed 403 = 0ms, sonda bg la riapre) e UNA',
+'      sola catena per tentativo (era 2); (3) NTV: pausa 75s al ban',
+'      \'too many channel switches\' + max 2 API parallele + token scaduti',
+'      serviti in pausa; (4) cap fallback ntv 8->26 (ntv = stesso stream dei',
+'      canali daddy, id identici) e ntv sempre prima alternativa dei canali',
+'      daddy; (5) 15s di budget riservati alle alternative.',
 'v2.4 (25/12/2026): FIX "NON SI VEDE NIENTE" (v2.3 aveva rimosso TROPPO).',
 '      Sul deploy reale la catena diretta DADDY dagli IP Cloudflare e\' KO',
 '      (403 edge) e S4U da seg 403: senza fallback, 19 canali daddy + 2 s4u',
