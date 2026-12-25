@@ -1,36 +1,44 @@
 // ============================================================================
-// TVNOW-CF v2.6 - FIXER H265->H264: IL FLUSSO NON PASSAVA MAI DAL PC (25/12/2026)
-//   Sintomo: 'il flusso H265 non passa proprio dal pc in locale, non esce
-//   nemmeno nei logs'. Diagnosi sul codice in produzione (v2.5):
-//   (1) BUG PRINCIPALE: i 19 canali DADDY (quelli HEVC: sky sport, dazn,
-//       cinema...) prendono la playlist dal ponte e daddySegsViaWorker()
-//       rimappa i segmenti sugli URL /seg del worker SENZA '&strict264=1'.
-//       Il player senza HEVC chiede H264, la playlist daddy PERDE il flag,
-//       /seg non sa che deve convertire: il fixer non viene MAI chiamato,
-//       zero log ovunque, schermo nero sui device senza HEVC. FIX: il flag
-//       strict264 viene propagato anche ai seg rimappati del ponte daddy.
-//   (2) CONFIG PERSA: LOCAL_FIX_URL/LOCAL_FIX_TOKEN vivevano solo nel
-//       pannello: assenti/persi = fixer spento IN SILENZIO (stessa storia di
-//       DADDY_BRIDGE in v2.5). FIX: URL e token DI DEFAULT nel codice
-//       (env assente = default; LOCAL_FIX_URL='' = spento; env = pannello).
-//   (3) SELF-HEALING: la memo 'canale H265' nasceva solo da probe bg o
-//       master; il probe scriveva 'non-H265' PRIMA di provarci e se poi
-//       falliva (param _p265 rifiutato, CDN giu') il canale restava bloccato
-//       'non-H265' per 30 MINUTI = fixer mai attivato. FIX: il probe non
-//       avvelena piu' la memo (retry anche senza _p265, dedup 8s, verdetto
-//       positivo pure per H264) e /seg con strict264+memo sconosciuta legge
-//       il pezzo UNA volta e decide da solo (H265 -> fixer, H264 -> memo).
-//       Re-sonda ogni 5' mentre si guarda (flip di backend vavoo).
-//   (4) PLAYER: l'indicatore HEVC dell'overlay ora e' CLICCABILE (forza
-//       H264 dal PC / torna a HEVC, ricordato in localStorage): test
-//       immediato della catena da qualunque browser, anche con GPU che
-//       decodifica HEVC da sola (Chrome 107+ non settava piu' strict264).
-//   (5) DIAGNOSTICA: /debug?fixer=1 fa un PING live al fixer (GET /health)
-//       e mostra config (pannello/default/spento) + verdetto H265/H264 per
-//       canale. Il local-fixer v2.1 (lato PC) ora LOGGA anche i 401 token
-//       sbagliato: 'non esce niente nei log' diventa impossibile.
-//   Tutto v2.5 (ponte daddy default, fail-fast catena, anti-ban NTV, cap
-//   fallback 26), v2.4-v2.0 INTATTI.
+// TVNOW-CF v2.7 - FLUSSI H265/CORROTTI: CONVERGENZA OBBLIGATORIA SUL PC + PONTE SISTEMATO (26/12/2026)
+//   Sintomo: 'i flussi H265 o corrotti non passano proprio dal pc in locale,
+//   non esce nemmeno nei logs. Il problema e' il ponte dei provider'.
+//   Diagnosi sul codice v2.6: avevi RAGIONE, il buco era nel ponte.
+//   (1) NTV VIA PONTE = BYPASS TOTALE: la playlist del ponte ha i segmenti
+//       DIRETTI su chunk.tvnow247.today -> il player li scarica da solo, il
+//       worker non li vede MAI = fixer/cache/retry/rinnovo token impossibili.
+//       FIX: ntvSegsViaWorker() rimappa i seg ntv sugli URL /seg del worker
+//       (come daddy dalla v2.5): ora anche ntv passa da warm/LRU, retry con
+//       rinnovo token (refreshSegUrl), codec probe e FIXER.
+//   (2) CONVERGENZA DI DEFAULT (la richiesta): il fixer scattava SOLO con
+//       strict264=1 (player senza HEVC) o fix=1. VLC, app TV e browser con
+//       HEVC non mandano strict264 -> H265 servito tale e quale = schermo
+//       nero, zero chiamate al PC. ORA: memo H265 nota (probe/master/guardia)
+//       -> il pezzo VA AL PC per OGNI player; memo sconosciuta -> self-check
+//       del primo pezzo (si legge una volta, verdetto 30'); sonda probeH265
+//       in bg per TUTTI (era solo strict264). Opt-out: &hevc=1 = HEVC nativo
+//       senza toccare il PC (il player web lo mette da solo quando il browser
+//       decodifica HEVC). La RIPARAZIONE dei corrotti resta per tutti.
+//   (3) FIXER ANTI-CASCATA: fixerDeadUntil era GLOBALE: un solo pezzo 413
+//       (troppo grande) / 422 (senza video) o un timeout spegneva il fixer a
+//       TUTTI i canali per 60s. ORA: pausa PER CANALE|PROVIDER (45s) e SOLO
+//       per errori di rete/5xx (PC spento, tunnel giu'); 413/422 = pezzo non
+//       trattabile, NESSUNA pausa. fixerFix distingue gli esiti.
+//   (4) ISTANZA TEMPORANEA PER CANALE: ogni canale aperto ha la SUA sessione
+//       di riproduzione (id stabile canale|provider|flags, propagato in tutti
+//       gli URL /seg come &s=): nasce al primo /live, muore 90s dopo l'ultimo
+//       pezzo servito. Il cron keepalive NON tocca i provider con una sessione
+//       attiva (switch-ban NTV per IP e cooldown ponti non si accendono
+//       mentre guardi) = zero effetti tra canali/provider. /debug mostra le
+//       istanze attive (canale, provider, pezzi serviti, convertiti dal PC).
+//   (5) CORROTTI: repair con lettura del corpo anche sui pezzi grandi (fino
+//       a 40MB = MAX_INPUT del fixer, prima solo <=2MB gia' in memoria) e
+//       senza avvelenare la pausa fixer sui pezzi senza video.
+//   Tutto v2.6 (flag strict264 al ponte daddy, default LOCAL_FIX_URL nel
+//   codice, self-healing probe, indicatore HEVC cliccabile, /debug?fixer=1),
+//   v2.5, v2.4-v2.0 INTATTI.
+//   COMPAGNO: ponte-s4u-node-v8.mjs (stessa cura: LOCAL_FIX_URL/TOKEN di
+//   default nel codice del PONTE -> anche i seg s4u, serviti dal ponte,
+//   convergono sul PC senza configurazione).
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -271,7 +279,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.6';
+const VER = 'TVNOW-CF v2.7';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -795,6 +803,8 @@ function cleanupStaleState(force) {
   for (const [k,t] of noBustHosts) if (now-t>NO_BUST_TTL) noBustHosts.delete(k);
   for (const [k,e] of lagMemo) if (now-e.t>2*LAG_TTL_MS) lagMemo.delete(k);
   for (const [k,e] of h265Memo) if (now-e.t>2*H265_TTL) h265Memo.delete(k);
+  for (const [k,s] of playSessions) if (now-s.t>SESS_IDLE_MS) playSessions.delete(k);   // v2.7: istanze temporanee chiuse
+  for (const [k,t] of fixerDeadMap) if (now>t) fixerDeadMap.delete(k);                  // v2.7: pause fixer per canale scadute
   for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);  // v10.44: 8s  // v10.42: 10s
   for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
   for (const [k,t] of freezeDetected) if (now-t>FREEZE_TTL) freezeDetected.delete(k);
@@ -1036,6 +1046,46 @@ const h265Bad = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<
 const noteH265 = (key,bad) => { if (key) h265Memo.set(key,{bad:!!bad,t:Date.now()}); };
 const h265Known = key => { const e=h265Memo.get(key); return !!(e&&Date.now()-e.t<H265_TTL); };   // v2.6: verdetto fresco (vero o falso che sia)
 const h265MemoAge = key => { const e=h265Memo.get(key); return e?Date.now()-e.t:Infinity; };     // v2.6: eta' del verdetto (per la re-sonda)
+
+// --- v2.7: ISTANZA TEMPORANEA PER CANALE (sessione di riproduzione) ---------
+//   Ogni canale aperto ha la SUA istanza: id STABILE (hash di
+//   canale|provider|flags) generato da /live e propagato a TUTTI gli URL /seg
+//   (&s=). L'istanza traccia cio' che serve per l'isolamento: quando e' stata
+//   aperta, l'ultimo pezzo servito, quanti pezzi/convertiti dal PC. Muore da
+//   sola 90s dopo l'ultimo pezzo (cleanupStaleState): chiuso il canale,
+//   l'istanza sparisce e non trascina niente con se'. Il cron keepalive NON
+//   tocca i provider con un'istanza attiva (anti-cascata: niente switch-ban
+//   NTV per IP o cooldown ponti innescati dal background mentre guardi).
+const playSessions = new Map();   // sess -> {slug,prov,t,t0,segs,fixed,strict}
+const SESS_IDLE_MS = 90*1000;     // niente pezzi per 90s = canale chiuso
+function sessIdOf(winKey) { try { return 'k'+strHash(winKey).toString(36); } catch (e) { return ''; } }
+function sessNote(id,slug,prov,strict) {
+  if (!id||!slug||!prov) return;
+  const e=playSessions.get(id);
+  if (e) { e.t=Date.now(); return; }
+  playSessions.set(id,{slug,prov,t:Date.now(),t0:Date.now(),segs:0,fixed:0,strict:!!strict});
+}
+function sessTouchSeg(id) {
+  const e=playSessions.get(id);
+  if (e) { e.t=Date.now(); e.segs++; return e; }
+  return null;
+}
+function sessFixed(id) { const e=playSessions.get(id); if (e) e.fixed++; }
+// provider con almeno un'istanza attiva (per il cron e per /debug)
+function sessActiveProvs() {
+  const now=Date.now(), out=new Set();
+  for (const [,s] of playSessions) if (now-s.t<SESS_IDLE_MS) out.add(s.prov);
+  return out;
+}
+function sessReport() {
+  const now=Date.now(), out=[];
+  for (const [id,s] of playSessions) {
+    if (now-s.t>=SESS_IDLE_MS) continue;
+    out.push(s.slug+'/'+s.prov+(s.strict?' [strict264]':'')+' aperta '+Math.round((now-s.t0)/1000)+'s fa, '+
+      s.segs+' pezzi'+(s.fixed?(' ('+s.fixed+' dal PC)'):'')+', ultimo '+Math.round((now-s.t)/1000)+'s fa');
+  }
+  return out.length?out:['nessuna: apri un canale per creare la sua istanza'];
+}
 function tsParseVideoCodec(b) {
   try {
     const nPkts=Math.min(Math.floor(b.length/188),140);
@@ -2160,7 +2210,7 @@ function daddyBridgePool(env) { return bridgePool(env,'DADDY_BRIDGE','https://ch
 // del worker = warm/LRU v2.2, retry, codec probe e fixer H264 v2.1 attivi.
 // v2.6: propaga anche strict264 (era IL bug: il flag si perdeva qui e il
 // fixer non partiva MAI sui canali daddy, che sono i piu' HEVC).
-function daddySegsViaWorker(txt, origin, slug, strict264) {
+function daddySegsViaWorker(txt, origin, slug, strict264, sess) {
   try {
     if (!txt || txt.indexOf('seg=') < 0) return txt;
     const lines = String(txt).split(/\r?\n/);
@@ -2178,7 +2228,8 @@ function daddySegsViaWorker(txt, origin, slug, strict264) {
         lines[i] = (origin || '') + '/seg?u=' + encodeURIComponent(segU) +
                    '&ref=' + encodeURIComponent(rr) +
                    '&ch=' + encodeURIComponent(slug || '') + '&p=daddy' +
-                   (strict264 ? '&strict264=1' : '');   // v2.6: IL FLAG ARRIVA AL /seg (era perso qui: fixer mai attivato sui daddy)
+                   (strict264 ? '&strict264=1' : '') +   // v2.6: IL FLAG ARRIVA AL /seg (era perso qui: fixer mai attivato sui daddy)
+                   (sess ? '&s=' + encodeURIComponent(sess) : '');   // v2.7: istanza temporanea del canale
         n++;
       } catch (e) {}
     }
@@ -2187,6 +2238,43 @@ function daddySegsViaWorker(txt, origin, slug, strict264) {
   } catch (e) { return txt; }
 }
 function ntvBridgePool(env) { return bridgePool(env,'NTV_BRIDGE',''); }  // v14.22: NTV via ponte a IP fisso
+// v2.7: SEG NTV DIRETTI ATTRAVERSO IL WORKER. Il ponte serve la playlist ntv
+// con i segmenti GIA' DIRETTI su chunk.tvnow247.today (il token nell'URL li
+// autorizza): il player li scaricava da SOLO, il worker non li vedeva MAI =
+// niente fixer (il flusso H265 non passava dal PC), niente warm/LRU, niente
+// retry con rinnovo token. Come daddy dalla v2.5: si rimappano i seg CDN
+// sugli URL /seg del worker, che li serve col Referer di ntv (e al 401/404
+// rinnova il token in linea con refreshSegUrl). Il ponte resta SOLO per le
+// playlist (pochi bytes) = zero switch-count in piu' per l'IP del ponte.
+// BONUS: i seg ntv ora passano dal percorso /seg = warm/LRU v2.2, retry,
+// codec probe e CONVERGENZA FIXER v2.7 (H265/corrotti -> PC di casa).
+function ntvSegsViaWorker(txt, origin, slug, strict264, sess) {
+  try {
+    if (!txt || txt.indexOf('#EXTM3U') < 0) return txt;
+    const lines = String(txt).split(/\r?\n/);
+    let n = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (!/^https?:\/\//i.test(l)) continue;
+      try {
+        const bu = new URL(l);
+        const host = bu.hostname.toLowerCase();
+        // solo i seg dei CDN ntv (tvnow247.today / cfbu247.sbs): il token è
+        // nell'URL, niente IP affini (v14.22). Le playlist annesse restano.
+        if (!/(^|\.)tvnow247\.today$/.test(host) && !/(^|\.)cfbu247\.sbs$/.test(host)) continue;
+        if (/\.m3u8(\?|$)/i.test(bu.pathname + bu.search)) continue;
+        lines[i] = (origin || '') + '/seg?u=' + encodeURIComponent(l) +
+                   '&ref=' + encodeURIComponent('https://tvnow247.today/') +
+                   '&ch=' + encodeURIComponent(slug || '') + '&p=ntv' +
+                   (strict264 ? '&strict264=1' : '') +
+                   (sess ? '&s=' + encodeURIComponent(sess) : '');
+        n++;
+      } catch (e) {}
+    }
+    if (n) log('ntv: ' + n + ' seg rimappati dal ponte al /seg worker (fixer+cache+retry attivi)');
+    return lines.join('\n');
+  } catch (e) { return txt; }
+}
 // v14.21: STATO PONTI. Dopo BRIDGE_KO_MAX KO consecutivi il ponte entra in
 // pausa BRIDGE_COOLDOWN_MS: /live lo salta (errore rapido invece di 25s di
 // timeout sprecati) finché il ping del cron non lo conferma tornato.
@@ -3831,10 +3919,16 @@ async function live(u,P,env,legacy) {
   const lw=lastWin.get(winKey);
   // Attiva stanza: disattiva altre stanze per questo slug, reset CB/freeze
   activateRoom(c.slug, chosen);
+  // v2.7: ISTANZA TEMPORANEA di questo canale. Id STABILE (canale|provider|
+  // flags): ogni poll del player tocca la STESSA istanza, che muore 90s dopo
+  // l'ultimo pezzo servito. L'id viaggia in tutti gli URL /seg (&s=) e il
+  // cron keepalive non tocca questo provider finche' l'istanza e' viva.
+  const SESS=sessIdOf(winKey);
+  sessNote(SESS,c.slug,chosen,strict264);
   // v18.0: tryOrder rimosso (assorbito da tryList nel loop qui sotto, che si
   // estende SOLO su morte dichiarata della fonte: v. commento al loop).
 
-  const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey };
+  const baseCtx={ P, ch:c.slug, wide, forceSegs, strict264, winKey, sess:SESS };
   let whyMsg='';   // v1.4: QUI, prima di provs e del blocco cache. Il serve-from-cache fa return PRIMA della vecchia dichiarazione: i provider in bg (pump/quick) trovavano la variabile in TDZ -> ReferenceError inghiottito a ogni errore -> pump morto = blocchi.
 
   // v17.0: playlist servita dal PONTE: (a) TRIM della finestra (daddy/ntv 3
@@ -4295,7 +4389,10 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|ntv'),22000,'ponte|ntv|'+c.ntv);
             bridgeNote(base,true);
             log('ntv '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return bridgeServe(ckOf('ntv'),txt);
+            // v2.7: i seg del ponte (diretti CDN) vengono rimappati sul /seg
+            // del worker: prima il player li prendeva DA SOLO e il flusso non
+            // passava MAI dal worker (niente fixer/warm/retry).
+            return bridgeServe(ckOf('ntv'),ntvSegsViaWorker(txt,u.origin,c.slug,strict264,SESS));
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte (o ban NTV lato API):
@@ -4355,7 +4452,7 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264));
+            return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264,SESS));
           } catch (e) {
             if (e&&e.ponteAlive) {
               // v14.23: ponte VIVO, canale KO alla fonte: NON avvelenare il pool
@@ -4856,6 +4953,7 @@ function proxUrl(abs,ctx) {
   if (ctx.ch) u+='&ch='+encodeURIComponent(ctx.ch);
   if (ctx.prov) u+='&p='+encodeURIComponent(ctx.prov);
   if (ctx.strict264) u+='&strict264=1';
+  if (ctx.sess) u+='&s='+encodeURIComponent(ctx.sess);   // v2.7: istanza temporanea
   return u; }
 function isAudioOnlyStreamInf(line) {
   if (/RESOLUTION=/.test(line)) return false;
@@ -5057,7 +5155,17 @@ async function refreshSegUrl(ch, prov, target, ref) {
 //   body = byte del segmento -> risposta video/mp2t H264 (pass se era gia'
 //   H264, conversione ffmpeg se H265, riparazione se rotto con mode=repair).
 const FIXER_MAX_IN=40*1024*1024;      // = MAX_INPUT del fixer
-let fixerDeadUntil=0;                 // fixer KO: niente tentativi fino a qui
+// v2.7: FIXER ANTI-CASCATA. Prima fixerDeadUntil era GLOBALE: un solo pezzo
+// rifiutato (413 troppo grande / 422 senza video) o un timeout metteva il
+// fixer IN PAUSA per TUTTI i canali per 60s = effetto a cascata (un canale
+// con un pezzo anomalo spegneva la conversione anche agli altri). Ora la
+// pausa e' PER CANALE|PROVIDER (45s) e scatta SOLO su errore di rete/5xx
+// (PC spento, tunnel giu'); 413/422 = pezzo non trattabile, NESSUNA pausa.
+const fixerDeadMap=new Map();         // fk (ch|prov) -> until
+const FIXER_PAUSE_MS=45*1000;
+const fixerDeadFor=fk=>{ if(!fk) return false; const t=fixerDeadMap.get(fk); return !!(t&&Date.now()<t); };
+const fixerDeadSet=(fk,ms)=>{ if(fk) fixerDeadMap.set(fk,Date.now()+(ms||FIXER_PAUSE_MS)); };
+function fixerDeadNextIn(){ let min=Infinity; for(const [,t] of fixerDeadMap) if(t>Date.now()&&t<min) min=t; return isFinite(min)?Math.ceil((min-Date.now())/1000):0; }
 const fixerStat={sent:0,fixed:0,repair:0,fail:0};
 // v2.6: FIXER DI DEFAULT NEL CODICE (stessa cura di DADDY_BRIDGE in v2.5).
 // Le variabili del pannello sono gia' andate perse una volta (deploy GitHub
@@ -5084,13 +5192,21 @@ function fixerCfgSource(env) {   // v2.6: per /debug (non mostra la password)
   const url=String((hasU&&env.LOCAL_FIX_URL)||LOCAL_FIX_URL_DEF).replace(/\/+$/,'');
   return url+' [url '+(hasU?'pannello':'default nel codice')+' | token '+((env&&env.LOCAL_FIX_TOKEN)?'pannello':'default nel codice')+']';
 }
+// v2.7: ESITI DIFFERENZIATI. Prima ogni esito non-OK era 'null' e il chiamante
+// metteva la pausa fixer: un 413 (pezzo > 40MB) o 422 (pezzo senza video)
+// spegneva il fixer a TUTTI i canali pur essendo il PC sano. Ora:
+//   {buf}    = convertito/riparato OK
+//   {noFix}  = pezzo non trattabile (413/422): NON e' un guasto del fixer,
+//              NESSUNA pausa, si serve l'originale
+//   null     = fixer KO (rete/5xx/timeout/risposta sporca): pausa per canale
 async function fixerFix(cfg,buf,mode) {
   try {
     const r=await fetchT(cfg.url+'/fix?mode='+(mode==='repair'?'repair':'auto'),
       {method:'POST',headers:{'x-fixer-token':cfg.tok,'content-type':'video/mp2t'},body:buf},32000);
+    if (r.status===413||r.status===422) return {noFix:true};
     if (!r.ok) return null;
     const out=new Uint8Array(await r.arrayBuffer());
-    return (out&&out.length>=188&&out[0]===0x47)?out:null;
+    return (out&&out.length>=188&&out[0]===0x47)?{buf:out}:null;
   } catch (e) { return null; }
 }
 async function seg(u,req,env) { countReq('seg');
@@ -5101,6 +5217,9 @@ async function seg(u,req,env) { countReq('seg');
   const ch=u.searchParams.get('ch')||'';
   const prov=u.searchParams.get('p')||'';
   const strict264=u.searchParams.get("strict264")==="1";
+  const hevcWant=u.searchParams.get('hevc')==='1';   // v2.7: opt-out ESPPLICITO (HEVC nativo, il PC non si tocca)
+  const sess=u.searchParams.get('s')||'';            // v2.7: istanza temporanea del canale aperto
+  if (sess) sessTouchSeg(sess);   // il pezzo servito tiene viva l'istanza (90s)
   let effTarget = strict264 ? stripHevc(target) : target;
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
   // v13.6: per s4u lo stesso profilo della playlist (prima Legend usciva con
@@ -5153,7 +5272,10 @@ async function seg(u,req,env) { countReq('seg');
   // backend vavoo puo' flippare su H265 a meta' stream e la memo ferma su
   // 'H264' teneva il fixer spento fino a 30 minuti. Con verdetto fresco non
   // si fa nulla (costo zero).
-  if (strict264 && ch && prov && (!h265Known(ch+'|'+prov) || h265MemoAge(ch+'|'+prov)>5*60*1000)) {
+  // v2.7: la sonda parte per OGNI player (prima solo strict264: i player
+  // esterni e i browser con HEVC non popolavano MAI la memo = il fixer non
+  // partiva mai per loro). Con &hevc=1 niente sonda: quel player vuole HEVC.
+  if (ch && prov && !hevcWant && (!h265Known(ch+'|'+prov) || h265MemoAge(ch+'|'+prov)>5*60*1000)) {
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
@@ -5250,9 +5372,16 @@ async function seg(u,req,env) { countReq('seg');
         // v17.0: buffer di controllo solo se piccolo (<=STREAM_SEGS_MIN) o gia'
         // in memoria; i grandi restano in streaming (valutarli tutti = di nuovo
         // il buffer integrale che gelava il player).
+        // v2.7: all'ULTIMO tentativo si legge fino a 40MB (MAX_INPUT del fixer):
+        // anche i pezzi GRANDI corrotti finiscono al PC per la riparazione
+        // (prima solo quelli <=2MB gia' in memoria = i grandi rotti passavano
+        // al player senza riparazione). La validazione costa nulla (12 pacchetti).
         let ab = signed.buf || null;
-        if (!ab && parseInt(r.headers.get('content-length')||'0',10)<=STREAM_SEGS_MIN)
-          ab=await r.arrayBuffer();
+        if (!ab) {
+          const cl0=parseInt(r.headers.get('content-length')||'0',10);
+          if (cl0<=STREAM_SEGS_MIN || (attempts>=maxAttempts && cl0<=FIXER_MAX_IN))
+            ab=await r.arrayBuffer();
+        }
         if (ab) {
           const v = validateSegment(new Uint8Array(ab));
           if (!v.ok) {
@@ -5263,15 +5392,19 @@ async function seg(u,req,env) { countReq('seg');
             // v2.1: ultima spiaggia: RIPARAZIONE sul fixer locale (mode=repair
             // = ricodifica ffmpeg del pezzo rotto). Se riesce il player riceve
             // un pezzo sano invece di un 502.
+            // v2.7: pausa PER CANALE (era globale: un pezzo rotto spegneva il
+            // fixer a tutti) e 413/422 senza pausa (pezzo non trattabile).
             const fc0=fixerCfg(env);
-            if (fc0 && Date.now()>fixerDeadUntil && ab.byteLength>=188) {
+            const fk0=ch+'|'+prov;
+            if (fc0 && !fixerDeadFor(fk0) && ab.byteLength>=188) {
               fixerStat.sent++;
               const rep=await fixerFix(fc0,ab,'repair');
-              if (rep) { fixerStat.repair++;
-                return new Response(rep,{status:200,headers:{'content-type':'video/mp2t',
+              if (rep&&rep.buf) { fixerStat.repair++;
+                return new Response(rep.buf,{status:200,headers:{'content-type':'video/mp2t',
                   'access-control-allow-origin':'*','cache-control':'no-cache, no-store, must-revalidate'}});
               }
               fixerStat.fail++;
+              if (!(rep&&rep.noFix)) fixerDeadSet(fk0);   // KO vero (rete/5xx): pausa SOLO questo canale
             }
             return R('upstream corrotto: '+v.reason,502,TXT());
           }
@@ -5307,23 +5440,30 @@ async function seg(u,req,env) { countReq('seg');
   // v2.1: FIXER H264. Player senza HEVC (strict264) su canale H265 (o fix=1
   // esplicito): il pezzo va al riparatore locale e torna H264. I pezzi H264
   // sani NON toccano il fixer (zero carico sul PC di casa); se il fixer non
-  // risponde si serve l'originale (meglio H265 che buio) e si riprova dopo 60s.
-  // v2.6: SELF-HEALING. Con strict264 e memo SCONOSCIUTA (prima poteva nascere
-  // solo da probe/master: un probe fallito = canale 'non-H265' per 30 minuti
-  // = fixer mai attivato) si legge il corpo del pezzo UNA volta (poi il
-  // verdetto vale 30'): H265 -> fixer + memo; H264 -> memo negativa e i
-  // pezzi dopo scorrono senza toccare il fixer. Copre OGNI provider, ponte
-  // compreso (daddy: prima il flag strict264 non arrivava proprio al /seg).
+  // risponde si serve l'originale (meglio H265 che buio) e si riprova dopo 45s.
+  // v2.6: SELF-HEALING. Con memo SCONOSCIUTA (prima poteva nascere solo da
+  // probe/master: un probe fallito = canale 'non-H265' per 30 minuti = fixer
+  // mai attivato) si legge il corpo del pezzo UNA volta (poi il verdetto vale
+  // 30'): H265 -> fixer + memo; H264 -> memo negativa e i pezzi dopo scorrono
+  // senza toccare il fixer. Copre OGNI provider, ponte compreso.
+  // v2.7: CONVERGENZA DI DEFAULT (la richiesta): il pezzo H265 va al PC per
+  // OGNI player, non solo strict264 (VLC, app TV e browser con HEVC non
+  // mandano strict264 e prima restavano al buio SENZA mai toccare il PC).
+  // Regole: memo H265 nota -> convergenza sempre; memo sconosciuta ->
+  // self-check del primo pezzo (qui sotto); strict264 in piu' chiede alla CDN
+  // la variante H264 con stripHevc; &hevc=1 = opt-out esplicito (HEVC nativo,
+  // il PC non si tocca: lo mette il player web quando il browser decodifica
+  // HEVC da solo). La RIPARAZIONE dei corrotti resta attiva per tutti.
   let outBuf = validatedBuf || (signed && signed.buf);
   const fixForced=u.searchParams.get('fix')==='1';
   const fc=fixerCfg(env);
   const fk=ch+'|'+prov;
   const memoKnown=(ch&&prov)&&h265Known(fk);
-  const wantFix=fixForced||(strict264&&ch&&prov&&(h265Bad(fk)||!memoKnown));
-  if (fc && !range && r.ok && wantFix && Date.now()>fixerDeadUntil) {
+  const wantFix=fixForced||(ch&&prov&&!hevcWant&&(h265Bad(fk)||strict264||!memoKnown));
+  if (fc && !range && r.ok && wantFix && !fixerDeadFor(fk)) {
     // self-check (memo sconosciuta): si bufferizza solo fino a 12MB; con memo
-    // H265 confermata restano i 40MB di sempre (MAX_INPUT del fixer)
-    const maxIn=h265Bad(fk)?FIXER_MAX_IN:SEGMEM_MAX_PIECE;
+    // H265 confermata (o strict264/fix) restano i 40MB di sempre (MAX_INPUT)
+    const maxIn=(h265Bad(fk)||strict264||fixForced)?FIXER_MAX_IN:SEGMEM_MAX_PIECE;
     let src=outBuf, readBody=false;
     if (!src && parseInt(r.headers.get('content-length')||'0',10)<=maxIn) {
       try { src=new Uint8Array(await r.arrayBuffer()); readBody=true; } catch (e) { src=null; }
@@ -5334,15 +5474,16 @@ async function seg(u,req,env) { countReq('seg');
       if (fixForced||codec==='h265'||codec==='both') {
         noteH265(fk,true);
         fixerStat.sent++;
-        const fixed=await fixerFix(fc,src,'auto');
-        if (fixed) {
+        const fx=await fixerFix(fc,src,'auto');
+        if (fx&&fx.buf) {
           fixerStat.fixed++;
-          hh['content-length']=String(fixed.byteLength);
+          if (sess) sessFixed(sess);   // v2.7: contatore dell'istanza del canale
+          hh['content-length']=String(fx.buf.byteLength);
           hh['content-type']='video/mp2t';
-          return new Response(fixed,{status:200,headers:hh});
+          return new Response(fx.buf,{status:200,headers:hh});
         }
         fixerStat.fail++;
-        fixerDeadUntil=Date.now()+60000;   // PC spento / tunnel giù: pausa 60s
+        if (!(fx&&fx.noFix)) fixerDeadSet(fk);   // KO vero (rete/5xx): pausa SOLO questo canale; 413/422 niente
       } else if (codec==='h264') {
         noteH265(fk,false);   // v2.6: verdetto H264: questo canale non tocca piu' il fixer (per 30')
       }
@@ -5593,9 +5734,14 @@ try{hevcOk=!!((window.MediaSource&&MediaSource.isTypeSupported&&(MediaSource.isT
 var h264forced=false;try{h264forced=localStorage.getItem('tvnow-h264')==='1';}catch(e){}
 if(h264forced)hevcOk=false;   // v2.6: scelta manuale (vince sul rilevamento)
 cx.style.cursor='pointer';cx.title='clicca per cambiare';
-cx.textContent=h264forced?'H264 FORZATO dal PC (clicca: torna HEVC)':'HEVC: '+(hevcOk?'supportato':'non supportato, H264 forzato');   // v2.0: ora DOPO il calcolo (prima stampava sempre 'non supportato')
+cx.textContent=h264forced?'H264 FORZATO dal PC (clicca: torna HEVC)':'HEVC: '+(hevcOk?'supportato, flusso NATIVO (clicca: forza H264 dal PC)':'non supportato, H264 via PC locale');   // v2.0: ora DOPO il calcolo (prima stampava sempre 'non supportato')
 cx.onclick=function(){try{localStorage.setItem('tvnow-h264',h264forced?'0':'1');}catch(e){}location.reload();};
+// v2.7: il browser che decodifica HEVC prende il flusso NATIVO (&hevc=1:
+// il PC di casa non converte nulla); senza HEVC si chiede H264 (strict264:
+// prima dalla CDN, se manca converte il PC). Gli ALTRI player (VLC, app TV)
+// non mandano nessun flag: da v2.7 la convergenza H265->PC e' il DEFAULT.
 if(!hevcOk&&src.indexOf('strict264')<0){src+=(src.indexOf('?')>=0?'&':'?')+'strict264=1';}
+else if(hevcOk&&src.indexOf('hevc=')<0&&src.indexOf('strict264')<0){src+=(src.indexOf('?')>=0?'&':'?')+'hevc=1';}
 var lastSN=-1,stalls=0,lastTime=-1,tStalls=0,underruns=0,tFirst=-1,disc=0,frags=0,bytes=0;
 if(Hls.isSupported()){
   var h=new Hls({debug:false,enableWorker:true,lowLatencyMode:false,backBufferLength:60,
@@ -6000,6 +6146,17 @@ async function keepAlive(opts) {
   if (onlyP) pairs = pairs.filter(x => x.p === onlyP);
   if (opts.noNtv) pairs = pairs.filter(x => x.p !== 'ntv');   // v1.1: le fette automatiche NON fanno switch NTV
   if (opts.avoid) pairs = pairs.filter(x => (x.slug + '|' + x.p) !== opts.avoid);   // v2.3: mai la coppia appena servita
+  // v2.7: ISTANZE ATTIVE (anti-cascata). Mentre un canale viene guardato il
+  // cron NON tocca IL SUO provider: niente switch-ban NTV per IP (che con il
+  // ban ammazza anche il canale guardato), niente catene in gara col player,
+  // niente cooldown ponti. Gli altri provider continuano a scaldarsi.
+  const watchedProv = sessActiveProvs();
+  if (watchedProv.size && pairs.length) {
+    const before = pairs.length;
+    pairs = pairs.filter(x => !watchedProv.has(x.p));
+    if (before !== pairs.length)
+      log('KA: salto provider guardati (' + [...watchedProv].join(',') + '): istanze attive, zero interferenze');
+  }
   // v2.0: SKIP-HOT per l'auto-keepalive sul traffico: le coppie con pump
   // attivo (servite <60s fa) hanno gia' il loro refresh in corso; rifarlo in
   // bg bruciava il budget vavoo CONDIVISO del canale stesso (poll in 'backend
@@ -6283,7 +6440,7 @@ async function debug(u,env) {
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
-    'FIXER H264 (v2.6): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':'')+' | '+fixerCfgSource(env)+fixerPing,
+    'FIXER H264 (v2.7, convergenza di DEFAULT): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(fixerDeadMap.size?' | in pausa per-canale: '+Array.from(fixerDeadMap.entries()).filter(([,t])=>t>now).map(([k,t])=>k+' '+Math.ceil((t-now)/1000)+'s').join(', '):(fixerDeadNextIn()?'':' | nessun canale in pausa'))+' | '+fixerCfgSource(env)+fixerPing,
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
     'DELAY catena: [ finestra ] '+(est.sort().join(' | ')||'nessuna')+'   [ delay totale = lag fonte + sync player 2 segmenti, v. riga LAG ]',
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
@@ -6291,7 +6448,9 @@ async function debug(u,env) {
     'DADDY v2.5: catena diretta '+(daddyChainDead()?'IN PAUSA '+Math.ceil((daddyChainDeadUntil-Date.now())/1000)+'s (embed 403, sonda bg 1/min)':'attiva')+(Date.now()<ntvApiPauseUntil?' | NTV api IN PAUSA switch-ban '+Math.ceil((ntvApiPauseUntil-Date.now())/1000)+'s':'')+' | fallback cap: daddy/vavoo/s4u=8 ntv='+FALLBACK_CAP_NTV,
     'S4U: feeds='+s4uStat.feeds+' gate='+s4uStat.gate+' gateDrop='+(s4uStat.gateDrop||0)+' verify='+s4uStat.verify+' watch='+s4uStat.watch+' fail='+s4uStat.fail+' rel='+s4uStat.rel+' relOk='+s4uStat.relOk+(s4uRelBase.t?' base='+s4uRelBase.host+' ('+Math.round((Date.now()-s4uRelBase.t)/1000)+'s)':' base=-'),
     'PONTI: '+(bridgeStateText()||'nessuno configurato/mai contattato'),
-    'H265 (memo canali, v2.6): '+(h265.join(', ')||'nessuna: guarda un canale con un player strict264')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'H265 (memo canali, v2.7, per OGNI player): '+(h265.join(', ')||'nessuna: apri un canale, la sonda decide da sola')+' | FREEZE: '+(fz.join(', ')||'nessuno'),
+    'ISTANZE ATTIVE (v2.7, temporanee per canale aperto, muoiono 90s dopo l\'ultimo pezzo): '+sessReport().join(' ; ')+
+    ' | cron KA salta i provider guardati: '+((sessActiveProvs().size)?[...sessActiveProvs()].join(','):'nessuno guardato ora'),
     'SEQ: '+servedSeqManual(),
     'CB: '+(cds.join(', ')||'nessuno')+' | segFails: '+(sf.join(', ')||'nessuno'),
     'live='+reqStats.live+' seg='+reqStats.seg,
@@ -6384,6 +6543,19 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.7 (26/12/2026): FLUSSI H265/CORROTTI: CONVERGENZA SUL PC + PONTE',
+'      SISTEMATO. Il problema era DAVVERO il ponte: (1) NTV via ponte aveva i',
+'      segmenti DIRETTI sulla CDN -> il worker non li vedeva MAI (niente',
+'      fixer/cache/retry): ora rimappati sul /seg del worker;',
+'      (2) CONVERGENZA DI DEFAULT: i pezzi H265 vanno al PC locale per OGNI',
+'      player (prima solo strict264: VLC/app TV restavano al buio senza',
+'      nemmeno un log); opt-out &hevc=1 = HEVC nativo (il player web lo',
+'      mette da solo se il browser decodifica HEVC); (3) pausa fixer',
+'      PER-CANALE e solo su errori di rete (413/422 non contano: prima un',
+'      pezzo anomalo spegneva il fixer a TUTTI per 60s); (4) ISTANZA',
+'      TEMPORANEA per canale aperto (&s=, muore 90s dopo l\'ultimo pezzo):',
+'      il cron keepalive NON tocca il provider guardato; (5) corrotti: repair',
+'      anche sui pezzi grandi (fino a 40MB). V. /stats righe FIXER e ISTANZE.','',
 'v2.6 (25/12/2026): FIX "IL FLUSSO H265 NON PASSA DAL PC, NON ESCE NEMMENO',
 '      NEI LOGS". Causa vera (codice v2.5 in produzione): i segmenti dei',
 '      canali DADDY (i piu\' HEVC) venivano rimappati dal ponte sugli URL /seg',
@@ -6499,7 +6671,8 @@ function uso(P) { return [VER,'',
     '  /s4ufeeds?ch=<slug>            feed sports4u con health/qualita',
     '  /m3u                           playlist M3U completa (?g= gruppo, ?p= provider)',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
-    '  /live?ch=<slug>&strict264=1    forza H264',
+    '  /live?ch=<slug>&strict264=1    forza H264 (CDN, se manca converte il PC)',
+    '  /live?ch=<slug>&hevc=1          HEVC nativo: il PC locale NON viene usato',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
