@@ -1,39 +1,41 @@
 // ============================================================================
-// TVNOW-CF v2.3 - DADDY/NTV LENTI O MORTI + EFFETTO CASCATA TRA CANALI (25/12/2026)
-//   Sintomo: i canali daddy partono lenti o non partono proprio, idem ntv.
-//   Tre cause trovate nel codice:
-//   (A) CASCATA TRA CANALI (la causa vera): il fallback v18 portava i canali
-//       del provider morto su ALTRI provider -> quando i backend vavoo
-//       morivano, i canali vavoo si riversavano TUTTI su daddy/ntv e
-//       intasavano i ponti (switch-count, cooldown 90s) = anche i canali
-//       daddy/ntv VERI non partivano. RIMOSSO: ogni canale ha IL SUO provider
-//       fisso (c.prov o ?p=), MAI migrazione su altri provider. Il guasto
-//       resta confinato ai canali di quel provider.
-//   (B) RACE AUTO-KEEPALIVE: la fetta di keepalive partiva ALL'INIZIO di ogni
-//       /live (bg) e faceva la catena daddy di ALTRI canali: il contatore
-//       DADDY_FETCHES (globale) saliva 2+ e il resolve daddy del canale
-//       richiesto tornava subito NULL (gate 'budget catena') = daddy che non
-//       parte MAI, a raffica. Ora la fetta parte SOLO sui serve da cache
-//       (il canale guardato e' gia' su, zero catene inline in gara) e il
-//       budget daddy e' PER CATENA (niente contatore globale).
-//   (C) NTV: il token si rinnovava IN LINEA con 60s-15min di vita (chiamata
-//       API 10s x3 tentativi a ogni poll = lento all'avvio e micro-blocchi);
-//       ora si serve finche' vive e si rinnova in bg. Tentativi API 3->2.
-//   In piu': single-flight sul resolve daddy E VAVOO a freddo (chi apre
-//   /player e il /live dopo condividono la STESSA catena: prima due catene
-//   parallele bruciavano il budget vavoo al doppio = 'backend morto' a meta'),
-//   catena diretta daddy con SECONDO EDGE automatico al 403 del primo
-//   (l'_econfig risponde a round-robin e certi edge rifiutano sempre: prima
-//   503 + buio fino alla sonda, ora recupero in 3-6s), prewarm
-//   ntv/daddy/vavoo all'apertura della pagina /player, cache watch
-//   daddy 3'->6' (token ~6h), fix bug 'probing' mai resettato (il rinnovo bg
-//   si fermava per sempre al primo errore), self-heal della memo 'fonte
-//   morta' (finestra che avanza = fonte viva = memo pulita subito, prima buio
-//   fino a 45s; la finestra buona resta servibile fino a 30s di emergenza
-//   invece del 503 secco), s4u con ponte KO = 503 pulito (niente catena
-//   diretta da 30-60s destinata al 403 del gate).
-//   Tutto v2.2 (warm LRU, delay 20-30s, sync 2 segmenti), v2.1 (fixer H265)
-//   e v2.0 (blacklist per canale, guardia 128KB, budget, timeout) INTATTI.
+// TVNOW-CF v2.4 - 'NON SI VEDE NIENTE': FALLBACK RISTABILITO SENZA CASCATA (25/12/2026)
+//   Sintomo dopo la v2.3: buio quasi totale sul deploy reale. Verificato sul
+//   worker di produzione: la catena diretta DADDY dagli IP Cloudflare e' KO
+//   (403 degli edge CDN su ogni catena) e S4U da' seg 403 (gate PoW anti-
+//   datacenter): senza piu' fallback, i 19 canali ?p=daddy + i 2 s4u erano
+//   MORTI, e i canali vavoo con backend giu' (italia-1) idem = 'un disastro'.
+//   La v2.3 aveva capito male la richiesta: 'togli l'effetto a cascata TRA
+//   CANALI' non significa 'togli le alternative del canale'. La correzione:
+//   (1) FALLBACK RISTABILITO, MA SOLO SULLE ALTERNATIVE DEL CANALE STESSO
+//       (c.daddy/c.ntv/c.vv...): il provider fisso (c.prov / ?p=) resta IL
+//       PRIMARIO, si prova SEMPRE per primo e si RIPRENDE il canale da solo
+//       appena guarisce (memo 45s + sonda bg ogni 5s). Mai provider non
+//       mappati del canale, mai migrazione definitiva.
+//   (2) ANTI-CASCATA VERA (quella che intasava tutto nella v18): (a) CAP di
+//       8 canali per provider in fallback ATTIVO (90s): quando un provider
+//       muore in blocco, i primi 8 canali migrano, gli altri fanno 503
+//       PULITO invece di invadere e soffocare i canali veri di quel provider
+//       (switch-count NTV, cooldown ponti); (b) ordine alternative per
+//       SALUTE del provider (per-isolate): chi ha appena servito passa
+//       prima, chi ha 2+ KO di fila finisce in coda; (c) il primario non si
+//       mangia piu' tutto il budget: 12s riservati al fallback (v2.3: catena
+//       daddy appesa 28s = 503 senza manco provare ntv/vavoo).
+//   (3) DADDY: EDGE ROUND-ROBIN DENTRO LA CATENA. L'_econfig cambia a ogni
+//       fetch dell'iframe e certi edge CDN rifiutano SEMPRE (403, es.
+//       e8975o.7odxv0l067ka.net nel test 25/12). Al 403 della playlist si
+//       ri-chiede l'iframe (nuovo _econfig = edge NUOVO) fino a 3 draw per
+//       base, e gli edge che rifiutano finiscono in memo 10min (saltati
+//       subito). In piu' DADDY_CHAIN_MAX 6->12: con 6 la catena provava UNA
+//       sola base (regressione v2.3: la v2.2 con budget 8 ne provava due).
+//   (4) VAVOO NON-LIVE (>120s di ritardo) CON alternative: invalidata anche
+//       la cache finestra (prima il canale restava appiccicato al backend
+//       in ritardo per ore, es. rai-1 a 7273s): al poll dopo serve
+//       l'alternativa FRESCA; senza alternative resta l'ultima chance v1.7.
+//   (5) H265: ristabilito il fallback su alternative H264 del canale
+//       (v1.9); il fixer H264 (v2.1) resta per i canali SENZA alternative.
+//   Tutto il resto di v2.3 (single-flight, budget per catena, keepalive solo
+//   su serve da cache, token NTV in bg, self-heal, prewarm) resta INTATTO.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -274,7 +276,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.3';
+const VER = 'TVNOW-CF v2.4';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -293,7 +295,11 @@ const DADDY_WATCH_TTL = 6 * 60 * 1000;  // v2.3: era 3'. Il token ?s= vive ~6h e
 // e il bug non si vedeva; ora che la catena diretta e' il fallback del ponte
 // va definito: re-probe del player 2 ogni 90s (cache 3').
 const DADDY_PROBE_TTL = 150 * 1000;  // v2.3: 90s->150s (rinnovo bg meno frequente sui canali guardati)
-const DADDY_CHAIN_MAX = 6;  // v2.3: budget PER CATENA (era DADDY_FETCH_MAX=8 globale: il keepalive di ALTRI canali lo faceva scattare e il resolve del canale richiesto moriva subito = 'daddy non parte')
+const DADDY_CHAIN_MAX = 12;  // v2.4: 6->12. Con 6 la catena provava UNA sola base watch (4 fetch per base, gate a n>=3): regressione v2.3, la v2.2 con budget 8 ne provava due. 12 = 2 basi + draw edge extra (v. daddyCastResolve)
+const DADDY_EDGE_BAD_TTL = 10 * 60 * 1000;  // v2.4: un edge CDN che risponde 403 viene saltato per 10 minuti
+const daddyEdgeBadMap = new Map();   // v2.4: host edge daddy che rifiutano sempre -> t
+function daddyEdgeBad(u) { try { const h = new URL(u).host.toLowerCase(); const t = daddyEdgeBadMap.get(h); return !!t && Date.now() - t < DADDY_EDGE_BAD_TTL; } catch (e) { return false; } }
+function daddyNoteEdgeBad(u) { try { const h = new URL(u).host.toLowerCase(); daddyEdgeBadMap.set(h, Date.now()); if (daddyEdgeBadMap.size > 40) daddyEdgeBadMap.delete(daddyEdgeBadMap.keys().next().value); } catch (e) {} }
 const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (con e senza porta)
 function daddyNoteCastHost(u) {
   try { const x=new URL(u); daddyCastHosts.add(x.host.toLowerCase()); daddyCastHosts.add(x.hostname.toLowerCase()); } catch (e) {}
@@ -1413,6 +1419,7 @@ async function fetchSegmentWithCache(target,h,range,opts) {
   return { resp:r, fromCache:(skipApi||skipForFreeze)?'origin-fresh':'origin' };
 }
 async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
+  provNote(prov,true);   // v2.4: playlist emessa = provider VIVO (ordine fallback + sonda)
   const p=parseMediaPl(txt);
   if (p.isMaster) {
     const v=masterCodecVerdict(txt);
@@ -1836,12 +1843,43 @@ async function daddyCastResolve(id, slug, fb) {
       if (!u || !/^https?:\/\//i.test(u)) { log('daddy cast: stream_url non decodificato'); continue; }
       const refOrigin = dlhdOriginOf(iu);
       const ref = refOrigin + '/';
-      daddyNoteCastHost(u);
-      const vr = await fetchD(u, { headers: getBrowserHeaders(ref, sk2), cf }, 8000, fb);
-      const vt = vr.ok ? await vr.text() : '';
-      if (!vt.includes('#EXTM3U')) { log('daddy cast playlist HTTP ' + vr.status + ' su ' + dlhdOriginOf(u)); continue; }
+      // v2.4: EDGE ROUND-ROBIN DENTRO LA CATENA. L'_econfig cambia a ogni
+      // fetch dell'iframe e certi edge CDN rifiutano SEMPRE (403: es. e8975o,
+      // mentre 8z09jo serve, test 25/12). Prima: un edge sfortunato = catena
+      // buttata e si cambiava BASE (4 fetch daccapo). Ora al 403 si ri-chiede
+      // SOLO l'iframe (nuovo _econfig = edge nuovo) fino a 3 draw per base;
+      // gli edge KO finiscono in memo 10min e si saltano subito.
+      let winUrl = null;
+      for (let draw = 0; draw < 3 && !winUrl; draw++) {
+        let eu = u;   // draw 0: _econfig dell'iframe gia' in mano
+        if (draw > 0) {
+          try {
+            const fr2 = await fetchD(iu, { headers: getNavHeaders(cr.url || castUrl, sk2), cf }, 8000, fb);
+            if (!fr2.ok) break;
+            const em2 = (await fr2.text()).match(/window\._econfig\s*=\s*["']([^"']+)["']/);
+            if (!em2) break;
+            const u2 = econfigDecode(em2[1]);
+            if (!u2 || !/^https?:\/\//i.test(u2)) break;
+            eu = u2;
+          } catch (eD2) { break; }
+        }
+        if (daddyEdgeBad(eu)) { log('daddy cast edge noto KO, salto ' + dlhdOriginOf(eu)); continue; }
+        daddyNoteCastHost(eu);
+        let vr = null;
+        try { vr = await fetchD(eu, { headers: getBrowserHeaders(ref, sk2), cf }, 8000, fb); } catch (eV) { vr = null; }
+        const vt = vr && vr.ok ? await vr.text().catch(() => '') : '';
+        if (vt.includes('#EXTM3U')) { winUrl = eu; break; }
+        if (vr && vr.status === 403) {
+          daddyNoteEdgeBad(eu);
+          log('daddy cast playlist 403 su ' + dlhdOriginOf(eu) + ': ri-draw edge (' + (draw + 1) + '/3)');
+          continue;   // 403 = QUESTO edge rifiuta: edge nuovo allo stesso iframe
+        }
+        log('daddy cast playlist HTTP ' + (vr ? vr.status : 'err') + ' su ' + dlhdOriginOf(eu));
+        break;   // 5xx/timeout: non e' l'edge, cambia BASE
+      }
+      if (!winUrl) continue;
       log('daddy cast ' + id + ' OK (player 2, ' + refOrigin + ')');
-      return { url: u, ref, origin: refOrigin, idx: 1, ms: Date.now() - t0 };
+      return { url: winUrl, ref, origin: refOrigin, idx: 1, ms: Date.now() - t0 };
     } catch (e) { log('daddy cast err: ' + (e && e.message)); }
   }
   return null;
@@ -3421,6 +3459,31 @@ const SRC_DEAD_TTL = 45 * 1000;  // v1.1: era 5 minuti. Un 503 'fonte morta'
 // 503 a raffica tra t=36 e t=48s). 45s = fail-fast ma senza danno duraturo.
 const srcDeadMap = new Map();      // slug|prov -> until
 const deadProbeAt = new Map();     // v2.3: slug|prov -> t ultima sonda bg di auto-guarigione (fonte morta)
+// v2.4: SALUTE PER PROVIDER + CAP ANTI-INVASIONE DEL FALLBACK.
+// provHealth (per-isolate) alimenta l'ORDINE delle alternative del canale:
+// chi ha appena servito una playlist passa prima, chi ha 2+ KO di fila (e
+// nessun successo recente) finisce in coda. E' ottimizzazione, mai blocco:
+// il provider PRIMARIO del canale si prova sempre, qualunque sia la salute.
+const provHealth = new Map();       // prov -> {ok:ts, ko:ts, streak}
+function provNote(prov, ok) {
+  try {
+    const h = provHealth.get(prov) || { ok: 0, ko: 0, streak: 0 };
+    if (ok) { h.ok = Date.now(); h.streak = 0; } else { h.ko = Date.now(); h.streak = (h.streak || 0) + 1; }
+    provHealth.set(prov, h);
+  } catch (e) {}
+}
+// fallbackActive: canali serviti DA UN'ALTERNATIVA negli ultimi 90s. Il CAP
+// per provider (8) e' la difesa dall'effetto cascata v18: quando un provider
+// muore in blocco NON si riversano 39 canali sull'alternativa (switch-count
+// NTV, cooldown ponti, rate-limit API): i primi 8 migrano, gli altri 503
+// pulito finche' non si libera un posto (o il primario guarisce, sonda 5s).
+const fallbackActive = new Map();   // slug|provAlternativo -> t ultimo serve
+const FALLBACK_CAP = 8;
+function fbCount(prov) {
+  const now = Date.now(); let n = 0;
+  for (const [k, t] of fallbackActive) if (k.endsWith('|' + prov) && now - t < 90000) n++;
+  return n;
+}
 const SRC_DEAD_PATTERNS = {
   // v1.8: aggiunti i messaggi REALI del ponte (test 23/12: 'ponte ntv ERRORE:
   // ntv playlist HTTP 503 playlist upstream unavailable' e 'HTTP 403 upstream
@@ -3439,7 +3502,7 @@ function markSrcDead(slug,prov) {
   srcDeadMap.set(slug+'|'+prov,Date.now()+SRC_DEAD_TTL);
   srcDeadNonLive.delete(slug+'|'+prov);   // v1.7: motivo NUOVO, non e' piu' (per forza) un non-live
   segStat.srcFallback=(segStat.srcFallback||0);
-  log('FONTE MORTA '+slug+'|'+prov+' (fail-fast '+(SRC_DEAD_TTL/1000)+'s, sonda bg ogni 5s: guarisce da sola quando la fonte torna)');
+  log('FONTE MORTA '+slug+'|'+prov+' (fail-fast '+(SRC_DEAD_TTL/1000)+'s, sonda bg ogni 5s + alternative del canale)');
   if (srcDeadMap.size>300) srcDeadMap.delete(srcDeadMap.keys().next().value);
 }
 function srcDeadHit(slug,prov) {
@@ -3580,13 +3643,14 @@ async function live(u,P,env,legacy) {
   const prefParam=legacy||u.searchParams.get('p')||'';
   const prefList=prefParam?prefParam.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean):[];
   const hasId=p => (p==='s4u'?!!c.s4u:p==='ntv'?!!c.ntv:p==='daddy'?!!c.daddy:!!(c.vv||c.vavoo||c.vid6||c.vid7));
-  // v13.0: NESSUNA CASCATA. Ogni canale ha UN provider fisso (c.prov).
-  // ?p= puo' solo scegliere UN provider gia' mappato del canale; se non e'
-  // mappato -> errore 503. Mai fallback silenzioso su altri provider.
+  // v13.0/v2.4: provider fisso PRIMARIO. ?p= puo' solo scegliere UN provider
+  // gia' mappato del canale (se non mappato -> errore 503: mai provider
+  // estranei al canale). A fonte morta il canale usa le SUE alternative
+  // mappate, ordinate per salute, con CAP anti-invasione (v. tryList).
   let chosen='';
   if (prefList.length) {
     if (prefList.length>1) return R('ERRORE 503: v13 = un solo provider per canale (?p= singolo). Specificati: '+prefList.join(','),503,TXT());
-    if (!hasId(prefList[0])) return R('ERRORE 503: provider '+prefList[0].toUpperCase()+' non mappato per '+c.name+' (indipendenza canale-provider: nessun fallback)',503,TXT());
+    if (!hasId(prefList[0])) return R('ERRORE 503: provider '+prefList[0].toUpperCase()+' non mappato per '+c.name+' (solo provider mappati del canale, niente provider estranei)',503,TXT());
     chosen=prefList[0];
   } else {
     chosen=c.prov||'';
@@ -3594,9 +3658,9 @@ async function live(u,P,env,legacy) {
     if (!hasId(chosen)) return R('ERRORE 503: provider fisso '+chosen.toUpperCase()+' non mappato per '+c.name,503,TXT());
   }
 
-  // v13.0: stanza SEMPRE esclusiva (cascata rimossa: "i provider e i canali
-  // devono essere indipendenti"). v18: provider scelto + fallback SOLO su
-  // morte dichiarata della fonte (v. tryList nel loop).
+  // v13.0: stanza SEMPRE esclusiva. v18: provider scelto + fallback SOLO su
+  // morte dichiarata della fonte (v. tryList nel loop). v2.4: fallback sulle
+  // alternative del canale con CAP anti-invasione (v. commento al tryList).
   // v1.0: PUMP — dopo ogni poll il provider scelto viene rinfrescato in
   // background da swrPoll (cadence PL_CADENCE): il poll successivo e' un hit.
   const winKey=c.slug+'|'+chosen+'|'+forceSegs+'|'+(wide?1:0)+'|'+(strict264?1:0);
@@ -3738,13 +3802,18 @@ async function live(u,P,env,legacy) {
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
         cbRecordFail(c.slug,'s4u');
         }
-        // v2.3: il ponte non ha servito (IP bannato, in cooldown o giu').
-        // NESSUN fallback su altri provider (ogni canale ha il suo) e NESSUNA
-        // catena diretta quando il ponte e' configurato: il gate blocca gli
-        // IP datacenter e brucerebbe 30-60s per un 403 quasi sicuro.
-        // 503 pulito e immediato.
-        log('s4u '+c.slug+' ponte non disponibile: 503 (provider fisso, nessuna cascata)');
-        return null;
+        // v2.4 (ristabilito da v1.9/v2.2): il ponte non ha servito (IP
+        // bannato, in cooldown o giu'). Se il canale ha ALTRI provider
+        // mappati NON si bruciano 30-60s nella catena diretta (il gate e'
+        // bloccato per gli IP datacenter): null e il fallback di live() serve
+        // dall'alternativa del canale in pochi secondi. La catena DIRETTA
+        // resta per i canali senza alternative.
+        const s4uHasAlts=!!(c.daddy||c.ntv||c.vv||c.vavoo||c.vid6||c.vid7);
+        if (s4uHasAlts) {
+          log('s4u '+c.slug+' ponte KO e canale con alternative: passo al fallback di /live');
+          return null;
+        }
+        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker');
       }
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
@@ -3937,7 +4006,8 @@ async function live(u,P,env,legacy) {
             markSrcNonLive(c.slug,'vavoo');   // v1.7: motivo ricordato per l'ultima chance
             noteVavooHostResult(false);
             vavooURLCache.delete(c.slug);
-            return null;   // l'ULTIMA CHANCE di live() serve il backend in ritardo (v2.3: niente migrazione provider)
+            invalidatePlCacheForLoop(c.slug,'vavoo');   // v2.4: via anche la finestra in ritardo: il canale NON resta appiccicato al backend vecchio (es. rai-1 a 7273s), il poll dopo serve l'alternativa FRESCA
+            return null;   // il tryList del poll prova le alternative del canale; tutte KO -> ULTIMA CHANCE serve il ritardato
           }
           const lastFlip=vavooLagFlipAt.get(c.slug)||0;
           // v2.2: NO FLIP-STORM. Se l'ultimo flip ha ritrovato LO STESSO backend
@@ -3983,6 +4053,7 @@ async function live(u,P,env,legacy) {
             markSrcNonLive(c.slug,'vavoo');
             noteVavooHostResult(false);
             vavooURLCache.delete(c.slug);
+            invalidatePlCacheForLoop(c.slug,'vavoo');   // v2.4: come il blocco non-live: la finestra in ritardo non incatena il canale
             return null;   // il tryList del poll estende su daddy/ntv/s4u
           }
           if (lagNow!=null && lagNow>VAVOO_LAG_OK)
@@ -4014,6 +4085,19 @@ async function live(u,P,env,legacy) {
       // senza HEVC passano dal fixer (strict264 -> /seg converte H265->H264
       // via ffmpeg sul PC di casa, v2.1).
       if (lastHevc) {
+        // v2.4 (ristabilito da v1.9): solo backend H265 ma il canale HA
+        // alternative H264 mappate -> fallback sulle SUE alternative. Il
+        // fixer H264 (v2.1) resta per i canali SENZA alternative e per i
+        // player strict264 su canali senza scelta.
+        const hevcHasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
+        if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag)) {
+          segStat.hevcFallback=(segStat.hevcFallback||0)+1;
+          noteH265(c.slug+'|vavoo',true);
+          whyMsg='vavoo '+c.slug+': solo backend H265 (il canale ha alternative H264)';
+          log('vavoo '+c.slug+': solo backend H265 con alternative: fallback provider H264');
+          markSrcDead(c.slug,'vavoo');
+          return null;   // il tryList del poll prova le alternative del canale
+        }
         segStat.hevcServe++;
         noteH265(c.slug+'|vavoo',true);
         log('vavoo '+c.slug+': nessun backend H264 (audio ok, senza alternative): servito H265 comunque');
@@ -4176,8 +4260,8 @@ async function live(u,P,env,legacy) {
       }
       if (!du||!txt||txt.indexOf('#EXTM3U')<0) {
         daddyCache.delete(c.daddy);
-        // v2.3: whyMsg con firma 'playlist KO dopo' (pattern fonte-morta):
-        // fail-fast 45s + sonda bg ogni 5s, NESSUN fallback provider.
+        // whyMsg con firma 'playlist KO dopo' (pattern fonte-morta, v18):
+        // fail-fast 45s + sonda bg + fallback sulle alternative del canale (v2.4).
         whyMsg='daddy '+c.slug+' playlist KO dopo (catena diretta)';
         cbRecordFail(c.slug,'daddy'); return null;
       }
@@ -4191,10 +4275,16 @@ async function live(u,P,env,legacy) {
       if (pchk.isMaster) {
         const v=masterCodecVerdict(txt);
         if (v.onlyHevc) {
-          // v2.3: master solo-HEVC: si SERVE (niente fallback provider, ogni
-          // canale ha il suo). Il memo H265 fa scattare il fixer H265->H264
-          // sui player strict264 (v2.1); i player con HEVC lo vedono directo.
           noteH265(c.slug+'|daddy',true); segStat.hevcBlock++;
+          // v2.4 (ristabilito da v1.9): master solo-HEVC con alternative
+          // H264 mappate -> fallback; senza alternative si serve + fixer.
+          const hevcHasAlt=['vavoo','ntv','s4u'].some(ap=>hasId(ap));
+          if (hevcHasAlt && !(ctxIn&&ctxIn.forceLag)) {
+            whyMsg='daddy '+c.slug+': master solo H265 (il canale ha alternative H264)';
+            log('daddy '+c.slug+': master solo H265 con alternative: fallback provider H264');
+            markSrcDead(c.slug,'daddy');
+            return null;
+          }
           log('daddy '+c.slug+': master solo H265: servito (fixer H264 per i player strict264)');
         }
       }
@@ -4257,7 +4347,12 @@ async function live(u,P,env,legacy) {
     // WARM_KEEP_MS (45s) mentre il mini-pump rinfresca in background: mai
     // piu' 503 o cambi provider mid-play (i flip vavoo->daddy con seq che
     // saltava da 17977158xx a 90xx erano QUESTO).
-    const cacheCands=[[chosen,ckOf(chosen)]];   // v2.3: SOLO il provider fisso del canale (niente serve cross-provider: ogni canale ha il suo)
+    const cacheCands=[[chosen,ckOf(chosen)]];
+    // v2.4 (ristabilito): anche la FINESTRA dell'alternativa servita di recente
+    // (lastWin): chi riprende un canale in fallback riparte SUBITO dalla
+    // finestra gia' calda del provider che lo sta servendo, non da zero.
+    const lw0=lastWin.get(winKey);
+    if (lw0&&lw0.prov&&lw0.prov!==chosen) cacheCands.push([lw0.prov,ckOf(lw0.prov)]);
     for (const [prov0,ck0] of cacheCands) {
       // v1.5: morte dichiarata batte cache. Un provider memoizzato 'fonte
       // morta' (srcDead 45s) NON viene servito da cache neanche se la sua
@@ -4342,28 +4437,56 @@ async function live(u,P,env,legacy) {
   let lastErr='nessun provider provato';
   let firstErrObj=null;
   // v1.4: whyMsg e' ora dichiarata in cima a live() (fix TDZ, vedi baseCtx).
-  // v2.3: NESSUNA CASCATA (richiesta esplicita: 'ogni canale ha il suo
-  // provider'). tryList = SOLO il provider scelto (?p= o c.prov), MAI
-  // estensione su altri provider, nemmeno a fonte dichiarata morta. Cosi' il
-  // guasto di un provider resta confinato ai canali che lo usano: quando i
-  // backend vavoo morivano, i canali vavoo si riversavano TUTTI su daddy/ntv
-  // (v18) e intasavano i ponti = anche i canali daddy/ntv VERI non partivano.
-  // La fonte morta si memoizza 45s (fail-fast: 503 pulito subito, niente
-  // attese da 28s) e una sonda in bg ogni 5s verifica se e' tornata: appena
-  // guarisce, bridgeServe/emitPlaylist puliscono il memo e il canale riparte.
+  // v2.4: FALLBACK RISTABILITO, SENZA CASCATA. La v2.3 aveva rimosso OGNI
+  // fallback e sul deploy reale il risultato e' stato il buio ('non si vede
+  // niente'): la catena diretta daddy dagli IP Cloudflare e' KO e i 19 canali
+  // ?p=daddy + i 2 s4u erano morti TUTTI. Ora:
+  //   - il provider fisso (c.prov / ?p=) resta IL PRIMARIO: si prova SEMPRE
+  //     per primo e si RIPRENDE il canale da solo appena guarisce (la sonda
+  //     bg ogni 5s pulisce la memo appena la fonte torna);
+  //   - se la FONTE del canale e' dichiarata morta, il canale usa le SUE
+  //     alternative mappate (c.daddy/c.ntv/c.vv...), ordinate per salute;
+  //   - ANTI-CASCATA v18 (39 canali che invadono il provider altrui): CAP
+  //     di 8 canali per provider in fallback attivo (90s), oltre il cap 503
+  //     pulito. I canali VERI di quel provider non vengono piu' soffocati.
+  const ALT_ORDER=['daddy','vavoo','ntv','s4u'];
+  const altListOf=()=>ALT_ORDER.filter(ap=>ap!==chosen&&hasId(ap));
+  const orderedAlts=()=>{
+    const alts=altListOf();
+    // v2.4: salute del provider (per-isolate): chi ha appena servito passa
+    // prima; chi ha 2+ KO di fila senza successi recenti finisce in coda
+    // (resta provabile: e' solo ordine, mai esclusione).
+    const score=p=>{ const h=provHealth.get(p); if (!h) return 1; if (h.streak>=2 && Date.now()-h.ko<45000 && (!h.ok||h.ko>h.ok)) return 0; return h.ok?2:1; };
+    return alts.sort((a,b)=>score(b)-score(a));
+  };
   const tryList=[chosen];
+  const extendTryList=()=>{
+    for (const ap of orderedAlts()) {
+      if (tryList.includes(ap)) continue;
+      if (fbCount(ap)>=FALLBACK_CAP) { log('fallback '+ap+' pieno (cap '+FALLBACK_CAP+'): '+c.slug+' resta sul suo provider'); continue; }
+      tryList.push(ap);
+    }
+  };
   for (let ti=0; ti<tryList.length; ti++) {
     const prov=tryList[ti];
-    // v2.3: fonte dichiarata morta in un poll precedente (memo 45s): salto
-    // immediato (niente provider alternativo) + sonda bg di auto-guarigione.
+    if (ti>0) {
+      segStat.srcFallback=(segStat.srcFallback||0)+1;
+      log('FALLBACK '+c.slug+': '+prov+' (fonte '+tryList[0]+' morta)');
+    }
+    // v2.3->v2.4: fonte morta (memo 45s): salto immediato + sonda bg di
+    // auto-guarigione (che pulisce la memo appena la fonte torna).
     if (srcDeadHit(c.slug,prov)) {
       lastErr=prov+' fonte morta (memo)';
       roomRecordFail(c.slug,prov);
+      // v2.3: sonda bg ogni 5s sulla fonte morta (auto-guarigione: appena la
+      // sonda serve, emitPlaylist pulisce la memo e il canale torna al suo
+      // provider PRIMARIO al poll dopo — il fallback non e' mai definitivo).
       const dk=c.slug+'|'+prov, dnow=Date.now();
       if (dnow-(deadProbeAt.get(dk)||0)>5000) {
         deadProbeAt.set(dk,dnow);
-        try { bg(async()=>{ try { await withTimeout(provs[prov]({refresh:true}),20000,'deadprobe'); } catch (e) {} }); } catch (e2) {}
+        try { bg(async()=>{ try { const rp=await withTimeout(provs[prov]({refresh:true}),20000,'deadprobe'); if (!rp) provNote(prov,false); } catch (e) { provNote(prov,false); } }); } catch (e2) {}
       }
+      extendTryList();
       continue;
     }
     // v13.1: budget/deadline per provider (s4u: 65/70s, altri: 28/30s)
@@ -4372,24 +4495,59 @@ async function live(u,P,env,legacy) {
     const provTimeout=isS4U?PROV_TIMEOUT_S4U:PROV_TIMEOUT_MS;
     const remaining=provDeadline-(Date.now()-t0Live);
     if (remaining<3000) break;
+    // v2.4: s4u in FALLBACK solo con budget sufficiente: senza ponte la
+    // catena gate+watch richiede 30-60s (avviarla con 10s rimasti = solo
+    // spreco); col ponte configurato basta poco (il ponte serve in 1-2s).
+    if (ti>0 && prov==='s4u') {
+      const hasS4uBridge=s4uBridgePool(env).length>0;
+      if ((!hasS4uBridge&&remaining<25000)||(hasS4uBridge&&remaining<6000)) {
+        lastErr='s4u fallback saltato: budget rimasto '+Math.round(remaining/1000)+'s';
+        continue;
+      }
+    }
+    // v2.4: il primario non si mangia TUTTO il budget quando il canale ha
+    // alternative: 12s restano per il fallback (v2.3: catena daddy appesa
+    // per 28s = 503 senza manco arrivare a provare ntv/vavoo).
+    let effTimeout=Math.min(provTimeout,remaining);
+    if (ti===0 && tryList.length===1 && altListOf().length) effTimeout=Math.min(effTimeout,Math.max(12000,remaining-12000));
     try {
-      const res=await withTimeout(provs[prov]({}),Math.min(provTimeout,remaining),prov+' timeout');
-      if (res) { srcDeadMap.delete(c.slug+'|'+prov); swrPoll(pumpSpecOf(prov)); return res; }
+      const res=await withTimeout(provs[prov]({}),effTimeout,prov+' timeout');
+      if (res) {
+        provNote(prov,true);
+        srcDeadMap.delete(c.slug+'|'+prov);
+        if (ti>0) {   // v2.4: servito da alternativa: stanza attiva sul SERVING provider
+          activateRoom(c.slug,prov);
+          fallbackActive.set(c.slug+'|'+prov,Date.now());
+          segStat.fbServe=(segStat.fbServe||0)+1;
+          log('FALLBACK OK '+c.slug+': servito da '+prov+' (primario '+tryList[0]+')');
+        }
+        swrPoll(pumpSpecOf(prov));
+        return res;
+      }
+      provNote(prov,false);
       lastErr=whyMsg||(prov+': null');
       roomRecordFail(c.slug,prov);
-      // v2.3: NESSUN FALLBACK provider (ogni canale ha il suo). Il memo 45s e'
-      // fail-fast (503 pulito subito, niente attese da 28s) + sonda bg che
-      // guarisce da sola (v. loop tryList). Il fail-fast resta attivo:
-      // vavooDeadMap 20s, CB, emergency serve.
-      if (srcDeadVerdict(prov,lastErr)) { markSrcDead(c.slug,prov); if (/backend non-live/.test(String(lastErr))) markSrcNonLive(c.slug,prov); }
+      // v2.0 (ristabilito v2.4): la 'morte dichiarata' si memoizza SOLO se il
+      // canale ha alternative mappate (il memo serve al FALLBACK; senza
+      // alternative servirebbe solo a buttare la cache buona e sparare 503
+      // per 45s — visto dal vivo su rai-1/canale-5/tv8). Il fail-fast resta.
+      // v2.4: le alternative si provano SEMPRE dopo un KO del primario (anche
+      // senza 'verdetto di morte': un timeout non deve lasciare il canale al
+      // buio quando il canale HA alternative — v18 lo escludeva, ma e' la
+      // causa dei 'non si vede niente' su primari lenti tipo vavoo 12-21s).
+      if (srcDeadVerdict(prov,lastErr)) { if (altListOf().length) markSrcDead(c.slug,prov); if (/backend non-live/.test(String(lastErr))) markSrcNonLive(c.slug,prov); }
+      extendTryList();
     } catch (e) {
       const msg=e&&e.message?e.message:String(e);
+      provNote(prov,false);
       lastErr=prov+': '+msg;
       roomRecordFail(c.slug,prov);
       if (!firstErrObj&&/FREEZE/i.test(msg)) firstErrObj=msg;
       if (msg.indexOf('timeout')>=0) cbRecordFail(c.slug,prov);
-      // v2.3: memo fonte-morta incondizionato (fail-fast + sonda bg)
-      if (srcDeadVerdict(prov,msg)) { markSrcDead(c.slug,prov); }
+      // v2.4: come sopra — memo morte solo a verdetto, ma alternative sempre
+      // provate dopo il KO (timeout compreso: la7 vavoo 18s -> daddy serve).
+      if (srcDeadVerdict(prov,msg)) { if (altListOf().length) markSrcDead(c.slug,prov); }
+      extendTryList();
     }
   }
 
@@ -4454,10 +4612,10 @@ async function live(u,P,env,legacy) {
 
   // v13.0: errore PULITO HTTP 503 (prima: 200 + testo = il player apriva la
   // "playlist" di testo e restava NERO senza dire niente).
-  // v2.3: il 503 riguarda SOLO il provider fisso del canale (nessuna cascata):
-  // gli altri canali sui LORO provider non c'entrano e non vengono toccati.
+  // v2.4: il 503 arriva solo dopo primario E alternative del canale KO (o CAP
+  // raggiunto): gli altri canali sui LORO provider non c'entrano.
   return R('ERRORE 503: provider '+chosen.toUpperCase()+' KO per '+c.name+
-    ' (v2.3: provider fisso, nessuna cascata su altri provider). Ultimo: '+lastErr+
+    ' (e alternative del canale KO o piene). Ultimo: '+lastErr+
     '\nLa fonte si riporta su da sola (sonda ogni 5s). Riprova tra qualche secondo. Dettagli: /why?ch='+c.slug,503,TXT());
 }
 
@@ -5893,7 +6051,7 @@ function debug() {
     'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
     'v1.1 PLCACHE CONDIVISA (Cache API): put='+plApiStat.put+' hit='+plApiStat.hit+' miss='+plApiStat.miss+' dead='+plApiStat.dead+' | warm vavoo salvati: guardare /cron',
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
-    'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback serviti: '+(segStat.srcFallback||0)+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
+    'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'FIXER H264 (v2.1): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(Date.now()<fixerDeadUntil?' | OFFLINE, riprova tra '+Math.ceil((fixerDeadUntil-Date.now())/1000)+'s':''),
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
@@ -5995,6 +6153,23 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
+'v2.4 (25/12/2026): FIX "NON SI VEDE NIENTE" (v2.3 aveva rimosso TROPPO).',
+'      Sul deploy reale la catena diretta DADDY dagli IP Cloudflare e\' KO',
+'      (403 edge) e S4U da seg 403: senza fallback, 19 canali daddy + 2 s4u',
+'      erano MORTI. Ora: (1) il provider fisso resta IL PRIMARIO (si prova',
+'      sempre per primo e si riprende il canale quando guarisce) ma il canale',
+'      torna a usare le SUE alternative mappate a fonte morta;',
+'      (2) ANTI-CASCATA VERA: max 8 canali per provider in fallback attivo',
+'      (90s) — un provider che muore non viene piu\' invaso da 39 canali,',
+'      i canali VERI di quel provider respirano; alternative ordinate per',
+'      salute del provider; 12s di budget riservati al fallback;',
+'      (3) DADDY: al 403 della playlist si cambia EDGE dentro la catena',
+'      (fino a 3 draw per base, edge KO in memo 10min) invece di buttare',
+'      tutto; budget catena 6->12 (con 6 provava UNA sola base: regressione',
+'      v2.3); (4) VAVOO non-live/in-ritardo con alternative: invalidata anche',
+'      la finestra in cache (il canale non resta incatenato per ore a un',
+'      backend in ritardo tipo rai-1 a 7273s); (5) H265: fallback su',
+'      alternative H264 del canale (fixer H264 solo per canali senza scelta).','',
 'v2.3 (25/12/2026): FIX DADDY/NTV LENTI O MORTI + EFFETTO CASCATA RIMOSSO.',
 '      (1) OGNI CANALE HA IL SUO PROVIDER: rimossa la migrazione vavoo->',
 '      daddy->ntv a fonte morta. Quando un provider va giu\', muoiono SOLO i',
@@ -6049,11 +6224,11 @@ function uso(P) { return [VER,'',
 '      con rilevamento HEVC, soglia non-live vavoo 600s->240s, lag s4u leggibile.',
 '',
     'PROVIDERS: s4u (Sports4U, via ponte) | ntv | vavoo | daddy','',
-    'v13.0:    NESSUNA CASCATA: ogni canale ha un provider FISSO (campo',
-    '          prov). ?p=<provider> singolo opzionale (solo se mappato).',
-    '          Provider KO -> HTTP 503 pulito (niente schermo nero),',
+    'v13.0/v2.4: provider FISSO primario (campo prov). ?p=<provider> singolo',
+    '          opzionale (solo se mappato). A fonte morta: alternative del',
+    '          canale con CAP anti-invasione (v2.4). Provider KO -> 503 pulito,',
     '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
-    '  /live?ch=<slug>                provider FISSO del canale (nessun fallback)',
+    '  /live?ch=<slug>                provider FISSO del canale (alternative solo a fonte morta)',
     '  /live?ch=<slug>&nf=1           forza il resolve (salta le cache SWR)',
     '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
     '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
