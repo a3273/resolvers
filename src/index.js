@@ -1,25 +1,44 @@
 // ============================================================================
-// TVNOW-CF v2.8 - HD SEMPRE H264 ALLA STESSA QUALITA' (720p/1080p DAL PC) (27/12/2026)
-//   Sintomo: 'alcuni canali sono ancora H265 perche' hanno il 1080p'. Erano i
-//   canali con piu' varianti: la memo H265 e' per canale|provider, la sonda
-//   seguiva la variante 720p H264 e segnalava il canale 'H264' = i pezzi 1080p
-//   H265 passavano al player SENZA mai toccare il PC. In piu' il master
-//   buttava via TUTTE le varianti HEVC appena ne esisteva una H264 (anche
-//   360p): il 1080p spariva.
-//   (1) SBIRCIATA PEZZO PER PEZZO in /seg: si leggono 128KB di OGNI pezzo e
-//       si guarda il codec DAVVERO (niente piu' fiducia nelle memo): H265 ->
-//       il pezzo intero va al PC e torna H264 alla STESSA risoluzione; H264
-//       -> i 128KB letti + il resto in streaming (content-length invariato,
-//       zero carico extra). Vale per OGNI player (VLC, app TV, browser).
-//   (2) IL 1080p NON SI BUTTA VIA: nel master una variante HEVC si toglie
-//       SOLO se c'e' una H264 almeno altrettanto alta (prima: tutte fuori).
-//       Cosi' il player prende il 1080p H265 e il fixer lo ridà H264 uguale.
-//   (3) 'Range: bytes=0-' = il player vuole tutto il pezzo: si serve l'intero
-//       200 (convertito se serve) invece del 206 non convertibile.
-//   (4) s4u: nei feed vince la qualita' (1080p H265 > 720p H264, il PC
-//       converte); H264 nativo solo a parita' di qualita'.
-//   Tutto v2.7 (pause per canale, self-check, convergenza di default,
-//   riparazione corrotti, hevc=1 opt-out) resta al suo posto.
+// TVNOW-CF v2.9 - NUOVI ID VAVOO (6)/(7): IL WORKER SCEGLIE IL PIU' VELOCE (28/12/2026)
+//   Richiesta: 'sul sito geil.to (vavoo) sono usciti i nuovi id (6) e (7):
+//   trovi i nuovi id, testa i canali interessati sia con (6) che con (7) e
+//   poi sara' il worker a scegliere quello piu' veloce e quello che
+//   funziona meglio'. Fatto, su tutte e due le parti:
+//   (1) NUOVI ID, TESTATI UNO A UNO (113 probe play3+playlist+sonda): il
+//       catalogo ufficiale vavoo/geil pubblica ora ENTRAMBE le generazioni
+//       per quasi tutti i canali. CHANNELS ha i vid6/vid7 nuovi dove
+//       mancavano: rai-1/2/3 e canale-5 (tutte e due), sky-atlantic,
+//       sky-uno, sky-arte, la7, 20-mediaset, rete-4, mediaset-extra, tv8,
+//       nove (7), rai-4/5/sport/news-24 (6), sky-crime (6),
+//       sky-cinema-collection (6), eurosport-2 (6), super-tennis (6 nuova),
+//       caccia-e-pesca (6). Tolti gli id RITIRATI dal catalogo (morti in
+//       TUTTI i test): rsi-la-1 vecchio (6) 2455610203.
+//   (2) IL WORKER SCEGLIE IL PIU' VELOCE (logica nuova nel resolve play3):
+//       ogni candidato porta la sua GENERAZIONE ((6)/(7)) e l'ordine non e'
+//       piu' fisso [catalogo,7,6]: vince la generazione che HA FUNZIONATO
+//       l'ultima volta (vavooHealth, prima era codice morto mai collegato),
+//       l'altra resta dietro come riserva; un catId NUOVO (generazione
+//       futura) resta primo come nel v2.8. 3 KO di fila di una generazione
+//       -> preferenza all'altra (recordVavooFail collegato). E una volta
+//       ogni 15' per canale, in background (zero attesa per l'utente), si
+//       SONDA l'altra generazione: se valida ed e' almeno il 25% piu'
+//       veloce della vincente, la preferenza si sposta da sola
+//       (vavooGenSpeedProbe, chiave cache 'vavooProbe|' separata per non
+//       avvelenare plFetchCache del flusso servito).
+//   (3) LA7d Torna: rimossa nella v1.0 perche' viveva solo sul provider
+//       defunto; il catalogo 28/12 ha l'id (6) vivo (test: H264 1920x1080,
+//       audio ita). dazn-2/dazn-4 NON tornano: dazn-2 morto in tutti i
+//       test, dazn-4 dichiara audio eng (la guardia lingua lo respinge).
+//   (4) MAPPA CATALOGO GEN-AWARE: vavooMapFetchFresh ora preferisce la
+//       generazione piu' ALTA a parita' di nome ((7) attuale, (6) riserva,
+//       (1) vecchia) perche' il catalogo porta tutte e due e l'ordine nel
+//       file non e' garantito. La mappa pre-baked e' rigenerata dal
+//       catalogo 28/12 (Italy completa, 344 voci, preferenza
+//       (7)) e VAVOO_EXTRA_BAKED resta SOLO per i nomi senza voce Italy
+//       (sky-cinema-drama UK 2374872798, vivo nel test).
+//   Tutto v2.8 (sbirciata pezzo per pezzo in /seg, 1080p non buttato via
+//   nel master, Range: bytes=0- convertito, qualita' nei feed s4u) resta
+//   al suo posto, intatto.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -260,7 +279,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.8';
+const VER = 'TVNOW-CF v2.9';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -381,10 +400,12 @@ const CHANNELS = [
   // ha il canale (LIVE DURING EVENTS ONLY), testato vivo.
   { slug:'sky-sport-football', name:'Sky Sport Football', prov:'vavoo', s4u:'', ntv:'', vavoo:'sky sport football', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'1989309231' },
   // v1.0: RIMOSSI dazn-2/3/4/10/11, dazn-zona, dazn-zona-serie-a, la7d
+  // (v2.9: la7d TORNATA con il nuovo id vavoo (6); dazn-2 morto e dazn-4
+  //  audio eng nei test 28/12: restano fuori)
   // (vivevano solo sul provider defunto: nessuna alternativa in nessun provider).
   { slug:'dazn-1', name:'DAZN 1', prov:'daddy', s4u:'dazn.dazn.it', ntv:'877', vavoo:'dazn 1', vv:'1376440573d46b3d689e20', daddy:'877', dl:'', tvnow:'', vid6:'1376440573', vid7:'' },
   { slug:'eurosport-1', name:'Eurosport 1', prov:'daddy', s4u:'', ntv:'878', vavoo:'eurosport 1', vv:'34480753177564a146da63', daddy:'878', dl:'euro1it', tvnow:'', vid6:'3481346857', vid7:'3448075317' },
-  { slug:'eurosport-2', name:'Eurosport 2', prov:'daddy', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'', vid7:'2317684453' },
+  { slug:'eurosport-2', name:'Eurosport 2', prov:'daddy', s4u:'', ntv:'879', vavoo:'eurosport 2', vv:'23176844530f9ee58ada3e', daddy:'879', dl:'euro2it', tvnow:'', vid6:'2283887097', vid7:'2317684453' },
   { slug:'sky-sport-serie-a', name:'Sky Sport Serie A', prov:'daddy', s4u:'', ntv:'', vavoo:'sky sport serie a', vv:'2077387085cfe0f64122dc', daddy:'880', dl:'', tvnow:'', vid6:'2077387085', vid7:'' },
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'daddy', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'daddy', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
@@ -392,37 +413,40 @@ const CHANNELS = [
   { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'vavoo', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
   { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'vavoo', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
   { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'vavoo', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
-  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'', vid7:'3525837057' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'1759653413', vid7:'3525837057' },
   { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'vavoo', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
   { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'daddy', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
   { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'daddy', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'vavoo', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
-  { slug:'sky-crime', name:'Sky Crime', prov:'daddy', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-crime', name:'Sky Crime', prov:'daddy', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'354961873', vid7:'' },
   { slug:'sky-serie', name:'Sky Serie', prov:'daddy', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
-  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-1', name:'RAI 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-2', name:'RAI 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-3', name:'RAI 3', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2179822223' },
-  { slug:'rai-5', name:'RAI 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3163380543' },
+  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'1421393119', vid7:'1482866609' },
+  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'2130523218', vid7:'322024849' },
+  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'1806815496', vid7:'1902695925' },
+  { slug:'rai-1', name:'RAI 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'875922788', vid7:'1225653759' },
+  { slug:'rai-2', name:'RAI 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'1939210164', vid7:'246253359' },
+  { slug:'rai-3', name:'RAI 3', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'1324733956', vid7:'869117599' },
+  { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4241820180', vid7:'2179822223' },
+  { slug:'rai-5', name:'RAI 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'3249873828', vid7:'3163380543' },
   { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
-  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2239645272' },
-  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'', vid7:'' },
+  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
+  { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'2272923972', vid7:'2239645272' },
+  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'' },
+  // v2.9: LA7d Torna (rimossa v1.0: viveva solo sul provider defunto). Catalogo
+  // 28/12: id generazione (6) vivo, test H264 1920x1080 audio ita.
+  { slug:'la7d', name:'LA7d', prov:'vavoo', s4u:'', ntv:'', vavoo:'la 7 d', vv:'', daddy:'', dl:'', tvnow:'', vid6:'881846038', vid7:'' },
   { slug:'italia-1', name:'Italia 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'italia 1', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'663536394', vid7:'' },
-  { slug:'canale-5', name:'Canale 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'rete-4', name:'Rete 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rete 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2235732004' },
-  { slug:'mediaset-extra', name:'Mediaset Extra', prov:'vavoo', s4u:'', ntv:'', vavoo:'mediaset extra', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3752182478' },
-  { slug:'tv8', name:'TV8', prov:'vavoo', s4u:'', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2706291008' },
-  { slug:'nove', name:'NOVE', prov:'vavoo', s4u:'', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'' },
-  { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'2455610203', vid7:'2290395046' },
+  { slug:'canale-5', name:'Canale 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'1534161807', vid7:'1101559666' },
+  { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'1230338185', vid7:'' },
+  { slug:'rete-4', name:'Rete 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rete 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4198218214', vid7:'2235732004' },
+  { slug:'mediaset-extra', name:'Mediaset Extra', prov:'vavoo', s4u:'', ntv:'', vavoo:'mediaset extra', vv:'', daddy:'', dl:'', tvnow:'', vid6:'477466531', vid7:'3752182478' },
+  { slug:'tv8', name:'TV8', prov:'vavoo', s4u:'', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4038365720', vid7:'2706291008' },
+  { slug:'nove', name:'NOVE', prov:'vavoo', s4u:'', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'1574591400' },
+  { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2290395046' },
   { slug:'rsi-la-2', name:'RSI La 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
   { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', s4u:'', ntv:'', vavoo:'sport italia', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2881739927' },
-  { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', s4u:'', ntv:'', vavoo:'super tennis', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'3009377513', vid7:'558282118' },
-  { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'vavoo', s4u:'', ntv:'', vavoo:'pesca e caccia', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'3124512993' }
+  { slug:'super-tennis', name:'Super Tennis', prov:'vavoo', s4u:'', ntv:'', vavoo:'super tennis', vv:'300937751365646200d097', daddy:'', dl:'', tvnow:'', vid6:'3213195143', vid7:'558282118' },
+  { slug:'caccia-e-pesca', name:'Caccia e Pesca', prov:'vavoo', s4u:'', ntv:'', vavoo:'pesca e caccia', vv:'', daddy:'', dl:'', tvnow:'', vid6:'3639213638', vid7:'3124512993' }
 ];
 const ALIASES = {
   'dazn':'dazn-1','serie-a':'sky-sport-serie-a',
@@ -860,10 +884,13 @@ function invalidatePlCacheForLoop(slug,prov) {
 }
 
 // --- VAVOO HEALTH ----------------------------------------------------------
+// v2.9: default prefer7 TRUE = generazione (7) attuale provata prima quando
+// non c'e' ancora storia (il catalogo 28/12 porta (6) e (7) per quasi tutti:
+// la preferenza si aggiorna poi da sola con l'esperienza, vedi sotto).
 function getVavooHealth(slug) {
   const h=vavooHealth.get(slug);
-  if (!h) return {prefer7:false,t:0,fails6:0,fails7:0};
-  if (Date.now()-h.t>VAVOO_HEALTH_TTL) { vavooHealth.delete(slug); return {prefer7:false,t:0,fails6:0,fails7:0}; }
+  if (!h) return {prefer7:true,t:0,fails6:0,fails7:0};
+  if (Date.now()-h.t>VAVOO_HEALTH_TTL) { vavooHealth.delete(slug); return {prefer7:true,t:0,fails6:0,fails7:0}; }
   return h; }
 function updateVavooHealth(slug,num) {
   const h=getVavooHealth(slug);
@@ -882,6 +909,41 @@ function recordVavooFail(slug,idNum) {
   if (h.fails6>=3) h.prefer7=true;
   if (h.fails7>=3) h.prefer7=false;
   vavooHealth.set(slug,h); }
+
+// v2.9: SONGA COMPARATIVA IN BACKGROUND (il 'worker sceglie il piu' veloce').
+// Dopo un resolve riuscito, UNA volta ogni VAVOO_HEALTH_TTL per canale, si
+// prova in background L'ALTRA generazione (redirect play3 + playlist): se
+// valida ed e' almeno il 25% piu' veloce della generazione che ha appena
+// servito, la preferenza si sposta da sola. Zero attesa per l'utente (bg =
+// waitUntil), costo 2-3 fetch. La playlist della sonda usa una chiave
+// SEPARATA ('vavooProbe|') per non toccare la cache del flusso servito.
+const vavooGenProbeAt = new Map();   // cacheKey -> t ultima sonda comparativa
+function vavooGenSpeedProbe(cacheKey,cands,winnerGen,winMs) {
+  try {
+    if (!cacheKey||!winnerGen) return;
+    const other=cands.find(x=>x.gen&&x.gen!==winnerGen);
+    if (!other) return;
+    const last=vavooGenProbeAt.get(cacheKey)||0;
+    if (Date.now()-last<VAVOO_HEALTH_TTL) return;   // max 1 sonda ogni 15' per canale
+    vavooGenProbeAt.set(cacheKey,Date.now());
+    bg(async()=>{
+      try {
+        const t0=Date.now();
+        const u=vavooFixIpUrl(await vavooPlay3Url(other.id));
+        if (!u) return;
+        const t=await fetchUpstreamPl('vavooProbe|'+cacheKey,u,vavooHeaders({'User-Agent':'VAVOO/1.0'}),10000);
+        const ms=Date.now()-t0;
+        if (t&&String(t).indexOf('#EXTM3U')>=0&&ms<Math.max(1500,Math.round(winMs*0.75))) {
+          const h=getVavooHealth(cacheKey);
+          h.t=Date.now(); h.prefer7=(other.gen===7); h.fails6=0; h.fails7=0;
+          vavooHealth.set(cacheKey,h);
+          vavooURLCache.delete(cacheKey);   // il prossimo resolve riparte dalla gen piu' veloce
+          log('vavoo '+cacheKey+': gen ('+other.gen+') piu\' veloce ('+ms+'ms vs '+winMs+'ms): preferenza spostata');
+        }
+      } catch (e) {}
+    });
+  } catch (e) {}
+}
 
 // v1.1: CACHE PLAYLIST CROSS-ISOLATE via Cache API. Il problema misurato:
 // plCache vive SOLO nella memoria di una isolate, ma i poll del player
@@ -2769,19 +2831,26 @@ const vavooMapGet = () => (vavooMap.map&&Date.now()-vavooMap.t<VAVOO_MAP_TTL)?va
 // attuale (il vecchio 3897711086 di golf e' morto, qui c'e' il 2717740015).
 const VAVOO_CAT_URL='https://www2.vavoo.to/live2/index?countries=all&output=json';
 // v1.8: mappa vavoo pre-baked (Italy completa + nomi del worker da altri gruppi),
-// generata dal catalogo ufficiale. Sostituisce il fetch+parse del catalogo
+// generata dal catalogo ufficiale. v2.9: rigenerata dal catalogo 28/12 con
+// preferenza di generazione (7) > (6) > (1) (stessa logica gen-aware del
+// refresh in vavooMapFetchFresh). Sostituisce il fetch+parse del catalogo
 // da 1,27MB/9004 voci che faceva superare il limite CPU del piano Free
 // (error 1102 sui canali vavoo). Il refresh in background la aggiorna in
 // Cache API (VAVOO_MAP_API_URL) con i dati freschi del catalogo.
 const VAVOO_IT_BAKED = {
   "111-tv":"1600139819",
   "12-tv-parma":"631792369",
+  "20-mediaset":"1230338185",
   "27-twenty-seven":"608774683",
+  "27-twentyseven":"80896559",
   "51-cusano-italia-tv":"4124613557",
   "51-radio-tv":"4216245552",
+  "7-gold":"195163217",
+  "70-80-it":"3701871205",
   "a3":"445158856",
+  "aci-sport-tv":"1351631603",
   "alice":"3312954721",
-  "alma-tv":"4131113723",
+  "alma-tv":"2616675128",
   "alto-adige-tv":"3066383415",
   "animal-planet":"1908877526",
   "antenna-2":"1751715519",
@@ -2790,44 +2859,46 @@ const VAVOO_IT_BAKED = {
   "arancia-tv":"1792428355",
   "arte-network":"430570853",
   "aurora-arte":"3234095135",
-  "avengers-grimm-channel":"1506307932",
   "baby-tv":"2265727942",
   "bbc-series":"1640233647",
   "bbc-top-gear-italy":"2330946937",
+  "bella-radio-tv":"1585005860",
   "bellla-monella-tv":"161144675",
-  "bianconera-juventus-tv":"829225574",
-  "blaze":"2532635659",
   "bloomberg-tv":"116299718",
   "bloomberg-tv-4k":"3911047486",
   "bloomberg-tv-emea-live-event":"2530106969",
   "boing":"3022771961",
+  "boing-plus":"3841982646",
+  "boomerang":"2705627802",
+  "byoblu":"3607765638",
   "caccia":"1692155417",
   "caccia-e-pesca":"3639213638",
   "cafe-tv-24":"4268413992",
   "camera-dei-deputati":"4253692893",
   "canale-122":"466718273",
+  "canale-2":"3914444703",
   "canale-2-altamura":"1251695137",
   "canale-21-extra":"2454558136",
-  "canale-21-lazio":"3674488455",
+  "canale-21-lazio":"4028475481",
   "canale-5":"1101559666",
   "canale-7":"996680722",
   "canale-8":"3107500995",
   "canale-88-madeinbo":"888430169",
   "canale-dieci":"1431729360",
-  "canale-telechiara":"3065008757",
   "cartoon-network":"1289777017",
   "cartoonito":"1907000512",
   "cartoonito-backup":"2178717282",
   "casa-italia-53":"3041825455",
   "cg-entertainment":"3881151331",
   "cg-grandi-film":"1754858967",
-  "cg-tv":"3966646125",
   "cielo":"3743894403",
-  "cine-34-mediaset":"1768670187",
+  "cine-34":"62558606",
   "classica":"64060922",
   "comedy-central":"433893159",
   "company-tv":"1225484664",
+  "cremona-1":"4137427510",
   "crime-inv":"1968339149",
+  "dazn-1":"1376440573",
   "dazn-2":"363506221",
   "dazn-4":"2599051149",
   "deakids":"3650430578",
@@ -2842,60 +2913,70 @@ const VAVOO_IT_BAKED = {
   "discovery-nove-backup":"626836488",
   "discovery-science":"3088028964",
   "dmax":"3803638765",
+  "ebs":"2042792269",
   "elive-tv-brescia":"590125569",
-  "entella-tv":"1371658771",
   "equ-tv":"2818586668",
   "espansione-tv":"539484419",
   "esperia-tv":"3525104604",
   "esperia-tv-18":"1812508372",
-  "etv-rete-7":"1493820217",
   "euro-indie-music-chart-tv":"3569731325",
   "euro-tv":"2523270410",
+  "euronews":"490955579",
   "eurosport-1":"3448075317",
   "eurosport-2":"2317684453",
+  "eurosport-4-timvision":"1668185301",
+  "eurosport-6-timvision":"3421031748",
+  "extra-tv":"3365697389",
   "failarmy":"458018069",
   "fano-tv":"1798700028",
   "fashiontv":"3255207570",
   "fm-italia":"651388134",
+  "fm-italia-tv":"32417864",
   "focus":"2982550433",
   "food-network":"2767861049",
   "fox":"563160609",
   "france-24-en":"2179686828",
+  "frisbee":"1995860185",
   "gambero-rosso":"2481284739",
   "gambero-rosso-hd":"2373121667",
   "giallo":"4060499455",
-  "gold-tv":"2854396316",
+  "globus-television":"2116902817",
   "grande-fratello":"1300189057",
   "hgtv":"4248997029",
   "history":"2134724757",
   "icaro-tv":"2392139008",
+  "inter-tv":"2973773076",
   "iris":"576490047",
-  "italia-2":"2062925095",
+  "italia-1":"663536394",
+  "italia-2":"1613543898",
   "italia-2-news":"3924446857",
   "italia-3":"1200985239",
   "italian-fishing-tv":"477083716",
   "iunior-tv":"4096393677",
   "k2":"11090349",
   "kiss-kiss":"3815726749",
+  "kiss-kiss-italia":"1370869299",
   "kiss-kiss-napoli":"3027903278",
-  "la-5":"84139639",
-  "la-7":"775530063",
-  "la-7-cinema":"1128388142",
+  "la-5":"1425667375",
+  "la-7":"2143522071",
   "la-7-d":"881846038",
   "la-c-onair":"1533131501",
+  "la-c-tv":"660106690",
   "la-nuova-tv":"3894526183",
   "la-tr3":"2210996603",
   "la-tr3-marsala":"3227373886",
   "lac-news-24":"372287300",
+  "lazio-style-channel":"205734525",
   "lazio-tv-13":"566527512",
   "le-cronache-tv":"273293889",
   "love-fm-tv":"3344963942",
   "m2o":"215827632",
   "m2o-tv":"1278984600",
   "maria-vision":"448530931",
-  "mavtv-europe":"185073504",
+  "mediaset-1":"633342961",
   "mediaset-20":"3134481201",
   "mediaset-extra":"3752182478",
+  "mediaset-iris":"23919988",
   "mediaset-italia":"1989562337",
   "mediaset-italia-2":"3538009430",
   "milan-tv":"3657217948",
@@ -2905,22 +2986,21 @@ const VAVOO_IT_BAKED = {
   "nat-geo":"179844839",
   "nat-geo-wild":"3229664409",
   "nautical":"4198788770",
-  "net-tv":"304085498",
+  "nick-jr":"380958472",
   "nickelodeon":"3073192195",
   "ol3-radio":"68102734",
   "onda-novara-tv":"2032058058",
   "onda-tv":"1641481816",
   "orler-tv":"3559987993",
   "padre-pio-tv":"355981260",
-  "parole-di-vita":"1727695336",
   "peer-tv-alto-adige":"1789522005",
-  "people-are-awesome":"1087345241",
+  "pesca":"714472867",
   "pesca-e-caccia":"3124512993",
   "premium-crime":"444768053",
   "prima-tv":"91764224",
   "primo-canale":"3497884599",
+  "primocanale":"2944239261",
   "quadrifoglio-tv":"2178753297",
-  "qvc-italia":"1232565681",
   "radio-101":"3724439861",
   "radio-105":"679401461",
   "radio-24":"1586498225",
@@ -2929,47 +3009,54 @@ const VAVOO_IT_BAKED = {
   "radio-capital":"421441745",
   "radio-freccia":"1711134994",
   "radio-ibiza-tv":"3663515423",
-  "radio-iglesias-sardegna":"1119525899",
   "radio-italia-trend-tv":"1569413917",
   "radio-italia-tv":"3965701937",
   "radio-monte-carlo":"3650422887",
   "radio-number-one":"2094391406",
   "radio-studio-delta-tv":"3921927915",
+  "radionorba-tv":"2627662768",
   "rai":"3582607806",
   "rai-1":"1225653759",
   "rai-2":"246253359",
   "rai-3":"869117599",
   "rai-4":"2179822223",
+  "rai-4k":"2049087681",
   "rai-5":"3163380543",
   "rai-gulp":"1803677691",
   "rai-movie":"1925964148",
   "rai-news-24":"2239645272",
   "rai-premium":"2828455552",
   "rai-scuola":"1886684667",
-  "rai-sport":"843891896",
+  "rai-sport":"2924135092",
   "rai-sport-live-during-events-only":"551730224",
   "rai-storia":"57338653",
+  "rai-world-premium":"1394404140",
   "rai-yoyo":"1890950169",
-  "rakuten-tv-asian-cinema-italy":"3214597554",
-  "rakuten-tv-crime-series-italy":"2528607377",
-  "rakuten-tv-drama-movies-italy":"3709565277",
-  "rakuten-tv-family-movies-italy":"3789878889",
+  "rakuten-action-movies":"3064811192",
+  "rakuten-comedy-movies":"1109372778",
+  "rakuten-tv-romance-movies-italy":"3147240888",
+  "rakuten-tv-sci-fi-italy":"93275560",
+  "rakuten-tv-top-movies-italy":"2181370916",
   "rds-social":"4031388312",
+  "rds-social-tv":"3656080408",
   "real-time":"2251241999",
-  "rei-tv":"3075118500",
+  "reggio-tv":"2165549789",
+  "rete-4":"4198218214",
+  "rete-8":"1070290151",
   "rete-oro":"3708836688",
   "rete-sole":"3692927513",
   "rete-tv-italia":"904571079",
-  "retebiella-tv":"109447913",
-  "rmc-101":"2209352147",
+  "rete-veneta":"1085172353",
   "rsi-la-1":"2290395046",
   "rsi-la-2":"3475299702",
   "rtc-telecalabria":"639406775",
   "rtl-102-5":"1729811452",
   "rtm":"958797744",
   "rtp-rete-televisiva":"4136045815",
+  "rttr":"3799362189",
   "rttr-tv":"1791879692",
   "rtv-san-marino":"2343767125",
+  "san-marino-rtv":"968665235",
   "senato-tv":"2895549551",
   "sky-arte":"1902695925",
   "sky-atlantic":"1482866609",
@@ -2980,15 +3067,20 @@ const VAVOO_IT_BAKED = {
   "sky-cinema-due":"2330574729",
   "sky-cinema-family":"3216516117",
   "sky-cinema-romance":"1281264885",
+  "sky-cinema-stories":"2451443049",
   "sky-cinema-suspense":"3060043751",
   "sky-cinema-uno":"1759625738",
   "sky-cinema-uno-24":"1699876530",
   "sky-crime":"354961873",
+  "sky-documentaries":"464281981",
   "sky-investigation":"1968640789",
   "sky-primafila-1":"1492183364",
   "sky-primafila-10":"2268489342",
-  "sky-primafila-12":"2221901869",
+  "sky-primafila-11":"3285185277",
   "sky-primafila-14":"187661709",
+  "sky-primafila-15":"911168573",
+  "sky-primafila-16":"1911500525",
+  "sky-primafila-18":"3470758028",
   "sky-primafila-2":"525374356",
   "sky-primafila-3":"573618724",
   "sky-primafila-4":"2416993844",
@@ -2999,12 +3091,18 @@ const VAVOO_IT_BAKED = {
   "sky-primafila-9":"1753260677",
   "sky-primafila-premiere-01":"2092474700",
   "sky-primafila-premiere-02":"991484828",
+  "sky-sport-24":"2775802255",
   "sky-sport-24-live-during-events-only":"3445562519",
   "sky-sport-arena":"2555960713",
   "sky-sport-calcio":"449990998",
+  "sky-sport-f1":"4246774056",
   "sky-sport-football-live-during-events-only":"1989309231",
-  "sky-sport-motogp":"2090703806",
+  "sky-sport-golf":"729945219",
+  "sky-sport-legend":"2613300769",
+  "sky-sport-max":"2066326916",
+  "sky-sport-moto-gp":"3036316886",
   "sky-sport-nba":"326825326",
+  "sky-sport-serie-a":"2077387085",
   "sky-sport-tennis":"78546677",
   "sky-sport-uno":"3192996672",
   "sky-sports-24":"3493607131",
@@ -3013,11 +3111,11 @@ const VAVOO_IT_BAKED = {
   "sky-super-tennis":"558282118",
   "sky-tg-24":"318057128",
   "sky-uno":"322024849",
+  "skyshowtime-1":"2873793231",
   "sport-italia":"2881739927",
   "sport-italia-solo-calcio-live-during-events-only":"830949486",
   "sportitalia-plus":"3342849313",
-  "sportitalia-solocalcio":"2198410339",
-  "st-europe-channel":"2356295928",
+  "star-life":"3946128844",
   "stereo-5-tv":"122008038",
   "super":"2900362153",
   "super-tennis":"3009377513",
@@ -3027,6 +3125,7 @@ const VAVOO_IT_BAKED = {
   "tele-abruzzo":"1873520896",
   "tele-chiara":"2521825076",
   "tele-friuli":"3551882344",
+  "tele-liguria-sud":"874797181",
   "tele-mantova":"4123851852",
   "tele-mia":"1206543036",
   "tele-tricolore":"2314613216",
@@ -3034,14 +3133,16 @@ const VAVOO_IT_BAKED = {
   "tele-tusciasabina-2000":"545707096",
   "tele-visa":"2670870857",
   "telearena":"4081561014",
-  "telearte":"2586615238",
   "telebari":"1362891370",
   "telebelluno":"3696520354",
   "telecitta":"2676235978",
   "telecolor":"1133239022",
+  "telefoggia":"2365107871",
   "telemantova":"1425327889",
   "telemia":"3243762931",
   "telemistretta":"1438440507",
+  "telemolise":"780186974",
+  "telenord":"2923215049",
   "telepace-1":"2876646700",
   "telepace-2":"3973472252",
   "telepace-3":"3518395980",
@@ -3050,6 +3151,8 @@ const VAVOO_IT_BAKED = {
   "telequattro":"1083984669",
   "telerama":"4017608910",
   "teleromagna":"2794392244",
+  "telespazio-tv":"386765643",
+  "teletricolore":"2521763009",
   "teletutto":"3271666551",
   "tg-com-24":"1785098768",
   "tg-norba-24":"3413557893",
@@ -3057,38 +3160,31 @@ const VAVOO_IT_BAKED = {
   "top-calcio-24":"3835549326",
   "top-crime":"3420407456",
   "trg-media":"3020951967",
-  "trsport":"361314062",
+  "tv-2000":"1949044924",
   "tv-8":"2706291008",
   "tv-europe":"2428507022",
+  "tv-marche":"3069499316",
+  "tv-marche-hd":"2775169701",
   "tv-moda":"582038569",
+  "tv-qui":"2202937518",
   "tv-qui-modena":"3845119578",
   "tv-rete-7":"4290207480",
   "tv2000":"1133734972",
+  "tv7-news":"2802329064",
   "tva-vicenza":"3038112906",
   "tvrs":"1488746638",
   "umbria-tv":"2230919796",
   "uninettuno":"797328723",
+  "uninettuno-university-tv":"376550441",
   "unire-sat":"3731369487",
   "uniresat":"979345080",
   "vco-azzurra-tv":"2070070755",
   "video-novara":"2791781421",
   "videolina":"1249978054",
-  "videostar-tv":"2499488584",
-  "videotolentino":"2015312510"
+  "yu-gi-oh-italy":"2849811027"
 };
 const VAVOO_EXTRA_BAKED = {
-  "dazn-1":"359348667",
-  "eurosport-1":"1921488806",
-  "eurosport-2":"891809142",
-  "sky-atlantic":"2340670204",
-  "sky-cinema-action":"3129337035",
-  "sky-cinema-comedy":"2294612123",
-  "sky-cinema-drama":"2374872798",
-  "sky-cinema-family":"1091552264",
-  "sky-sport-f1":"572249867",
-  "sky-sport-golf":"1870352128",
-  "sky-sport-tennis":"2494014600",
-  "tv-8":"2196709234"
+  "sky-cinema-drama":"2374872798"
 };
 const VAVOO_MAP_API_URL='https://plcache.internal/vavoo-map-v2.json';
 let vavooMapFetching=false;
@@ -3160,14 +3256,23 @@ async function vavooMapFetchFresh() {
       const j=await r.json().catch(()=>null);
       const items=(Array.isArray(j)?j:(j&&j.items)||[]);
       if (items.length>200) {
-        const m=new Map(), mapIT=new Map();
+        // v2.9: GEN-AWARE. Il catalogo porta ORA entrambe le generazioni per lo
+        // stesso canale (RAI 1 (7) e RAI 1 (6)): a parita' di nome vince la
+        // generazione piu' ALTA ((7) attuale, (6) riserva, (1) vecchia), perche'
+        // l'ordine delle voci nel file JSON non e' garantito. Prima vinceva la
+        // PRIMA voce incontrata = gen casuale.
+        const m=new Map(), mapIT=new Map(), mG=new Map(), itG=new Map();
         for (const it of items) {
           const nm=it&&(it.name||it.title);
           const id=(String((it&&it.url)||'').match(/play3\/(\d+)\.m3u8/)||[])[1];
           if (nm&&id) {
+            const gm=String(nm).match(/\((\d+)\)\s*$/);
+            const gg=gm?Number(gm[1]):1;
             const k=norm(nm.replace(/\s*\(\d+\)\s*$/,''));
-            if (k&&!m.has(k)) m.set(k,id);
-            if (k&&!mapIT.has(k)&&String(it&&it.group||'').toLowerCase()==='italy') mapIT.set(k,id);
+            if (k) {
+              if (!m.has(k)||gg>(mG.get(k)||0)) { m.set(k,id); mG.set(k,gg); }
+              if (String(it&&it.group||'').toLowerCase()==='italy'&&(!mapIT.has(k)||gg>(itG.get(k)||0))) { mapIT.set(k,id); itG.set(k,gg); }
+            }
           }
         }
         if (m.size>200) {
@@ -3543,18 +3648,39 @@ async function vavooResolveDualInner(slug,query,vid6,vid7,vvFull) {
   // f1 -> Germania deu). Con l'Italia prima il resolve parte dal canale giusto.
   const mIT=(vavooMap&&vavooMap.mIT)||null;
   const catId=(mIT&&vavooMapFind(query||'',mIT))||(m?vavooMapFind(query||'',m):null);
+  // v2.9: CANDIDATI PLAY3 CON GENERAZIONE. Ogni id porta la sua gen ((6)/(7),
+  // 0 = id del catalogo NUOVO di generazione futura) e l'ordine NON e' piu'
+  // fisso [catalogo,7,6]: prima viene la generazione che ha FUNZIONATO
+  // l'ultima volta (vavooHealth appresa a runtime), poi l'altra; un catId
+  // nuovo resta SEMPRE primo (ruota da solo, come nel v2.8). Il 28/12 il
+  // catalogo vavoo/geil pubblica entrambe le generazioni per quasi tutti i
+  // canali: qui sotto ci sono tutte e due e il worker sceglie da solo il
+  // piu' veloce e quello che funziona meglio.
+  const gOf9=id=>{ id=String(id); return id===String(vid7||'')?7:(id===String(vid6||'')?6:0); };
+  const prefGen9=getVavooHealth(cacheKey).prefer7?7:6;
   const play3Ids=[];
-  if (catId) play3Ids.push(String(catId));
-  if (vid7&&String(vid7)!==String(catId)) play3Ids.push(String(vid7));
-  if (vid6&&String(vid6)!==String(catId)) play3Ids.push(String(vid6));
-  for (const id of play3Ids.slice(0,3)) {
+  for (const e of [catId,vid7,vid6]) {
+    if (!e) continue;
+    const s=String(e);
+    if (play3Ids.some(x=>x.id===s)) continue;
+    play3Ids.push({id:s,gen:gOf9(s)});
+  }
+  play3Ids.sort((a,b)=>((a.gen===0)?0:1)-((b.gen===0)?0:1)||((a.gen===prefGen9)?0:1)-((b.gen===prefGen9)?0:1));   // v2.9: gen nuova prima, poi la preferita (sort stabile)
+  for (const cand of play3Ids.slice(0,3)) {
     for (let att=0; att<2; att++) {
       if (overBudget()||!vFetchOk(3)) break;   // v1.9: vavooPlay3Url prova fino a 3 basi mirror (budget condiviso)
       let u=null;
-      try { u=vavooFixIpUrl(await vavooPlay3Url(id)); } catch (e) {}
+      try { u=vavooFixIpUrl(await vavooPlay3Url(cand.id)); } catch (e) {}
       if (!u) break;                       // id senza redirect: inutile riprovare
+      const tV9=Date.now();                // v2.9: quanto ci mette la generazione vincente
       const ok=await tryAndValidate(u);
-      if (ok) { vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo'); return ok; }
+      if (ok) {
+        if (cand.gen) updateVavooHealth(cacheKey,cand.gen);   // v2.9: la gen che ha servito diventa la preferita
+        vavooURLCache.set(cacheKey,{url:ok,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo');
+        vavooGenSpeedProbe(cacheKey,play3Ids,cand.gen,Date.now()-tV9);   // v2.9: sonda in bg l'altra gen (il piu' veloce vince)
+        return ok;
+      }
+      if (cand.gen) recordVavooFail(cacheKey,cand.gen);   // v2.9: 3 KO di fila di una gen -> si preferisce l'altra
     }
   }
   // 4) legacy full-id (utile per i canali senza id play3 noti)
