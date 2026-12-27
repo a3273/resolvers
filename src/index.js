@@ -1,44 +1,25 @@
 // ============================================================================
-// TVNOW-CF v2.7 - FLUSSI H265/CORROTTI: CONVERGENZA OBBLIGATORIA SUL PC + PONTE SISTEMATO (26/12/2026)
-//   Sintomo: 'i flussi H265 o corrotti non passano proprio dal pc in locale,
-//   non esce nemmeno nei logs. Il problema e' il ponte dei provider'.
-//   Diagnosi sul codice v2.6: avevi RAGIONE, il buco era nel ponte.
-//   (1) NTV VIA PONTE = BYPASS TOTALE: la playlist del ponte ha i segmenti
-//       DIRETTI su chunk.tvnow247.today -> il player li scarica da solo, il
-//       worker non li vede MAI = fixer/cache/retry/rinnovo token impossibili.
-//       FIX: ntvSegsViaWorker() rimappa i seg ntv sugli URL /seg del worker
-//       (come daddy dalla v2.5): ora anche ntv passa da warm/LRU, retry con
-//       rinnovo token (refreshSegUrl), codec probe e FIXER.
-//   (2) CONVERGENZA DI DEFAULT (la richiesta): il fixer scattava SOLO con
-//       strict264=1 (player senza HEVC) o fix=1. VLC, app TV e browser con
-//       HEVC non mandano strict264 -> H265 servito tale e quale = schermo
-//       nero, zero chiamate al PC. ORA: memo H265 nota (probe/master/guardia)
-//       -> il pezzo VA AL PC per OGNI player; memo sconosciuta -> self-check
-//       del primo pezzo (si legge una volta, verdetto 30'); sonda probeH265
-//       in bg per TUTTI (era solo strict264). Opt-out: &hevc=1 = HEVC nativo
-//       senza toccare il PC (il player web lo mette da solo quando il browser
-//       decodifica HEVC). La RIPARAZIONE dei corrotti resta per tutti.
-//   (3) FIXER ANTI-CASCATA: fixerDeadUntil era GLOBALE: un solo pezzo 413
-//       (troppo grande) / 422 (senza video) o un timeout spegneva il fixer a
-//       TUTTI i canali per 60s. ORA: pausa PER CANALE|PROVIDER (45s) e SOLO
-//       per errori di rete/5xx (PC spento, tunnel giu'); 413/422 = pezzo non
-//       trattabile, NESSUNA pausa. fixerFix distingue gli esiti.
-//   (4) ISTANZA TEMPORANEA PER CANALE: ogni canale aperto ha la SUA sessione
-//       di riproduzione (id stabile canale|provider|flags, propagato in tutti
-//       gli URL /seg come &s=): nasce al primo /live, muore 90s dopo l'ultimo
-//       pezzo servito. Il cron keepalive NON tocca i provider con una sessione
-//       attiva (switch-ban NTV per IP e cooldown ponti non si accendono
-//       mentre guardi) = zero effetti tra canali/provider. /debug mostra le
-//       istanze attive (canale, provider, pezzi serviti, convertiti dal PC).
-//   (5) CORROTTI: repair con lettura del corpo anche sui pezzi grandi (fino
-//       a 40MB = MAX_INPUT del fixer, prima solo <=2MB gia' in memoria) e
-//       senza avvelenare la pausa fixer sui pezzi senza video.
-//   Tutto v2.6 (flag strict264 al ponte daddy, default LOCAL_FIX_URL nel
-//   codice, self-healing probe, indicatore HEVC cliccabile, /debug?fixer=1),
-//   v2.5, v2.4-v2.0 INTATTI.
-//   COMPAGNO: ponte-s4u-node-v8.mjs (stessa cura: LOCAL_FIX_URL/TOKEN di
-//   default nel codice del PONTE -> anche i seg s4u, serviti dal ponte,
-//   convergono sul PC senza configurazione).
+// TVNOW-CF v2.8 - HD SEMPRE H264 ALLA STESSA QUALITA' (720p/1080p DAL PC) (27/12/2026)
+//   Sintomo: 'alcuni canali sono ancora H265 perche' hanno il 1080p'. Erano i
+//   canali con piu' varianti: la memo H265 e' per canale|provider, la sonda
+//   seguiva la variante 720p H264 e segnalava il canale 'H264' = i pezzi 1080p
+//   H265 passavano al player SENZA mai toccare il PC. In piu' il master
+//   buttava via TUTTE le varianti HEVC appena ne esisteva una H264 (anche
+//   360p): il 1080p spariva.
+//   (1) SBIRCIATA PEZZO PER PEZZO in /seg: si leggono 128KB di OGNI pezzo e
+//       si guarda il codec DAVVERO (niente piu' fiducia nelle memo): H265 ->
+//       il pezzo intero va al PC e torna H264 alla STESSA risoluzione; H264
+//       -> i 128KB letti + il resto in streaming (content-length invariato,
+//       zero carico extra). Vale per OGNI player (VLC, app TV, browser).
+//   (2) IL 1080p NON SI BUTTA VIA: nel master una variante HEVC si toglie
+//       SOLO se c'e' una H264 almeno altrettanto alta (prima: tutte fuori).
+//       Cosi' il player prende il 1080p H265 e il fixer lo ridà H264 uguale.
+//   (3) 'Range: bytes=0-' = il player vuole tutto il pezzo: si serve l'intero
+//       200 (convertito se serve) invece del 206 non convertibile.
+//   (4) s4u: nei feed vince la qualita' (1080p H265 > 720p H264, il PC
+//       converte); H264 nativo solo a parita' di qualita'.
+//   Tutto v2.7 (pause per canale, self-check, convergenza di default,
+//   riparazione corrotti, hevc=1 opt-out) resta al suo posto.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -279,7 +260,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.7';
+const VER = 'TVNOW-CF v2.8';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -2628,10 +2609,13 @@ async function s4uStreamsOnce(channelId) {
     hevc: !!s.hevc, health: (s.health && s.health.status) || 'unknown'
   })).filter(f => f.ref);
   // ordina: health good prima, poi hd > fhd > sd > unknown, hevc penalizzato
+  // v2.8: penalita' HEVC -12 -> -2: vince la QUALITA' (un feed 1080p H265 batte
+  // un 720p H264: i pezzi H265 finiscono al PC e tornano H264 uguali). L'H264
+  // nativo resta preferito solo a parita' di qualita'.
   const rank = f => (f.health === 'good' ? 100 : 0)
     + (/uhd|2160/.test(String(f.quality)) ? 60 : /1080|fhd/.test(String(f.quality)) ? 50 :
        /720/.test(String(f.quality)) ? 40 : /\bhd\b/.test(String(f.quality)) ? 35 : /raw/.test(String(f.quality)) ? 30 : 20)
-    + (f.hevc ? -12 : 0);
+    + (f.hevc ? -2 : 0);
   feeds.sort((a, b) => rank(b) - rank(a));
   return feeds.length ? feeds : null;
 }
@@ -4990,7 +4974,19 @@ function rewriteMaster(txt,baseUrl,ctx) {
   const hasAvc=allVideo.some(v=>!isHevc(v));
   let video=allVideo;
   if (hasExplicit&&hasAvc) {
-    const filtered=allVideo.filter(v=>!isHevc(v));
+    // v2.8: LA QUALITA' NON SI BUTTA VIA. Prima si cancellavano TUTTE le
+    // varianti HEVC appena ne esisteva una H264: se l'unica 1080p era H265 e
+    // l'H264 era 720p, il player restava a 720p. Ora una variante HEVC si
+    // toglie SOLO se esiste una variante H264 almeno altrettanto alta
+    // (risoluzione, o banda se la risoluzione manca): la 1080p H265 resta in
+    // lista e il fixer del PC la serve in H264 ALLA STESSA qualita'. Per i
+    // player strict264 (senza HEVC) resta il filtro severo di prima.
+    const qOf=v=>{ const rm=v.line.match(/RESOLUTION=(\d+)x(\d+)/);
+      if (rm) return parseInt(rm[1],10)*parseInt(rm[2],10); return v.bw||0; };
+    const avc=allVideo.filter(v=>!isHevc(v));
+    const bestAvc=Math.max.apply(null,avc.map(qOf));
+    const strict=!!(ctx&&ctx.strict264);
+    const filtered=allVideo.filter(v=>!isHevc(v)||(qOf(v)>bestAvc&&!strict));
     if (filtered.length>0) video=filtered;
   }
   if (video.length!==allVideo.length)
@@ -5230,7 +5226,13 @@ async function seg(u,req,env) { countReq('seg');
   const playerRange=req&&req.headers?req.headers.get('Range'):null;
   if (rangeParam) h['Range']=rangeParam;
   else if (playerRange) h['Range']=playerRange;
-  const range=h['Range']||null;
+  // v2.8: 'Range: bytes=0-' (aperto da zero) = il player vuole TUTTO il pezzo:
+  // si chiede l'intero 200 all'upstream cosi' il pezzo puo' passare dal fixer
+  // (un 206 parziale non e' convertibile). Un range VERO (bytes=1000-) resta
+  // tale. Rispondere 200 a 'bytes=0-' e' lecito (RFC 7233: il server puo'
+  // ignorare il Range).
+  let range=h['Range']||null;
+  if (range && /^bytes=0-\s*$/i.test(range)) { range=null; delete h['Range']; }
   if (/\.m3u8(\?|$)/i.test(effTarget)) {
     const clean=stripBust(effTarget);
     let txt;
@@ -5441,55 +5443,127 @@ async function seg(u,req,env) { countReq('seg');
   // esplicito): il pezzo va al riparatore locale e torna H264. I pezzi H264
   // sani NON toccano il fixer (zero carico sul PC di casa); se il fixer non
   // risponde si serve l'originale (meglio H265 che buio) e si riprova dopo 45s.
-  // v2.6: SELF-HEALING. Con memo SCONOSCIUTA (prima poteva nascere solo da
-  // probe/master: un probe fallito = canale 'non-H265' per 30 minuti = fixer
-  // mai attivato) si legge il corpo del pezzo UNA volta (poi il verdetto vale
-  // 30'): H265 -> fixer + memo; H264 -> memo negativa e i pezzi dopo scorrono
-  // senza toccare il fixer. Copre OGNI provider, ponte compreso.
-  // v2.7: CONVERGENZA DI DEFAULT (la richiesta): il pezzo H265 va al PC per
-  // OGNI player, non solo strict264 (VLC, app TV e browser con HEVC non
-  // mandano strict264 e prima restavano al buio SENZA mai toccare il PC).
-  // Regole: memo H265 nota -> convergenza sempre; memo sconosciuta ->
-  // self-check del primo pezzo (qui sotto); strict264 in piu' chiede alla CDN
-  // la variante H264 con stripHevc; &hevc=1 = opt-out esplicito (HEVC nativo,
-  // il PC non si tocca: lo mette il player web quando il browser decodifica
-  // HEVC da solo). La RIPARAZIONE dei corrotti resta attiva per tutti.
+  // v2.6/v2.7: CONVERGENZA DI DEFAULT per OGNI player (VLC, app TV, browser):
+  // il pezzo H265 va al PC sempre, non solo strict264. strict264 in piu' chiede
+  // alla CDN la variante H264 con stripHevc; &hevc=1 = opt-out esplicito (HEVC
+  // nativo, il PC non si tocca: lo mette il player web quando il browser
+  // decodifica HEVC da solo). La RIPARAZIONE dei corrotti resta per tutti.
+  // v2.8: il verdetto NON si eredita piu' dal canale (memo) perche' un canale
+  // puo' mischiare varianti 720p H264 e 1080p H265: il codec si guarda su
+  // OGNI pezzo (sbirciata 128KB qui sotto). Dettagli nel blocco v2.8.
   let outBuf = validatedBuf || (signed && signed.buf);
   const fixForced=u.searchParams.get('fix')==='1';
   const fc=fixerCfg(env);
   const fk=ch+'|'+prov;
-  const memoKnown=(ch&&prov)&&h265Known(fk);
-  const wantFix=fixForced||(ch&&prov&&!hevcWant&&(h265Bad(fk)||strict264||!memoKnown));
+  // v2.8: SBIRCIATA SU OGNI PEZZO. La memo H265 e' per canale|provider, ma un
+  // canale puo' avere piu' varianti (720p H264 + 1080p H265): la sonda seguiva
+  // una variante sola, segnava 'H264' e i pezzi 1080p H265 passavano al player
+  // SENZA mai toccare il PC ('alcuni canali sono ancora H265 perche' hanno il
+  // 1080p'). Ora il codec si guarda PEZZO PER PEZZO, memo o no:
+  //   - corpo gia' in mano (validazione)      -> controllo diretto
+  //   - canale H265 noto / strict264 / fix=1  -> pezzo intero (max 40MB)
+  //   - tutti gli altri (memo H264 compresa)  -> si leggono 128KB, bastano per
+  //     il codec: H265 -> pezzo intero al PC -> H264 alla STESSA risoluzione;
+  //     H264 -> i 128KB letti + il resto in streaming (content-length intatto,
+  //     zero carico extra). &hevc=1 resta l'opt-out esplicito del player web.
+  const wantFix=fixForced||(ch&&prov&&!hevcWant);
   if (fc && !range && r.ok && wantFix && !fixerDeadFor(fk)) {
-    // self-check (memo sconosciuta): si bufferizza solo fino a 12MB; con memo
-    // H265 confermata (o strict264/fix) restano i 40MB di sempre (MAX_INPUT)
-    const maxIn=(h265Bad(fk)||strict264||fixForced)?FIXER_MAX_IN:SEGMEM_MAX_PIECE;
-    let src=outBuf, readBody=false;
-    if (!src && parseInt(r.headers.get('content-length')||'0',10)<=maxIn) {
-      try { src=new Uint8Array(await r.arrayBuffer()); readBody=true; } catch (e) { src=null; }
-    }
-    if (src && !(src instanceof Uint8Array)) src=new Uint8Array(src);   // ArrayBuffer (validatedBuf) -> view
-    if (src && src.length>=188 && src[0]===0x47) {
-      const codec=tsParseVideoCodec(src.subarray(0,131072));
-      if (fixForced||codec==='h265'||codec==='both') {
-        noteH265(fk,true);
-        fixerStat.sent++;
-        const fx=await fixerFix(fc,src,'auto');
-        if (fx&&fx.buf) {
-          fixerStat.fixed++;
-          if (sess) sessFixed(sess);   // v2.7: contatore dell'istanza del canale
-          hh['content-length']=String(fx.buf.byteLength);
-          hh['content-type']='video/mp2t';
-          return new Response(fx.buf,{status:200,headers:hh});
-        }
-        fixerStat.fail++;
-        if (!(fx&&fx.noFix)) fixerDeadSet(fk);   // KO vero (rete/5xx): pausa SOLO questo canale; 413/422 niente
-      } else if (codec==='h264') {
-        noteH265(fk,false);   // v2.6: verdetto H264: questo canale non tocca piu' il fixer (per 30')
+    // H265 confermato: il pezzo va al PC e torna H264; se il PC e' KO si serve
+    // l'originale (meglio H265 che il buio) con pausa SOLO su questo canale.
+    const fixAndServe=async src => {
+      noteH265(fk,true);
+      fixerStat.sent++;
+      const fx=await fixerFix(fc,src,'auto');
+      if (fx&&fx.buf) {
+        fixerStat.fixed++;
+        if (sess) sessFixed(sess);   // v2.7: contatore dell'istanza del canale
+        hh['content-length']=String(fx.buf.byteLength);
+        hh['content-type']='video/mp2t';
+        return new Response(fx.buf,{status:200,headers:hh});
       }
-      outBuf=src;   // corpo gia' in mano: si serve l'originale (H265 meglio del buio)
-    } else if (readBody) {
-      return R('upstream corrotto',502,TXT());   // corpo letto e non valido
+      fixerStat.fail++;
+      if (!(fx&&fx.noFix)) fixerDeadSet(fk);   // KO vero (rete/5xx): pausa SOLO questo canale; 413/422 niente
+      hh['content-length']=String(src.byteLength);
+      return new Response(src,{status:200,headers:hh});
+    };
+    const codecOf=src => tsParseVideoCodec(src.subarray(0,131072));
+    try {
+      if (outBuf) {
+        // corpo intero gia' in mano: si decide subito, niente sbirciata
+        const src=outBuf instanceof Uint8Array?outBuf:new Uint8Array(outBuf);
+        if (src.length>=188&&src[0]===0x47) {
+          const codec=codecOf(src);
+          if (fixForced||codec==='h265'||codec==='both') return await fixAndServe(src);
+          if (codec==='h264') noteH265(fk,false);
+          hh['content-length']=String(src.byteLength);
+          return new Response(src,{status:200,headers:hh});
+        }
+        return R('upstream corrotto',502,TXT());   // corpo letto e non valido
+      }
+      // canale H265 gia' noto (o strict264/fix forzato): pezzo intero, max 40MB
+      if (h265Bad(fk)||strict264||fixForced) {
+        const cl=parseInt(r.headers.get('content-length')||'0',10);
+        if (cl&&cl<=FIXER_MAX_IN) {
+          const src=new Uint8Array(await r.arrayBuffer());
+          if (src.length>=188&&src[0]===0x47) {
+            const codec=codecOf(src);
+            if (fixForced||codec==='h265'||codec==='both') return await fixAndServe(src);
+            if (codec==='h264') noteH265(fk,false);
+            hh['content-length']=String(src.byteLength);
+            return new Response(src,{status:200,headers:hh});
+          }
+          return R('upstream corrotto',502,TXT());
+        }
+        // pezzo oltre i 40MB (raro): si sbircia come tutti gli altri
+      }
+      // SBIRCIATA: 128KB per guardare il codec di OGNI pezzo (memo 'H264' compresa)
+      if (r.body&&r.status===200) {
+        const rd=r.body.getReader();
+        const heads=[]; let hn=0;
+        while (hn<131072) { const {done,value}=await rd.read(); if (done) break; heads.push(value); hn+=value.length; }
+        if (hn>=188) {
+          const head=new Uint8Array(hn); let hp=0;
+          for (const c of heads) { head.set(c,hp); hp+=c.length; }
+          if (head[0]===0x47) {
+            const codec=codecOf(head);
+            if (codec==='h265'||codec==='both') {
+              const parts=heads.slice(); let tot=hn, over=false;
+              while (true) {
+                const {done,value}=await rd.read();
+                if (done) break;
+                parts.push(value); tot+=value.length;
+                if (tot>FIXER_MAX_IN) { over=true; break; }
+              }
+              if (!over) {
+                const whole=new Uint8Array(tot); let wp=0;
+                for (const c of parts) { whole.set(c,wp); wp+=c.length; }
+                return await fixAndServe(whole);
+              }
+              // pezzo oltre i 40MB del fixer: sotto si serve head+resto tale e quale
+            } else if (codec==='h264') {
+              noteH265(fk,false);
+            }
+          }
+        }
+        // H264 (o codec ignoto): i 128KB letti + il resto in streaming
+        const rest=new ReadableStream({
+          async start(controller) {
+            for (const c of heads) {
+              try { controller.enqueue(c); } catch (e) { try { rd.cancel(); } catch (e2) {} return; }
+            }
+            try {
+              while (true) { const {done,value}=await rd.read(); if (done) break; controller.enqueue(value); }
+            } catch (e) {}
+            try { controller.close(); } catch (e) {}
+          },
+          cancel() { try { rd.cancel(); } catch (e) {} }
+        });
+        return new Response(rest,{status:200,headers:hh});
+      }
+    } catch (e) {
+      // lettura/sbirciata fallita col body gia' consumato: errore pulito,
+      // il player ritenta il pezzo
+      return R('upstream corrotto (lettura pezzo)',502,TXT());
     }
   }
   if (outBuf) {
