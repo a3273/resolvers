@@ -1,45 +1,20 @@
 // ============================================================================
-// TVNOW-CF v2.10 - I CANALI PARTONO AL PRIMO COLPO (28/12/2026, sera)
-//   Sintomo riportato: 'nonostante il pc in locale, il worker e le
-//   impostazioni dell'app ancora 2-3 canali non si vedono'. Testato TUTTO il
-//   parco (53 canali, worker v2.9 in locale): le fonti erano quasi tutte
-//   VIVE, ma al PRIMO zapping la catena vavoo bruciava 15-30s e finiva in
-//   503; al secondo tentativo il canale partiva (le memo dei backend cattivi
-//   erano calde). Per l'utente = 'canale che non si vede'. Due colpevoli:
-//   (1) LA CATENA PLAY3 ERA SEQUENZIALE: candidato (7) lento/morto = 10s di
-//       timeout spesi prima di provare il (6), spesso oltre la LIVE_DEADLINE.
-//       FIX: RACE CON SFASAMENTO - il candidato #2 (l'altra generazione)
-//       parte dopo 2.5s se il #1 non ha ancora validato (o subito se il #1
-//       e' gia' morto); vince il PRIMO che valida. Il percorso felice (backend
-//       buono al primo colpo, la maggioranza dei casi) NON costa nulla in
-//       piu'; il caso brutto passa da 20s+ a ~2.5s+10s. La validazione del
-//       candidato in gara usa una chiave plFetchCache SEPARATA ('|g<gen>')
-//       perche' fetchUpstreamPl cachea per chiave canale: senza chiave
-//       diversa il #2 si sarebbe agganciato al volo del #1 (falsa gara);
-//       dopo la vittoria la playlist vincitrice viene COPIATA sulla chiave
-//       principale (pump e player la trovano calda). Il loop sequenziale
-//       originale resta COM'E' come riserva (i candidati corsi in gara
-//       saltano il primo tentativo, non il secondo: stesso numero di prove
-//       totali della v2.9).
-//   (2) RAI 4K (3840x2160 HEVC) ARRIVAVA AL PC PER DIVENTARE 4K H264:
-//       nessun PC converte 4K in tempo reale = buffering eterno = 'canale
-//       che non si vede MAI'. FIX NEL FIXER v2.6 (tetto 1080p: entra >1080p
-//       -> esce 1920x1080; 720p/1080p resta identico). Il worker non cambia
-//       per questo: manda il pezzo al PC come sempre, il PC ora ce la fa.
-//   (3) LA7: aggiunto il NUOVO id (7) 775530063 (comparso nel catalogo di
-//       stasera; il (6) 2143522071 resta). LA7 era il canale piu' flappy del
-//       parco: ora ha due generazioni da correre in gara.
-//   (4) RAI 4K SMETTE DI FARE IL FLIP: la guardia lingua/codec respingeva i
-//       backend H265 per cercarne uno H264, ma RAI 4K esiste SOLO in HEVC
-//       4K = respinto, ri-risolto, respinto... a ogni tick (visto dal vivo:
-//       200 in 3s al primo colpo, 503 al secondo, cosi' a intermittenza).
-//       Ora per rai-4k l'H265 e' ACCETTATO (VAVOO_H265_OK): il backend resta
-//       stabile e la conversione 4K->1080p la fa il PC col fixer v2.6.
-//       La guardia LINGUA resta attiva anche per rai-4k (audio straniero = flip).
-//   Verifica fatta: catalogo ufficiale riscaricato stasera (10.217 voci),
-//   tutti gli id della tabella ricontrollati: 4 id usciti dal catalogo ma
-//   VIVI al test (sky-sport-calcio (6), serie-a (6), sky-serie (6),
-//   rete-4 (7)) RESTANO: il worker li valida a runtime.
+// TVNOW-CF v2.11 - I CANALI H264 CORROTTI PARTONO COMUNQUE (28/12/2026, sera)
+//   Sintomo (screenshot Own TV, identico su Televizo): 'Errore di riproduzione
+//   - Impossibile riprodurre questo canale', H.264 1920x1080, decoder
+//   c2.amlogic.avc.decoder, 'buffered 6196ms, waited 4003ms, no first frame,
+//   audio=true'. Canali coinvolti: Sky Sport 24 Daddy + altri.
+//   DIAGNOSI (misurata sul flusso REALE del provider daddy): i segmenti H264
+//   arrivano con il BITSTREAM CORROTTO - la testa ha struttura NAL perfetta
+//   (AUD,SEI,SPS,PPS,IDR) e il flag K/random-access settato, ma le slice sono
+//   illeggibili (ffprobe: 'deblocking_filter_idc out of range', 'no frame!',
+//   'illegal mmco'). Metà dei pezzi non decodifica NULLA, gli altri partono e
+//   si corrompono a metà. Il decoder SOFTWARE (ffmpeg) scarta e recupera al
+//   prossimo IDR buono; quello HARDWARE (Amlogic c2) invece si blocca e non
+//   sputa MAI il primo frame -> il watchdog del player (4s) uccide il canale.
+//   Per questo l'errore e' identico su entrambe le app (colpa del flusso) e
+//   perche' prima della v2.10 quei canali davano gia' '2-3 canali non si
+//   vedono'.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -280,7 +255,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.10';
+const VER = 'TVNOW-CF v2.11';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -811,6 +786,8 @@ function cleanupStaleState(force) {
   for (const [k,e] of h265Memo) if (now-e.t>2*H265_TTL) h265Memo.delete(k);
   for (const [k,s] of playSessions) if (now-s.t>SESS_IDLE_MS) playSessions.delete(k);   // v2.7: istanze temporanee chiuse
   for (const [k,t] of fixerDeadMap) if (now>t) fixerDeadMap.delete(k);                  // v2.7: pause fixer per canale scadute
+  for (const [k,t] of primeMemo) if (now-t>PRIME_TTL_MS) primeMemo.delete(k);           // v2.11: priming decoder per sessione|ip
+  for (const [k,t] of suspectMemo) if (now-t>SUSPECT_TTL_MS) suspectMemo.delete(k);     // v2.11: canali h264 corrotti
   for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);  // v10.44: 8s  // v10.42: 10s
   for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
   for (const [k,t] of freezeDetected) if (now-t>FREEZE_TTL) freezeDetected.delete(k);
@@ -1115,6 +1092,11 @@ function sessTouchSeg(id) {
   return null;
 }
 function sessFixed(id) { const e=playSessions.get(id); if (e) e.fixed++; }
+// v2.11: sessione 'AVVELENATA': il pezzo d'ingresso E quello dopo sono entrambi
+// senza keyframe decodificabili = il flusso di QUESTO provider e' tutto marcio.
+// live() puo' cambiare provider anche a metà visione (il player riceve la
+// finestra nuova al poll dopo, ~2.5s: stessa meccanica del fallback v2.4).
+function sessPoison(id) { const e=playSessions.get(id); if (e) e.poisoned=true; }
 // provider con almeno un'istanza attiva (per il cron e per /debug)
 function sessActiveProvs() {
   const now=Date.now(), out=new Set();
@@ -1129,6 +1111,53 @@ function sessReport() {
       s.segs+' pezzi'+(s.fixed?(' ('+s.fixed+' dal PC)'):'')+', ultimo '+Math.round((now-s.t)/1000)+'s fa');
   }
   return out.length?out:['nessuna: apri un canale per creare la sua istanza'];
+}
+// --- v2.11: PRIMING DEL DECODER + CANALI SOSPETTI + SANITIZZAZIONE INGRESSO --
+// Il decoder hardware del player parte solo da un keyframe VERO. I pezzi H264
+// del provider daddy arrivano con la testa corrotta (struttura NAL e flag K a
+// posto, slice illeggibili: il decoder software recupera, quello hardware no)
+// e il watchdog del player (4s) uccide il canale prima che arrivi un IDR buono.
+// primeMemo: 'sess|ip' -> t. Una volta che la sessione ha ricevuto un pezzo che
+//   parte da un keyframe vero ('primata'), i pezzi dopo tornano pass-through
+//   (il decoder ha gia' il contesto: decodifica anche i P-frame in testa).
+//   Il timestamp si rinfresca a OGNI pezzo servito e muore 150s dopo l'ultimo.
+const primeMemo=new Map();
+const PRIME_TTL_MS=150*1000;
+function primeKeyOf(sess,ch,prov,req){
+  const ip=(req&&req.headers)?(req.headers.get('cf-connecting-ip')||''):'';
+  return (sess||(ch+'|'+prov))+'|'+ip;
+}
+function primeFresh(k){ const t=primeMemo.get(k); return !!(t&&Date.now()-t<PRIME_TTL_MS); }
+function primeSet(k){ if(k) primeMemo.set(k,Date.now()); }
+function primeTouch(k){ if(k&&primeMemo.has(k)) primeMemo.set(k,Date.now()); }   // solo refresh: chi non e' primato NON lo diventa per caso
+// suspectMemo: 'ch|prov' -> t. Un pezzo 'pass-nokey' dal fixer = corruzione
+// confermata del canale: da li' TUTTI i suoi pezzi vanno al PC in mode=repair
+// (ricodifica completa: la corruzione a meta' pezzo viene sanata). Memo da
+// 10min rinfrescata a ogni pezzo riparato: finché lo guardi, resta attivo.
+const suspectMemo=new Map();
+const SUSPECT_TTL_MS=10*60*1000;
+const suspectSet=k=>{ if(k) suspectMemo.set(k,Date.now()); };
+const suspectHit=k=>{ const t=suspectMemo.get(k); return !!(t&&Date.now()-t<SUSPECT_TTL_MS); };
+const suspectList=()=>{ const now=Date.now(),o=[]; for(const [k,t] of suspectMemo) if(now-t<SUSPECT_TTL_MS) o.push(k+' '+Math.ceil((SUSPECT_TTL_MS-(now-t))/1000)+'s'); return o; };
+const sanitizeStat={entry:0,ok:0,cut:0,nokey:0,next:0,repair:0,fail:0};
+// URL del pezzo DOPO quello richiesto, dalla finestra del canale in plCache
+// (il pump la tiene calda finché il canale e' aperto). Serve quando il pezzo
+// d'ingresso e' irrecuperabile: si serve il taglio del pezzo dopo.
+function nextSegUrlFor(ch,prov,curTarget){
+  try{
+    const pre=ch+':'+prov+':';
+    let best=null,bestT=0;
+    for(const [k,v] of plCache) if(k.startsWith(pre)&&v&&v.t>bestT&&v.txt){bestT=v.t;best=v.txt;}
+    if(!best) return null;
+    const urls=String(best).split(/\r?\n/).map(s=>s.trim()).filter(s=>s.includes('/seg?'));
+    if(!urls.length) return null;
+    let idx=-1;
+    for(let i=0;i<urls.length;i++){
+      try{ const uu=new URL(urls[i]); if(uu.searchParams.get('u')===curTarget){idx=i;break;} }catch(e){}
+    }
+    if(idx<0||idx+1>=urls.length) return null;
+    try{ return (new URL(urls[idx+1])).searchParams.get('u'); }catch(e){ return null; }
+  }catch(e){ return null; }
 }
 function tsParseVideoCodec(b) {
   try {
@@ -4074,6 +4103,29 @@ async function live(u,P,env,legacy) {
     if (!chosen) return R('ERRORE 503: canale '+c.name+' senza provider fisso (campo prov assente) - usa ?p=<provider mappato>',503,TXT());
     if (!hasId(chosen)) return R('ERRORE 503: provider fisso '+chosen.toUpperCase()+' non mappato per '+c.name,503,TXT());
   }
+  // v2.11: PROVIDER SOSPETTO (corruzione confermata dal PC: pass-nokey). Si
+  // cambia provider ALL'APERTURA del canale; e se la sessione attiva e'
+  // 'avvelenata' (ingresso E pezzo dopo entrambi marci = flusso tutto marcio,
+  // v. sessPoison) si cambia ANCHE a meta' visione: il poll dopo riceve la
+  // finestra del provider pulito. Misurato 28/12 su Sky Sport 24: daddy,
+  // vavoo e ntv proxyano lo STESSO flusso 1080p corrotto (3-9 frame decodifici
+  // per pezzo), s4u ha una fonte sua pulita: senza questo giro il canale
+  // restava morto perche' la 'fonte' era viva e il flusso marcio. Se TUTTI i
+  // provider del canale sono sospetti si resta (la ricodifica repair riempie
+  // i buchi come puo'). ?p= esplicito vince sempre.
+  if (!prefList.length && suspectHit(c.slug+'|'+chosen)) {
+    const alts=['vavoo','daddy','ntv','s4u'].filter(p=>p!==chosen&&hasId(p)&&!suspectHit(c.slug+'|'+p));
+    if (alts.length) {
+      let blocking=false;
+      const nowS=Date.now();
+      for (const [,s] of playSessions)
+        if (s.slug===c.slug&&s.prov===chosen&&nowS-s.t<SESS_IDLE_MS&&!s.poisoned) { blocking=true; break; }
+      if (!blocking) {
+        log('live '+c.slug+': '+chosen+' sospetto (flusso corrotto), provider -> '+alts[0]);
+        chosen=alts[0];
+      }
+    }
+  }
 
   // v13.0: stanza SEMPRE esclusiva. v18: provider scelto + fallback SOLO su
   // morte dichiarata della fonte (v. tryList nel loop). v2.4: fallback sulle
@@ -5379,12 +5431,16 @@ function fixerCfgSource(env) {   // v2.6: per /debug (non mostra la password)
 //   null     = fixer KO (rete/5xx/timeout/risposta sporca): pausa per canale
 async function fixerFix(cfg,buf,mode) {
   try {
-    const r=await fetchT(cfg.url+'/fix?mode='+(mode==='repair'?'repair':'auto'),
+    const r=await fetchT(cfg.url+'/fix?mode='+(mode==='repair'?'repair':(mode==='sanitize'?'sanitize':'auto')),
       {method:'POST',headers:{'x-fixer-token':cfg.tok,'content-type':'video/mp2t'},body:buf},32000);
     if (r.status===413||r.status===422) return {noFix:true};
     if (!r.ok) return null;
     const out=new Uint8Array(await r.arrayBuffer());
-    return (out&&out.length>=188&&out[0]===0x47)?{buf:out}:null;
+    // v2.11: x-fixer-action dice COSA ha fatto il PC (sanitize-ok | sanitize |
+    // pass-nokey | h264 | ripara | pass): il chiamatore decide il priming.
+    if (out&&out.length>=188&&out[0]===0x47)
+      return {buf:out, action:(r.headers&&r.headers.get)?(r.headers.get('x-fixer-action')||''):''};
+    return null;
   } catch (e) { return null; }
 }
 async function seg(u,req,env) { countReq('seg');
@@ -5398,6 +5454,8 @@ async function seg(u,req,env) { countReq('seg');
   const hevcWant=u.searchParams.get('hevc')==='1';   // v2.7: opt-out ESPPLICITO (HEVC nativo, il PC non si tocca)
   const sess=u.searchParams.get('s')||'';            // v2.7: istanza temporanea del canale aperto
   if (sess) sessTouchSeg(sess);   // il pezzo servito tiene viva l'istanza (90s)
+  const pk=primeKeyOf(sess,ch,prov,req);   // v2.11: priming del decoder di QUESTO spettatore
+  primeTouch(pk);                           // (solo se era gia' primato: refresh TTL)
   let effTarget = strict264 ? stripHevc(target) : target;
   const h=getBrowserHeaders(ref,(ch&&prov)?(ch+'|'+prov):ref);
   // v13.6: per s4u lo stesso profilo della playlist (prima Legend usciva con
@@ -5659,6 +5717,7 @@ async function seg(u,req,env) { countReq('seg');
       if (fx&&fx.buf) {
         fixerStat.fixed++;
         if (sess) sessFixed(sess);   // v2.7: contatore dell'istanza del canale
+        primeSet(pk);                // v2.11: l'output convertito parte sempre da IDR = decoder primato
         hh['content-length']=String(fx.buf.byteLength);
         hh['content-type']='video/mp2t';
         return new Response(fx.buf,{status:200,headers:hh});
@@ -5669,6 +5728,99 @@ async function seg(u,req,env) { countReq('seg');
       return new Response(src,{status:200,headers:hh});
     };
     const codecOf=src => tsParseVideoCodec(src.subarray(0,131072));
+    // v2.11: SANITIZZAZIONE DEL PEZZO D'INGRESSO (sessione non ancora primata
+    // o canale sospetto). Il PC DECODIFICA DAVVERO il pezzo e risponde:
+    //   sanitize-ok  = la testa era gia' buona -> si serve l'originale e si
+    //                   prima il decoder (pezzo pulito, zero perdita)
+    //   sanitize     = testa marcia/meta' GOP -> il PC ridà il pezzo TAGLIATO
+    //                   al primo keyframe vero (timeline originale: il pezzo
+    //                   dopo attacca senza salti). Il player entra
+    //                   DIRETTAMENTE sull'IDR: primo frame in ~0.1s
+    //   pass-nokey   = pezzo irrecuperabile -> si prova il pezzo DOPO (finestra
+    //                   in cache plCache) e si serve quello; il canale finisce
+    //                   nella memo 'sospetti' (dopo: ogni pezzo ricodificato)
+    // PC KO/fixer in pausa -> null -> si serve l'originale (come sempre).
+    const serveFixed=buf => {
+      hh['content-length']=String(buf.byteLength);
+      hh['content-type']='video/mp2t';
+      return new Response(buf,{status:200,headers:hh});
+    };
+    const sanitizeEntry=async src => {
+      if (!fc || fixerDeadFor(fk)) return null;
+      try {
+        // canale SOSPETTO (corruzione confermata da un pass-nokey): TUTTI i
+        // pezzi vengono ricodificati dal PC (mode=repair), come i canali H265
+        if (suspectHit(fk)) {
+          sanitizeStat.repair++;
+          fixerStat.sent++;
+          const fxr=await fixerFix(fc,src,'repair');
+          if (fxr&&fxr.buf) {
+            suspectSet(fk); primeSet(pk); if (sess) sessFixed(sess);
+            fixerStat.repair++;
+            log('seg-sanitize '+ch+'/'+prov+': canale sospetto, pezzo ricodificato ('+src.length+'B->'+fxr.buf.byteLength+'B)');
+            return serveFixed(fxr.buf);
+          }
+          fixerStat.fail++;
+          if (!(fxr&&fxr.noFix)) fixerDeadSet(fk);
+          return null;
+        }
+        sanitizeStat.entry++;
+        fixerStat.sent++;
+        const fx=await fixerFix(fc,src,'sanitize');
+        if (fx&&fx.buf) {
+          if (fx.action==='pass-nokey') {
+            sanitizeStat.nokey++; suspectSet(fk);
+            log('seg-sanitize '+ch+'/'+prov+': pezzo senza keyframe decodificabili, provo il pezzo dopo');
+            const nxt=nextSegUrlFor(ch,prov,effTarget);
+            if (nxt) {
+              try {
+                const h2=Object.assign({},h); delete h2['Range'];
+                const signed2=await fetchSegmentWithCache(nxt,h2,null,{ch,prov,timeoutMs:segTimeoutFor(prov)});
+                const r2=signed2&&signed2.resp;
+                const cl2=parseInt((r2&&r2.headers.get('content-length'))||'0',10);
+                if (r2&&r2.ok&&isVideoCt(r2.headers.get('content-type')||'')&&cl2>0&&cl2<=FIXER_MAX_IN) {
+                  const src2=new Uint8Array(await r2.arrayBuffer());
+                  if (src2.length>=188&&src2[0]===0x47) {
+                    const c2=tsParseVideoCodec(src2.subarray(0,131072));
+                    if (c2==='h264'||c2==='both'||c2==='h265') {
+                      sanitizeStat.next++;
+                      const fx2=await fixerFix(fc,src2,'sanitize');
+                      if (fx2&&fx2.buf&&fx2.action!=='pass-nokey') {
+                        if (fx2.action==='sanitize') sanitizeStat.cut++; else sanitizeStat.ok++;
+                        primeSet(pk); if (sess) sessFixed(sess);
+                        log('seg-sanitize '+ch+'/'+prov+': servito il pezzo DOPO'+(fx2.action==='sanitize'?' tagliato al keyframe':' (testa buona)'));
+                        return serveFixed(fx2.buf);
+                      }
+                      if (fx2&&fx2.buf&&fx2.action==='pass-nokey') {
+                        // v2.11: ingresso E pezzo dopo ENTRAMBI marci: il flusso
+                        // di questo provider e' tutto corrotto -> sessione
+                        // avvelenata: live() cambiera' provider al poll dopo
+                        suspectSet(fk);
+                        if (sess) sessPoison(sess);
+                        log('seg-sanitize '+ch+'/'+prov+': flusso interamente corrotto ('+prov+'), sessione avvelenata: cambio provider al prossimo poll');
+                      }
+                    }
+                  }
+                }
+              } catch (e) {}
+            }
+            return null;   // nemmeno il pezzo dopo e' buono: originale, il player riprovera'
+          }
+          if (fx.action==='sanitize') {
+            sanitizeStat.cut++; primeSet(pk); if (sess) sessFixed(sess);
+            log('seg-sanitize '+ch+'/'+prov+': pezzo tagliato al keyframe ('+src.length+'B->'+fx.buf.byteLength+'B)');
+            return serveFixed(fx.buf);
+          }
+          // sanitize-ok (o fixer vecchio senza verdetto): la testa era buona,
+          // il fixer ridà l'originale -> sessione primata, zero perdita
+          sanitizeStat.ok++; primeSet(pk);
+          return serveFixed(fx.buf);
+        }
+        sanitizeStat.fail++;
+        if (!(fx&&fx.noFix)) fixerDeadSet(fk);
+        return null;
+      } catch (e) { return null; }
+    };
     try {
       if (outBuf) {
         // corpo intero gia' in mano: si decide subito, niente sbirciata
@@ -5676,7 +5828,11 @@ async function seg(u,req,env) { countReq('seg');
         if (src.length>=188&&src[0]===0x47) {
           const codec=codecOf(src);
           if (fixForced||codec==='h265'||codec==='both') return await fixAndServe(src);
-          if (codec==='h264') noteH265(fk,false);
+          if (codec==='h264') {
+            noteH265(fk,false);
+            const san=await sanitizeEntry(src);   // v2.11: ingresso da sanificare?
+            if (san) return san;
+          }
           hh['content-length']=String(src.byteLength);
           return new Response(src,{status:200,headers:hh});
         }
@@ -5690,7 +5846,11 @@ async function seg(u,req,env) { countReq('seg');
           if (src.length>=188&&src[0]===0x47) {
             const codec=codecOf(src);
             if (fixForced||codec==='h265'||codec==='both') return await fixAndServe(src);
-            if (codec==='h264') noteH265(fk,false);
+            if (codec==='h264') {
+              noteH265(fk,false);
+              const san=await sanitizeEntry(src);   // v2.11: anche strict264 entra sanificato
+              if (san) return san;
+            }
             hh['content-length']=String(src.byteLength);
             return new Response(src,{status:200,headers:hh});
           }
@@ -5724,6 +5884,27 @@ async function seg(u,req,env) { countReq('seg');
               // pezzo oltre i 40MB del fixer: sotto si serve head+resto tale e quale
             } else if (codec==='h264') {
               noteH265(fk,false);
+              // v2.11: PEZZO D'INGRESSO di una sessione non primata (o canale
+              // sospetto): si legge il pezzo INTERO e lo si manda al PC per il
+              // verdetto della decodifica (una volta sola per canale aperto).
+              if (!primeFresh(pk)||suspectHit(fk)) {
+                const parts=heads.slice(); let tot=hn, over=false;
+                while (true) {
+                  const {done,value}=await rd.read();
+                  if (done) break;
+                  parts.push(value); tot+=value.length;
+                  if (tot>FIXER_MAX_IN) { over=true; break; }
+                }
+                if (!over) {
+                  const whole=new Uint8Array(tot); let wp=0;
+                  for (const c of parts) { whole.set(c,wp); wp+=c.length; }
+                  const san=await sanitizeEntry(whole);
+                  if (san) return san;
+                  hh['content-length']=String(whole.byteLength);
+                  return new Response(whole,{status:200,headers:hh});
+                }
+                // pezzo oltre i 40MB (raro): si serve lo streaming originale (sotto)
+              }
             }
           }
         }
@@ -6697,6 +6878,7 @@ async function debug(u,env) {
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
     'FREEZE='+segStat.loopDetect+' | recover='+segStat.freezeRecover+' | HEVC='+segStat.hevcBlock,
     'FIXER H264 (v2.7, convergenza di DEFAULT): inviati='+fixerStat.sent+' convertiti='+fixerStat.fixed+' riparati='+fixerStat.repair+' falliti='+fixerStat.fail+(fixerDeadMap.size?' | in pausa per-canale: '+Array.from(fixerDeadMap.entries()).filter(([,t])=>t>now).map(([k,t])=>k+' '+Math.ceil((t-now)/1000)+'s').join(', '):(fixerDeadNextIn()?'':' | nessun canale in pausa'))+' | '+fixerCfgSource(env)+fixerPing,
+    'SANITIZE INGRESSO (v2.11): ingressi esaminati='+sanitizeStat.entry+' teste-buone='+sanitizeStat.ok+' tagli-al-keyframe='+sanitizeStat.cut+' senza-keyframe='+sanitizeStat.nokey+' pezzi-dopo-serviti='+sanitizeStat.next+' fixer-KO='+sanitizeStat.fail+' | canali ricodificati interi (sospetti): '+((sanitizeStat.repair)||0)+' pezzi | sospetti attivi: '+(suspectList().join(', ')||'nessuno')+' | sessioni primite: '+primeMemo.size+
     'corrupt='+segStat.segCorrupt+' | blip='+segStat.cdnBlip+' | HARD='+segStat.hardBlock+' | ZOMBIE='+segStat.zombieReset+' | GRACEFUL='+segStat.gracefulReset+' | LAG-FLIP='+segStat.lagFlip,
     'DELAY catena: [ finestra ] '+(est.sort().join(' | ')||'nessuna')+'   [ delay totale = lag fonte + sync player 2 segmenti, v. riga LAG ]',
     'LAG FONTE (reale, epoch/PDT): '+(lagReportLine()||'nessuna misura'),   // v1.6: il delay VERO = lag fonte + ~8-12s nostri
@@ -6929,6 +7111,9 @@ function uso(P) { return [VER,'',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264 (CDN, se manca converte il PC)',
     '  /live?ch=<slug>&hevc=1          HEVC nativo: il PC locale NON viene usato',
+    'v2.11: i pezzi H264 CORROTTI (decoder hardware che non parte mai) vengono',
+    '      sanificati dal PC all\'ingresso del canale: primo keyframe garantito.',
+    '      Vedi riga SANITIZE in /stats. Richiede local-fixer.mjs v2.7.',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
