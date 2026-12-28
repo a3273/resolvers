@@ -1,20 +1,19 @@
 // ============================================================================
-// TVNOW-CF v2.11 - I CANALI H264 CORROTTI PARTONO COMUNQUE (28/12/2026, sera)
-//   Sintomo (screenshot Own TV, identico su Televizo): 'Errore di riproduzione
-//   - Impossibile riprodurre questo canale', H.264 1920x1080, decoder
-//   c2.amlogic.avc.decoder, 'buffered 6196ms, waited 4003ms, no first frame,
-//   audio=true'. Canali coinvolti: Sky Sport 24 Daddy + altri.
-//   DIAGNOSI (misurata sul flusso REALE del provider daddy): i segmenti H264
-//   arrivano con il BITSTREAM CORROTTO - la testa ha struttura NAL perfetta
-//   (AUD,SEI,SPS,PPS,IDR) e il flag K/random-access settato, ma le slice sono
-//   illeggibili (ffprobe: 'deblocking_filter_idc out of range', 'no frame!',
-//   'illegal mmco'). Metà dei pezzi non decodifica NULLA, gli altri partono e
-//   si corrompono a metà. Il decoder SOFTWARE (ffmpeg) scarta e recupera al
-//   prossimo IDR buono; quello HARDWARE (Amlogic c2) invece si blocca e non
-//   sputa MAI il primo frame -> il watchdog del player (4s) uccide il canale.
-//   Per questo l'errore e' identico su entrambe le app (colpa del flusso) e
-//   perche' prima della v2.10 quei canali davano gia' '2-3 canali non si
-//   vedono'.
+// TVNOW-CF v2.12 - PAGINA PULITA: APRI IL LINK E VEDI SOLO L'ESSENZIALE
+//   (29/12/2026) Richiesta: aprendo il link si deve vedere SOLO il nome
+//   della versione attuale e le righe provider/endpoint, NIENT'ALTRO.
+//   La uso() era un muro di testo (changelog v1.8->v2.7 + note v13/v17/v18,
+//   ~150 righe): rimosso TUTTO. Resta: VER + PROVIDERS + elenco endpoint
+//   (con le 3 righe v2.11: dicono il requisito del fixer v2.7 e dove
+//   leggere i contatori SANITIZE).
+//   Due case da 1 riga per rendere VERE le righe rimaste in pagina:
+//   (1) '/uso' serve la pagina pulita (prima cadeva nel default e
+//       mostrava '404' sopra la pagina);
+//   (2) '/stats' = alias dei contatori di /debug (la riga SANITIZE citata
+//       in pagina prima puntava a un endpoint inesistente).
+//   MOTORE INTATTO: resolve/gara/sanitize/fixer/cron identici alla v2.11.
+//   diff v2.11 -> v2.12: banner + VER + uso() + 2 case nel router.
+//   COMPAGNO: local-fixer.mjs v2.7 (INVARIATO: e' gia' quello in funzione).
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -89,6 +88,7 @@ export default { async fetch(req, env, ctx) {
         case '/diag':  return R(await diag(u), 200, TXT());
         case '/test':  return await testEp(u, env);
         case '/debug': return R(await debug(u,env), 200, TXT());
+        case '/stats': return R(await debug(u,env), 200, TXT());  // v2.12: alias dei contatori (la riga SANITIZE in pagina cita /stats)
         case '/checkseg': return await checkseg(u);
         case '/segtest':  return await segtest(u, env);
         case '/ip': {
@@ -96,6 +96,7 @@ export default { async fetch(req, env, ctx) {
           const r = await fetchT('https://www.cloudflare.com/cdn-cgi/trace', {}, 8000);
           return R('client: ' + ip + '\negress:\n' + (r.ok ? await r.text() : 'err'), 200, TXT());
         }
+        case '/uso': return R(uso(P), 200, TXT());  // v2.12: la pagina pulita anche su /uso (prima finiva nel 404)
         case '/': return R(uso(P), 200, TXT());
         default:  return R('404\n\n' + uso(P), 200, TXT());
       }
@@ -255,7 +256,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.11';
+const VER = 'TVNOW-CF v2.12';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -6981,126 +6982,7 @@ function m3uGen(u,P) {
   return lines.join('\n')+'\n';
 }
 function uso(P) { return [VER,'',
-'v2.7 (26/12/2026): FLUSSI H265/CORROTTI: CONVERGENZA SUL PC + PONTE',
-'      SISTEMATO. Il problema era DAVVERO il ponte: (1) NTV via ponte aveva i',
-'      segmenti DIRETTI sulla CDN -> il worker non li vedeva MAI (niente',
-'      fixer/cache/retry): ora rimappati sul /seg del worker;',
-'      (2) CONVERGENZA DI DEFAULT: i pezzi H265 vanno al PC locale per OGNI',
-'      player (prima solo strict264: VLC/app TV restavano al buio senza',
-'      nemmeno un log); opt-out &hevc=1 = HEVC nativo (il player web lo',
-'      mette da solo se il browser decodifica HEVC); (3) pausa fixer',
-'      PER-CANALE e solo su errori di rete (413/422 non contano: prima un',
-'      pezzo anomalo spegneva il fixer a TUTTI per 60s); (4) ISTANZA',
-'      TEMPORANEA per canale aperto (&s=, muore 90s dopo l\'ultimo pezzo):',
-'      il cron keepalive NON tocca il provider guardato; (5) corrotti: repair',
-'      anche sui pezzi grandi (fino a 40MB). V. /stats righe FIXER e ISTANZE.','',
-'v2.6 (25/12/2026): FIX "IL FLUSSO H265 NON PASSA DAL PC, NON ESCE NEMMENO',
-'      NEI LOGS". Causa vera (codice v2.5 in produzione): i segmenti dei',
-'      canali DADDY (i piu\' HEVC) venivano rimappati dal ponte sugli URL /seg',
-'      del worker SENZA il flag strict264 -> il /seg non sapeva che il player',
-'      chiedeva H264 -> il riparatore locale non veniva MAI chiamato, zero',
-'      log, schermo nero sui device senza HEVC. Ora: (1) strict264 propagato',
-'      anche ai seg daddy; (2) LOCAL_FIX_URL/LOCAL_FIX_TOKEN DI DEFAULT nel',
-'      codice (pannello vuoto = spento, assente = default: la config non si',
-'      puo\' piu\' perdere); (3) SELF-HEALING: con strict264 e memo sconosciuta',
-'      il primo pezzo viene letto e il codec deciso sul posto (H265 -> fixer,',
-'      H264 -> memo), il probe non avvelena piu\' la memo e si ri-sonda ogni',
-'      5 minuti; (4) overlay player: la riga HEVC e\' CLICCABILE (forza H264',
-'      dal PC / torna a HEVC); (5) /debug?fixer=1: ping live al fixer +',
-'      config visibile + verdetto H265/H264 per canale. Il local-fixer v2.1',
-'      logga anche i 401 TOKEN ERRATO.','',
-'v2.5 (25/12/2026): FIX 90% CANALI DADDY/NTV MORTI. Causa vera trovata sul',
-'      deploy: la variabile DADDY_BRIDGE era ANDATA PERSA (i deploy GitHub',
-'      cancellavano le variabili prima di keep_vars=true) e i 19 canali',
-'      ?p=daddy restavano sulla catena diretta, il cui embed player 2 risponde',
-'      403 LENTO dagli IP Cloudflare (16-24s sprecati per OGNI poll: /live',
-'      misurato a 28,5s = il player rinuncia). Ora: (1) PONTE DADDY di default',
-'      nel codice (channels-bridge.hostless.app v7, vivo e testato: playlist',
-'      in 1-2s; DADDY_BRIDGE vuota nel pannello = spento); i SEGMENTI del',
-'      ponte (?seg=) sono sfidati dalla challenge Cloudflare di hostless:',
-'      rimappati sul /seg del worker -> DIRETTI all\'edge CDN col Referer',
-'      giusto (il ponte resta solo per le playlist); (2) catena diretta',
-'      daddy con MEMO fail-fast (embed 403 = 0ms, sonda bg la riapre) e UNA',
-'      sola catena per tentativo (era 2); (3) NTV: pausa 75s al ban',
-'      \'too many channel switches\' + max 2 API parallele + token scaduti',
-'      serviti in pausa; (4) cap fallback ntv 8->26 (ntv = stesso stream dei',
-'      canali daddy, id identici) e ntv sempre prima alternativa dei canali',
-'      daddy; (5) 15s di budget riservati alle alternative.',
-'v2.4 (25/12/2026): FIX "NON SI VEDE NIENTE" (v2.3 aveva rimosso TROPPO).',
-'      Sul deploy reale la catena diretta DADDY dagli IP Cloudflare e\' KO',
-'      (403 edge) e S4U da seg 403: senza fallback, 19 canali daddy + 2 s4u',
-'      erano MORTI. Ora: (1) il provider fisso resta IL PRIMARIO (si prova',
-'      sempre per primo e si riprende il canale quando guarisce) ma il canale',
-'      torna a usare le SUE alternative mappate a fonte morta;',
-'      (2) ANTI-CASCATA VERA: max 8 canali per provider in fallback attivo',
-'      (90s) — un provider che muore non viene piu\' invaso da 39 canali,',
-'      i canali VERI di quel provider respirano; alternative ordinate per',
-'      salute del provider; 12s di budget riservati al fallback;',
-'      (3) DADDY: al 403 della playlist si cambia EDGE dentro la catena',
-'      (fino a 3 draw per base, edge KO in memo 10min) invece di buttare',
-'      tutto; budget catena 6->12 (con 6 provava UNA sola base: regressione',
-'      v2.3); (4) VAVOO non-live/in-ritardo con alternative: invalidata anche',
-'      la finestra in cache (il canale non resta incatenato per ore a un',
-'      backend in ritardo tipo rai-1 a 7273s); (5) H265: fallback su',
-'      alternative H264 del canale (fixer H264 solo per canali senza scelta).','',
-'v2.3 (25/12/2026): FIX DADDY/NTV LENTI O MORTI + EFFETTO CASCATA RIMOSSO.',
-'      (1) OGNI CANALE HA IL SUO PROVIDER: rimossa la migrazione vavoo->',
-'      daddy->ntv a fonte morta. Quando un provider va giu\', muoiono SOLO i',
-'      canali di quel provider (prima si riversavano tutti sugli altri e',
-'      intasavano i ponti = anche i canali daddy/ntv veri non partivano).',
-'      H265 senza alternative: si serve + fixer H264 (v2.1), niente fallback;',
-'      (2) FIX RACE: la fetta di keepalive partiva a ogni /live e la catena',
-'      daddy di ALTRI canali faceva scattare il gate del budget daddy =',
-'      resolve del canale richiesto NULL a raffica. Ora la fetta parte solo',
-'      sui serve da cache e il budget daddy e\' PER CATENA (single-flight:',
-'      /player + /live condividono la stessa catena);',
-'      (3) NTV: token servito finche\' vive e rinnovato in bg (prima: chiamata',
-'      API da 10s IN LINEA a ogni poll tra 60s e 15min di vita), API 2',
-'      tentativi 8s (era 3x10s), prewarm ntv/daddy all\'apertura del player;',
-'      (4) SELF-HEAL: finestra che avanza = fonte viva = memo morta pulita',
-'      subito; sonda bg ogni 5s sulle fonti morte; cache watch daddy 6\';',
-'      (5) s4u con ponte KO: 503 pulito subito (niente catena diretta da',
-'      30-60s destinata al 403 del gate).','',
-'v2.2 (25/12/2026): FIX BLOCCHI OGNI 3x2 + AVVIO + DELAY. Diagnosi con player',
-'      simulato: OGNI segmento impiegava 12-21s (CDN sunshine) contro 15s di',
-'      durata e il warm non riempiva MAI la cache (corpo mai letto, bug v2.0)',
-'      = buffer sempre vuoto = stallo ogni 3-4 pezzi. Ora: (1) cache LRU in',
-'      memoria dei segmenti scaldati (12MB/pz, 56MB tot) + warm che CONSUMA il',
-'      corpo = /seg istantaneo sui pezzi caldi; (2) il /seg del player che',
-'      trova un warm in corso lo ATTENDE (join 20s, era 1.2s: niente doppia',
-'      fetch fredda); (3) sync player 2 segmenti (12-25s, era 4-8) + EXT-X-START',
-'      -2 segmenti: il player chiede SOLO pezzi gia\' scaldati (delay totale =',
-'      lag fonte + sync: 20-30s fonti fresche, 25-45s vavoo lento, zero blocchi);',
-'      (4) guardia lingua non bloccante al primo serve (probe in bg, flip al',
-'      tick dopo: avvio piu\' rapido); (5) flip-lag inutile (stesso backend,',
-'      canale a backend unico) = riprova dopo 5 minuti, non 60s (niente',
-'      resolve-storm ogni minuto sui canali in ritardo tipo canale-5 replay).','',
-'v2.1 (25/12/2026): FIXER LOCALE H265->H264 (LOCAL_FIX_URL + LOCAL_FIX_TOKEN,',
-'      PC di casa con ffmpeg). Segmenti H265 dei canali senza alternative H264',
-'      convertiti in H264 al volo per i player strict264 (o /seg?...&fix=1);',
-'      segmenti corrotti riparati (mode=repair); gli H264 non toccano il fixer;',
-'      fixer offline = originale servito + riprova dopo 60s. V. /stats riga FIXER.','',
-'v2.0 (24/12/2026): fix canali KO in blocco (blacklist vavoo era globale:',
-'      ora per canale), fix 503/CPU-1102 durante il play (guardia lingua',
-'      legge 128KB non 15MB, memo stabile, warm senza buffer giganti,',
-'      auto-ka non duplica i canali caldi), falso FREEZE 30->60s, timeout',
-'      playlist vavoo 10s, cache fresca servibile anche a fonte dichiarata',
-'      morta, morte dichiarata solo con alternative mappate.','',
-'v1.9 (23/12/2026): avvio (fallback anche su \'nessun backend',
-'      utilizzabile\'/FREEZE), delay 20-30s (non-live vavoo 45s con alternative,',
-'      flip lag ogni 60s, warm solo fresco), H264 garantito (H265 servito solo',
-'      senza alternative), budget subrequest resolve vavoo (fine \'Too many',
-'      subrequests\' sul piano Free), copia playlist Cache API attesa in linea.','',
-'v1.8 (23/12/2026): fix crash CPU 1102 (catalogo vavoo 1,27MB non si parsa',
-'      piu’ in linea: mappa pre-baked + Cache API), fallback NTV sui messaggi',
-'      reali del ponte, H265 servito come ultima spiaggia (audio ok) + player',
-'      con rilevamento HEVC, soglia non-live vavoo 600s->240s, lag s4u leggibile.',
-'',
     'PROVIDERS: s4u (Sports4U, via ponte) | ntv | vavoo | daddy','',
-    'v13.0/v2.4: provider FISSO primario (campo prov). ?p=<provider> singolo',
-    '          opzionale (solo se mappato). A fonte morta: alternative del',
-    '          canale con CAP anti-invasione (v2.4). Provider KO -> 503 pulito,',
-    '          canale non mappato -> 404. Sky Sport Bar rimosso.','',
     '  /live?ch=<slug>                provider FISSO del canale (alternative solo a fonte morta)',
     '  /live?ch=<slug>&nf=1           forza il resolve (salta le cache SWR)',
     '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
@@ -7122,29 +7004,7 @@ function uso(P) { return [VER,'',
     '  /cron?run=1                    v14.0: giro keepalive manuale subito (?p=<provider> per uno solo)',
     '  /debug                         contatori completi',
     '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
-    '',
-    'v17.0: LIVE EDGE VERO (EXT-X-START negativo), TRIM playlist ponte,',
-    '       segmenti in STREAMING, timeout seg chirurgici, grazia 45s.',
-    'v18.0: guardia lingua, race CDN vavoo, fallback fonte-morta, finestra 3.',
-    'v1.6:  GUARDIA LAG (backend vavoo >45s dietro il live = flip, seq epoch),',
-    '       sync 1 segmento + catch-up 1.5x (niente piu seek = miniscatti),',
-    '       finestra 4 segmenti, anti-zapping, LAG FONTE visibile in /debug.',
-    'v1.0:  MOTORE SWR (poll sempre istantaneo + pump refresh in background):',
-    '       fine schermate di caricamento. Delay giu (START -1.2/-2s).',
-    '       ELIMINATO il provider defunto. SPORTS4U solo via ponte (il gate',
-    '       blocca gli IP datacenter), pausa ban 90s. Congelamento via ponte',
-    '       rilevato.',
-    'v1.7:  FIX BLOCCHI + DELAY 20-30s: anti-zapping RIMOSSO (in isolate',
-    '       condivisi spegneva keepalive/warm/pump = blocchi in avvio e in',
-    '       play), guardia lag vavoo 22s (era 45), sync 1 pezzo cap 8s +',
-    '       maxLat sync+12 con catch-up 1.5x, warm ULTIMO pezzo atteso al',
-    '       primo serve (tetto 2s), startFragPrefetch + abrEwma 1.5Mbps,',
-    '       maxBufferHole 0.5, retry 300ms, guardia lag senza vicolo cieco',
-    '       (forceLag = ultima chance).',
-    'v1.7.1: BUILD VERIFICABILE: banner versione in cima al file (era v1.6),',
-    '       VER v1.7.1 visibile in /uso, /debug e overlay player; header',
-    '       no-store su TUTTE le risposte (il browser non puo piu mostrare',
-    '       una pagina di una build precedente).',''].join('\n'); }
+    ''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
 function TXT() { return { 'content-type':'text/plain; charset=utf-8',
