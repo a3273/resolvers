@@ -1,44 +1,45 @@
 // ============================================================================
-// TVNOW-CF v2.9 - NUOVI ID VAVOO (6)/(7): IL WORKER SCEGLIE IL PIU' VELOCE (28/12/2026)
-//   Richiesta: 'sul sito geil.to (vavoo) sono usciti i nuovi id (6) e (7):
-//   trovi i nuovi id, testa i canali interessati sia con (6) che con (7) e
-//   poi sara' il worker a scegliere quello piu' veloce e quello che
-//   funziona meglio'. Fatto, su tutte e due le parti:
-//   (1) NUOVI ID, TESTATI UNO A UNO (113 probe play3+playlist+sonda): il
-//       catalogo ufficiale vavoo/geil pubblica ora ENTRAMBE le generazioni
-//       per quasi tutti i canali. CHANNELS ha i vid6/vid7 nuovi dove
-//       mancavano: rai-1/2/3 e canale-5 (tutte e due), sky-atlantic,
-//       sky-uno, sky-arte, la7, 20-mediaset, rete-4, mediaset-extra, tv8,
-//       nove (7), rai-4/5/sport/news-24 (6), sky-crime (6),
-//       sky-cinema-collection (6), eurosport-2 (6), super-tennis (6 nuova),
-//       caccia-e-pesca (6). Tolti gli id RITIRATI dal catalogo (morti in
-//       TUTTI i test): rsi-la-1 vecchio (6) 2455610203.
-//   (2) IL WORKER SCEGLIE IL PIU' VELOCE (logica nuova nel resolve play3):
-//       ogni candidato porta la sua GENERAZIONE ((6)/(7)) e l'ordine non e'
-//       piu' fisso [catalogo,7,6]: vince la generazione che HA FUNZIONATO
-//       l'ultima volta (vavooHealth, prima era codice morto mai collegato),
-//       l'altra resta dietro come riserva; un catId NUOVO (generazione
-//       futura) resta primo come nel v2.8. 3 KO di fila di una generazione
-//       -> preferenza all'altra (recordVavooFail collegato). E una volta
-//       ogni 15' per canale, in background (zero attesa per l'utente), si
-//       SONDA l'altra generazione: se valida ed e' almeno il 25% piu'
-//       veloce della vincente, la preferenza si sposta da sola
-//       (vavooGenSpeedProbe, chiave cache 'vavooProbe|' separata per non
-//       avvelenare plFetchCache del flusso servito).
-//   (3) LA7d Torna: rimossa nella v1.0 perche' viveva solo sul provider
-//       defunto; il catalogo 28/12 ha l'id (6) vivo (test: H264 1920x1080,
-//       audio ita). dazn-2/dazn-4 NON tornano: dazn-2 morto in tutti i
-//       test, dazn-4 dichiara audio eng (la guardia lingua lo respinge).
-//   (4) MAPPA CATALOGO GEN-AWARE: vavooMapFetchFresh ora preferisce la
-//       generazione piu' ALTA a parita' di nome ((7) attuale, (6) riserva,
-//       (1) vecchia) perche' il catalogo porta tutte e due e l'ordine nel
-//       file non e' garantito. La mappa pre-baked e' rigenerata dal
-//       catalogo 28/12 (Italy completa, 344 voci, preferenza
-//       (7)) e VAVOO_EXTRA_BAKED resta SOLO per i nomi senza voce Italy
-//       (sky-cinema-drama UK 2374872798, vivo nel test).
-//   Tutto v2.8 (sbirciata pezzo per pezzo in /seg, 1080p non buttato via
-//   nel master, Range: bytes=0- convertito, qualita' nei feed s4u) resta
-//   al suo posto, intatto.
+// TVNOW-CF v2.10 - I CANALI PARTONO AL PRIMO COLPO (28/12/2026, sera)
+//   Sintomo riportato: 'nonostante il pc in locale, il worker e le
+//   impostazioni dell'app ancora 2-3 canali non si vedono'. Testato TUTTO il
+//   parco (53 canali, worker v2.9 in locale): le fonti erano quasi tutte
+//   VIVE, ma al PRIMO zapping la catena vavoo bruciava 15-30s e finiva in
+//   503; al secondo tentativo il canale partiva (le memo dei backend cattivi
+//   erano calde). Per l'utente = 'canale che non si vede'. Due colpevoli:
+//   (1) LA CATENA PLAY3 ERA SEQUENZIALE: candidato (7) lento/morto = 10s di
+//       timeout spesi prima di provare il (6), spesso oltre la LIVE_DEADLINE.
+//       FIX: RACE CON SFASAMENTO - il candidato #2 (l'altra generazione)
+//       parte dopo 2.5s se il #1 non ha ancora validato (o subito se il #1
+//       e' gia' morto); vince il PRIMO che valida. Il percorso felice (backend
+//       buono al primo colpo, la maggioranza dei casi) NON costa nulla in
+//       piu'; il caso brutto passa da 20s+ a ~2.5s+10s. La validazione del
+//       candidato in gara usa una chiave plFetchCache SEPARATA ('|g<gen>')
+//       perche' fetchUpstreamPl cachea per chiave canale: senza chiave
+//       diversa il #2 si sarebbe agganciato al volo del #1 (falsa gara);
+//       dopo la vittoria la playlist vincitrice viene COPIATA sulla chiave
+//       principale (pump e player la trovano calda). Il loop sequenziale
+//       originale resta COM'E' come riserva (i candidati corsi in gara
+//       saltano il primo tentativo, non il secondo: stesso numero di prove
+//       totali della v2.9).
+//   (2) RAI 4K (3840x2160 HEVC) ARRIVAVA AL PC PER DIVENTARE 4K H264:
+//       nessun PC converte 4K in tempo reale = buffering eterno = 'canale
+//       che non si vede MAI'. FIX NEL FIXER v2.6 (tetto 1080p: entra >1080p
+//       -> esce 1920x1080; 720p/1080p resta identico). Il worker non cambia
+//       per questo: manda il pezzo al PC come sempre, il PC ora ce la fa.
+//   (3) LA7: aggiunto il NUOVO id (7) 775530063 (comparso nel catalogo di
+//       stasera; il (6) 2143522071 resta). LA7 era il canale piu' flappy del
+//       parco: ora ha due generazioni da correre in gara.
+//   (4) RAI 4K SMETTE DI FARE IL FLIP: la guardia lingua/codec respingeva i
+//       backend H265 per cercarne uno H264, ma RAI 4K esiste SOLO in HEVC
+//       4K = respinto, ri-risolto, respinto... a ogni tick (visto dal vivo:
+//       200 in 3s al primo colpo, 503 al secondo, cosi' a intermittenza).
+//       Ora per rai-4k l'H265 e' ACCETTATO (VAVOO_H265_OK): il backend resta
+//       stabile e la conversione 4K->1080p la fa il PC col fixer v2.6.
+//       La guardia LINGUA resta attiva anche per rai-4k (audio straniero = flip).
+//   Verifica fatta: catalogo ufficiale riscaricato stasera (10.217 voci),
+//   tutti gli id della tabella ricontrollati: 4 id usciti dal catalogo ma
+//   VIVI al test (sky-sport-calcio (6), serie-a (6), sky-serie (6),
+//   rete-4 (7)) RESTANO: il worker li valida a runtime.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -279,7 +280,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.9';
+const VER = 'TVNOW-CF v2.10';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -431,7 +432,7 @@ const CHANNELS = [
   { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
   { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
   { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'2272923972', vid7:'2239645272' },
-  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'' },
+  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'775530063' },  // v2.10: nuovo id (7) dal catalogo 28/12 sera,
   // v2.9: LA7d Torna (rimossa v1.0: viveva solo sul provider defunto). Catalogo
   // 28/12: id generazione (6) vivo, test H264 1920x1080 audio ita.
   { slug:'la7d', name:'LA7d', prov:'vavoo', s4u:'', ntv:'', vavoo:'la 7 d', vv:'', daddy:'', dl:'', tvnow:'', vid6:'881846038', vid7:'' },
@@ -3594,7 +3595,7 @@ async function vavooResolveDualInner(slug,query,vid6,vid7,vvFull) {
   // conta (play3 = fino a 3): al tetto la catena si ferma e resta spazio per
   // il fallback.
   const vFetchOk = n => vFetchTake(cacheKey, n);
-  const tryAndValidate=async u=>{
+  const tryAndValidate=async (u,keySuffix)=>{    // v2.10: keySuffix = chiave plFetchCache separata per il candidato in GARA (la gara serve fetch indipendenti: senza chiave diversa il #2 si aggancia al volo del #1)
     if (!u) return null;
     // v16.0: backend gia' respinto dalla guardia lingua (audio straniero / H265):
     // salta QUESTO backend e passa al candidato successivo della catena.
@@ -3618,7 +3619,7 @@ async function vavooResolveDualInner(slug,query,vid6,vid7,vvFull) {
         // v2.0: 6s -> 10s. Il CDN sunshine impiega 8-21s sul primo byte
         // (documentato in SEG_TIMEOUT_VAVOO): a 6s i backend VIVI ma lenti
         // venivano dichiarati 'backend morti' = canali che non partono.
-        const t=await fetchUpstreamPl(plKey,cand,vH,10000);
+        const t=await fetchUpstreamPl(plKey+(keySuffix||''),cand,vH,10000);
         if (t&&t.indexOf('#EXTM3U')>=0) { vavooLearnCdnHost(cand); vavooUrlApiPut(cacheKey,cand); return cand; }
       } catch (e) {}
       if (overBudget()) return null;
@@ -3666,8 +3667,55 @@ async function vavooResolveDualInner(slug,query,vid6,vid7,vvFull) {
     play3Ids.push({id:s,gen:gOf9(s)});
   }
   play3Ids.sort((a,b)=>((a.gen===0)?0:1)-((b.gen===0)?0:1)||((a.gen===prefGen9)?0:1)-((b.gen===prefGen9)?0:1));   // v2.9: gen nuova prima, poi la preferita (sort stabile)
+  // v2.10: GARA CON SFASAMENTO fra i primi 2 candidati (le generazioni (6)/(7)).
+  // Perche': la catena era sequenziale e un backend lento/morto (timeout 10s)
+  // rimandava il secondo id a dopo, spesso oltre la deadline del canale = 503
+  // al primo zapping e canale che 'non si vede' (al secondo colpo partiva perche'
+  // le memo erano calde). Ora: il candidato #1 parte subito, il #2 parte dopo
+  // 2.5s se il #1 non ha ancora prodotto (o SUBITO se il #1 e' gia' morto con
+  // un fallimento veloce); vince il primo che valida. Il caso buono (backend
+  // sano al primo colpo) non costa nemmeno una fetch in piu'. Tutto il resto
+  // della catena (loop sequenziale qui sotto, legacy full-id, legacy numerico)
+  // resta invariato e agisce da riserva.
+  const raceWin9 = async () => {
+    if (play3Ids.length<2||overBudget()||!vFetchOk(6)) return undefined;   // gara impossibile (1 solo id o budget gia' bruciato): percorso originale
+    const one9=async (cand,keySuffix)=>{                                    // UN tentativo: redirect play3 + validazione
+      if (overBudget()||!vFetchOk(3)) return null;
+      let u=null;
+      try { u=vavooFixIpUrl(await vavooPlay3Url(cand.id)); } catch (e) {}
+      if (!u) return null;                        // id senza redirect: niente gara per lui
+      const tV9=Date.now();
+      const ok=await tryAndValidate(u,keySuffix);
+      if (!ok) { if (cand.gen) recordVavooFail(cacheKey,cand.gen); return null; }
+      return {url:ok,cand,ms:Date.now()-tV9,keySuffix};
+    };
+    let p1Settled=false,p1Null=false;
+    const p1=one9(play3Ids[0],'').then(v=>{p1Settled=true;p1Null=(v===null);return v;},()=>{p1Settled=true;p1Null=true;return null;});
+    const sleep9=ms=>new Promise(r=>setTimeout(r,ms));
+    const p2=(async()=>{                           // parte a +2.5s (o subito se il #1 e' gia' morto)
+      const tS9=Date.now();
+      while (!p1Settled&&Date.now()-tS9<2500) await sleep9(150);
+      if (p1Settled&&!p1Null) return null;         // il #1 ha gia' vinto: il #2 non serve
+      if (overBudget()||!vFetchOk(3)) return null;
+      return one9(play3Ids[1],'|g'+play3Ids[1].gen);
+    })();
+    const w=await new Promise(resolve=>{           // vince il primo NON-null dei due
+      let n=2,done=false;
+      const fin=v=>{ if(done)return; if(v){done=true;resolve(v);} else if(--n===0) resolve(null); };
+      p1.then(fin,()=>fin(null)); p2.then(fin,()=>fin(null));
+    });
+    if (!w) return null;                           // gara corsa e persa: il loop sequenziale riprova (att=1)
+    if (w.keySuffix) { try { const we=plFetchCache.get(plKey+w.keySuffix); if (we&&we.txt) plFetchCache.set(plKey,{t:Date.now(),txt:we.txt,inflight:null}); } catch (e) {} }   // copia la playlist vincitrice sulla chiave principale
+    if (w.cand.gen) updateVavooHealth(cacheKey,w.cand.gen);
+    vavooURLCache.set(cacheKey,{url:w.url,exp:Date.now()+VAVOO_URL_TTL}); cbClear(slug,'vavoo');
+    vavooGenSpeedProbe(cacheKey,play3Ids,w.cand.gen,w.ms);
+    return w.url;
+  };
+  const r10=await raceWin9();                      // undefined = gara non corsa | null = corsa e persa | url = vinta
+  if (r10) return r10;
+  const raced10=(r10===null);                      // i candidati gia' corsi saltano il PRIMO dei 2 tentativi del loop (stesso numero di prove della v2.9)
   for (const cand of play3Ids.slice(0,3)) {
-    for (let att=0; att<2; att++) {
+    for (let att=(raced10?1:0); att<2; att++) {
       if (overBudget()||!vFetchOk(3)) break;   // v1.9: vavooPlay3Url prova fino a 3 basi mirror (budget condiviso)
       let u=null;
       try { u=vavooFixIpUrl(await vavooPlay3Url(cand.id)); } catch (e) {}
@@ -3724,6 +3772,11 @@ async function vavooResolve(query,vid) {
 // appena risolta (Range 128KB, costo minimo) legge PMT: audio dichiaratamente
 // STRANIERO (senza traccia ita) o video H265 -> backend respinto, il chiamante
 // riparte con un 302 play3 nuovo (backend diverso). 'und' = accettato.
+// v2.10: ECCEZIONE H265 per i canali che esistono SOLO in HEVC (rai-4k):
+// respingere il backend H265 li condannava al flip eterno (il backend dopo lo
+// si riprende il pezzo e lo converte il PC: 4K->1080p col fixer v2.6). Per
+// loro vale SOLO la guardia lingua.
+const VAVOO_H265_OK=new Set(['rai-4k']);   // canali vavoo senza NESSUN backend H264: l'H265 si accetta (il /seg lo manda al PC)
 async function vavooLangGuard(slug,txt,used,skipProbeNow) {
   try {
     const p=parseMediaPl(txt);
@@ -3775,7 +3828,10 @@ async function vavooLangGuard(slug,txt,used,skipProbeNow) {
     if (!b||b.length<188) return null;
     const langs=tsParseAudioLangs(b);
     const codec=tsParseVideoCodec(b);
-    const bad = codec==='h265' || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
+    // v2.10: codec==='h265' respinge SOLO se il canale ha alternative H264:
+    // per i canali di VAVOO_H265_OK (solo-HEVC, es. rai-4k) l'H265 e' la
+    // normalita' e viene servito (la conversione la fa il PC sul /seg).
+    const bad = (codec==='h265'&&!VAVOO_H265_OK.has(slug)) || (langs.length>0 && !langs.includes(LANG_TARGET) && langs.every(l=>LANG_FOREIGN.has(l)));
     const ent={langs,codec,bad,reason:bad?(codec==='h265'?'H265':'audio '+langs.join('+')):'',t:Date.now()};
     if (vavooLangMemo.size>300) vavooLangMemo.delete(vavooLangMemo.keys().next().value);
     vavooLangMemo.set(ck,ent);
