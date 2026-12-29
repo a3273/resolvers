@@ -1,17 +1,19 @@
 // ============================================================================
-// TVNOW-CF v2.18 - NESSUN CAMBIO AUTOMATICO DI PROVIDER (29/12/2026)
-//   Regola richiesta dall'utente: un provider NON passa mai a un altro provider
-//   quando il suo flusso e' rotto o corrotto. Rimossi: KNOWN_CORRUPT (v2.16/
-//   v2.17), il redirect su provider sospetto in live(), pushCorruptAlts (s4u/
-//   vavoo di riserva), il probe sincrono che cambiava provider in /live.
-//   Ogni canale resta sul SUO provider (default o ?p=): se il flusso e' rotto
-//   si serve quel flusso, con il problema visibile, senza mascherare con altri
-//   provider. Diagnosi corruzione: riga PROBE in /stats e log (solo lettura).
-//   MISURATO: Sky Sport Tennis daddy/ntv manda video H264 1080p50 con i dati
-//   delle immagini rovinati alla fonte (TS integro, 330/317 errori ffmpeg,
-//   tutti i frame verdi/grigi; il fixer repair li ricodifica puliti ma il
-//   contenuto resta verde: i dati persi non si ricostruiscono). F1 daddy ora
-//   e' pulito (0 errori) e si vede. Nessun cambio provider, nessun trucco.
+// TVNOW-CF v2.20 - DADDY: SOLO PLAYER 2 ORIGINALE (dlstreams.pk), NIENTE HDM1 (29/12/2026)
+//   Via wideiptv/HDM1 (v2.19) RIMOSSA: l'utente vuole i flussi originali del
+//   player 2 di dlstreams.pk (dlstreams cast -> embed chaosdie -> _econfig ->
+//   m3u8 su *.7odxv0l067ka.net:8443), non il feed hdm1.
+//   I segmenti rotti di Tennis (1080p50 High 4.2, 330 errori ffmpeg, verde)
+//   erano un guasto dell'encoder alla FONTE: stesso stream id, stessi byte
+//   su tutti gli edge (e8975o/8z09jo/c2807p), token e Referer non c'entrano.
+//   Non e' riparabile lato Worker (i dati immagine non ci sono) e non si
+//   cambia provider. Verificato il 29/12 ore 14:52: la stessa fonte player 2
+//   serve di nuovo H264 valido (Tennis 1280x720 50fps High 4.1, F1 1024x576
+//   Main 3.1, DAZN1 960x540, SS24 1280x720: 0 errori di decodifica, immagine
+//   vera, anche attraverso il ponte in produzione).
+//   DADDY resta: ponte a IP fisso (player 2) -> catena diretta player 2.
+//   Nessun cambio automatico di provider.
+// ============================================================================
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -84,7 +86,6 @@ export default { async fetch(req, env, ctx) {
         case '/codec':      return R(await codecScan(u), 200, TXT());
         case '/adapt':      return R(adaptReport(u), 200, TXT());
         case '/diag':  return R(await diag(u), 200, TXT());
-        case '/test':  return await testEp(u, env);
         case '/debug': return R(await debug(u,env), 200, TXT());
         case '/stats': return R(await debug(u,env), 200, TXT());  // v2.12: alias dei contatori (la riga SANITIZE in pagina cita /stats)
         case '/checkseg': return await checkseg(u);
@@ -254,13 +255,10 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.18';
-// v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
-//   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
-//   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
-//   rimosso). Player 2: watch.php -> /cast/stream-<id>.php -> iframe embed
-//   (reportswop.net) -> window._econfig -> m3u8 su CDN *:8443 con token ?s=
-//   legato all'IP della sessione (il ponte a IP fisso e' la via stabile).
+const VER = 'TVNOW-CF v2.20';
+// DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
+//   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
+//   all'IP: il ponte a IP fisso e' la via stabile).
 const DADDY_WATCH_BASES = [
   'https://dlstreams.pk',
   'https://thedaddy.pk',
@@ -309,22 +307,14 @@ const PROV_CFG = {
 };
 // v1.0: il vecchio provider chiuso e' uscito anche dalla whitelist
 const HOST_WHITELIST = [
-  'cfbu247.sbs','tvnow247.today',
-  'sports4u.st',  // provider s4u (API + edge*.sports4u.st via suffisso)
+  'cfbu247.sbs','tvnow247.today',  // ntv
+  'sports4u.st',                   // s4u
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
   'huhu.to','oha.to','voltop.net',
-  'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // v11.0: CDN sunshine Vavoo (qualsiasi sottodominio) + ping firma
-  'dembed.st','thedaddy.li','thedaddy.pk','daddylive.app',  // v14.22: via dlive.sx (DNS morto) e wedd48c (edge morto)
-  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',  // v14.16: Daddy player 2 (cast/_econfig)
-  // v14.22: rimossi wideiptv.top/hdm1.net (fastpath hdm1 eliminato), ksohls.ru
-  // (dominio morto), livelive24.com (404), iosplayer/ilovetoplay/newkso/
-  // hitsplay/dvalna/enviromentalanimal/soyspace/dlstreams.top/codepcplay/
-  // romponalis/waterera/assetrage/tiestep/icelanders/epiembeds (catene player
-  // 1/3/5 e JWT defunte: Turnstile o DNS morto), nuviosports (kaizu rimosso)
-  '102.129.186.182','team-tv.co',  // v10.57: IPTV panels IT
-  'r.eu.cdn-redge.media','n-2-2.eu.cdn-redge.media',  // v10.57: Eurosport IT
-  'raw.githubusercontent.com',
-  'www.cloudflare.com'
+  'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // CDN sunshine Vavoo
+  'dembed.st','thedaddy.li','thedaddy.pk','daddylive.app',  // daddy
+  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',  // daddy player 2 (cast/_econfig)
+  'raw.githubusercontent.com','www.cloudflare.com'
 ];
 const UA_LIST = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -2278,8 +2268,7 @@ async function daddyCastResolve(id, slug, fb, probe) {
 }
 
 async function daddyProbe(id, slug, fb) {
-  // v14.22: solo PLAYER 2 (cast/_econfig). I player 1/3 (dembed) hanno
-  // Turnstile e il player 5 (ksohls) e' dominio morto: nessun'altra via.
+  // solo PLAYER 2 (cast/_econfig): unica via Daddy.
   const cast = await daddyCastResolve(id, slug, fb);
   return cast ? [cast] : [];
 }
@@ -4786,8 +4775,7 @@ async function live(u,P,env,legacy) {
     },
     daddy: async (ctxIn) => {
       if (!c.daddy) return null;
-      // v14.22: DADDY E' DADDY. Via il fallback incrociato ntv e il fastpath
-      // hdm1: solo player 2 (ponte a IP fisso se configurato, catena diretta
+      // DADDY: solo player 2 (ponte a IP fisso se configurato, catena diretta
       // altrimenti). Provider KO -> 503 pulito, mai cambio provider.
       // v14.21: pool di ponti (virgola), SWR 8s, retry a freddo e cooldown.
       const daddBridges = daddyBridgePool(env);
@@ -7049,8 +7037,9 @@ function uso(P) { return [VER,'',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264 (CDN, se manca converte il PC)',
     '  /live?ch=<slug>&hevc=1          HEVC nativo: il PC locale NON viene usato',
-    'v2.18: nessun cambio automatico di provider: ogni canale resta sul suo',
-    '      provider (anche se il flusso e\' corrotto). Diagnosi in /stats.',
+    'v2.20: Daddy = solo player 2 originale di dlstreams.pk (niente hdm1):',
+    '      ponte a IP fisso, poi catena diretta player 2.',
+    '      Nessun cambio automatico di provider: ogni canale resta sul suo.',
     '      Provider indipendenti: nessun provider usa i flussi di un altro.',
     '      Fixer',
     '      consigliato: local-fixer.mjs v2.9.',
@@ -7061,7 +7050,6 @@ function uso(P) { return [VER,'',
     '  /cron                          v14.0: ultimo esito del cron keepalive (tutti i canali, tutti i provider)',
     '  /cron?run=1                    v14.0: giro keepalive manuale subito (?p=<provider> per uno solo)',
     '  /debug                         contatori completi',
-    '  /test?name=<p>&ch=<c>          catena completa di risoluzione dei candidati',
     ''].join('\n'); }
 
 // --- HELPERS ---------------------------------------------------------------
@@ -7221,166 +7209,4 @@ async function fetchTBody(url, opt, headerMs, bodyIdleMs) {
   return new Response(stream, {
     status: res.status, statusText: res.statusText, headers: res.headers
   });
-}
-
-// ============================================================================
-// v10.55: /test?name=<provider>&ch=<canale>
-// Catena completa di risoluzione dei candidati nuovi (solo diagnostica: non
-// tocca plCache ne /live). Output testo, una riga per step, VERDETTO finale.
-// Provider: matchora, mediahosting, freeshot, timstreams, famelack.
-// (v14.22: damitv rimosso: canali TikTok-PNG non servibili dal worker)
-// ============================================================================
-const UA_TEST = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const TEST_CF = { cacheTtl: 0, cacheEverything: false };
-const MH_TOKEN = 'T4Nz6WCt2Uwlqma4';
-const MH_HOSTS = { cc3: 'https://cc3.screenistream.xyz:8080', cc1: 'https://cc1.screenistream.xyz:8080' };
-const MH_ID_BY_NAME = {
-  'dazn 1': 325, 'sky sport uno': 326, 'sky sport f1': 327, 'sky sport calcio': 328,
-  'sky sport tennis': 329, 'sky sport motogp': 330, 'sky sport arena': 331,
-  'sky sport max': 332, 'sky sport golf': 333, 'sky sport 24': 334,
-  'sky sport basket': 335, 'sky sport nba': 335, 'sky sport legend': 336, 'sky sport mix': 337
-};
-const FAMELACK_URLS = {
-  'eurosport 1': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_1_it/live.livx/playlist.m3u8',
-  'eurosport 2': 'https://r.eu.cdn-redge.media/livehls/oeu/mt/live/eurosport_2_it/live.livx/playlist.m3u8'
-};
-async function testEp(u, env) {
-  if (!diagOk(u, env)) return R('token richiesto: aggiungi &k=<ADMIN_TOKEN>', 200, TXT());
-  const name = (u.searchParams.get('name') || '').toLowerCase();
-  const chRaw = u.searchParams.get('ch') || '';
-  const ch = chRaw.toLowerCase();
-  if (!name) return R('uso: /test?name=<matchora|mediahosting|freeshot|timstreams|famelack>&ch=<canale>', 200, TXT());
-  const L = ['TVNOW-CF v10.55 /test ' + name + (ch ? ' :: ' + ch : ''), ''];
-  try {
-    if (name === 'matchora') await testMatchora(ch || 'sky sport calcio', L);
-    else if (name === 'mediahosting') await testMediahosting(ch || 'sky sport 24', L);
-    else if (name === 'freeshot') await testFreeshot(chRaw || 'SkySport24IT', L);
-    else if (name === 'timstreams') await testTimstreams(ch || 'dazn-1-italia', L);
-    else if (name === 'famelack') await testFamelack(ch || 'eurosport 1', L);
-    else return R('provider sconosciuto: ' + name, 200, TXT());
-  } catch (e) { L.push('FATAL: ' + (e && e.message ? e.message : String(e))); }
-  L.push('', 'VERDETTO: ' + (L.some(function (x) { return x.indexOf('OK m3u8') >= 0; }) ? 'POSITIVO (playlist valida raggiunta)' : 'VEDI STEP SOPRA (nessuna playlist valida)'));
-  return R(L.join('\n'), 200, TXT());
-}
-async function testGet(url, headers, ms) {
-  return fetchT(url, { headers: headers, cf: TEST_CF, redirect: 'follow' }, ms || 12000);
-}
-async function probePl(url, ref, L, label) {
-  const h = { 'user-agent': UA_TEST };
-  if (ref) { h['referer'] = ref; h['origin'] = ref.replace(/\/+$/, ''); }
-  let r; try { r = await testGet(url, h); }
-  catch (e) { L.push(label + ': ERR fetch ' + (e && e.message ? e.message : String(e))); return null; }
-  let b = ''; try { b = await r.text(); } catch (e) { b = ''; }
-  const ok = r.status < 300 && b.indexOf('#EXTM3U') === 0;
-  if (ok) L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | OK m3u8: ' + b.split('\n').slice(0, 3).join(' / ').slice(0, 160));
-  else L.push(label + ': HTTP ' + r.status + ' | len ' + b.length + ' | head: ' + b.slice(0, 140).replace(/\s+/g, ' '));
-  return ok ? url : null;
-}
-async function testMatchora(ch, L) {
-  const r0 = await testGet('https://matchora.pro/api/v1/channels/search?q=' + encodeURIComponent(ch), { 'user-agent': UA_TEST });
-  const sb = await r0.text();
-  L.push('search: HTTP ' + r0.status + ' | len ' + sb.length);
-  let pick = null;
-  const re = /\{"name":"([^"]+)","cc":"([A-Z]{2})"[\s\S]{0,300}?"id":"(\d+)"/g; let m;
-  while ((m = re.exec(sb)) !== null) { if (m[2] === 'IT') { pick = { name: m[1], cc: m[2], id: m[3] }; break; } if (!pick) pick = { name: m[1], cc: m[2], id: m[3] }; }
-  if (!pick) { const f = sb.match(/\{"id":"(\d{3,})"/); if (f) pick = { name: '?', cc: '?', id: f[1] }; }
-  if (!pick) { L.push('nessun canale trovato per ' + ch + ' | head: ' + sb.slice(0, 160).replace(/\s+/g, ' ')); return; }
-  L.push('canale: ' + pick.name + ' [' + pick.cc + '] id=' + pick.id);
-  let url = await matchoraPlay(pick.id, null, L);
-  if (!url) {
-    const ev = await testGet('https://matchora.pro/api/v1/schedule?live=1', { 'user-agent': UA_TEST });
-    const eb = await ev.text();
-    const eid = (eb.match(/"id":"([\w-]+)"/) || [])[1];
-    L.push('schedule live: HTTP ' + ev.status + ' | evento: ' + (eid || 'nessuno'));
-    if (eid) url = await matchoraPlay(pick.id, eid, L);
-  }
-  if (url) await probePl(url, 'https://matchora.st/', L, 'playlist');
-}
-async function matchoraPlay(chId, fx, L) {
-  const r = await testGet('https://matchora.pro/api/play/' + chId + (fx ? '?fx=' + fx : ''), { 'user-agent': UA_TEST });
-  const b = await r.text();
-  L.push('play(' + chId + (fx ? ', fx=' + fx : '') + '): HTTP ' + r.status + ' | ' + b.slice(0, 200).replace(/\s+/g, ' '));
-  if (r.status >= 400) return null;
-  let j = null; try { j = JSON.parse(b); } catch (e) { return null; }
-  return (j && j.ready && j.url) ? j.url : null;
-}
-async function testMediahosting(ch, L) {
-  let id = MH_ID_BY_NAME[ch];
-  if (!id && /^\d+$/.test(ch)) id = parseInt(ch, 10);
-  if (!id) { L.push('canale non in mappa: ' + ch + ' | mappa: ' + Object.keys(MH_ID_BY_NAME).join(', ')); return; }
-  const hosts = ['cc3', 'cc1'];
-  for (let i = 0; i < hosts.length; i++) {
-    const hid = hosts[i] === 'cc1' ? (id - 96) : id;
-    const base = MH_HOSTS[hosts[i]];
-    const ok = await probePl(base + '/stream/' + hid + '/index.m3u8?token=' + MH_TOKEN, base + '/', L, hosts[i] + ':' + hid);
-    if (ok) return;
-  }
-}
-async function testFreeshot(code, L) {
-  const go = 'https://popcdn.day/go.php?stream=' + encodeURIComponent(code);
-  const r0 = await testGet(go, { 'user-agent': UA_TEST, 'referer': 'https://thisnot.business/' });
-  const b0 = await r0.text();
-  L.push('go.php (' + code + '): HTTP ' + r0.status + ' | len ' + b0.length);
-  const m = b0.match(/frameborder="0"\s+src="([^"]+)"/i) || b0.match(/<iframe[^>]+src="([^"]+)"/i);
-  if (!m) { L.push('iframe non trovato | head: ' + b0.slice(0, 200).replace(/\s+/g, ' ')); return; }
-  L.push('iframe: ' + m[1].slice(0, 120));
-  await probePl(m[1].replace('embed.html', 'index.fmp4.m3u8'), 'https://thisnot.business/', L, 'playlist');
-}
-async function testTimstreams(ch, L) {
-  const r0 = await testGet('https://tim-streams.com/api/channels', { 'user-agent': UA_TEST }, 15000);
-  const b0 = await r0.text();
-  L.push('catalogo: HTTP ' + r0.status + ' | len ' + b0.length);
-  const q = ch.replace(/[-_]+/g, ' ').trim();
-  const parts = b0.split('},{');
-  let embed = null, nome = '';
-  for (let i = 0; i < parts.length; i++) {
-    const nm = (parts[i].match(/"name":"([^"]+)"/) || [])[1];
-    if (!nm) continue;
-    const nml = nm.toLowerCase();
-    if (nml.indexOf(q) >= 0 || q.indexOf(nml) >= 0 || nml.replace(/\s+/g, '-').indexOf(ch) >= 0) {
-      const us = parts[i].match(/"url":"(https?:\/\/[^"]+)"/g);
-      if (us && us.length) { embed = us[us.length - 1].slice(9, -1); nome = nm; break; }
-    }
-  }
-  if (!embed) { L.push('canale non trovato nel catalogo (API troncata?): cerca ' + ch); return; }
-  L.push('canale: ' + nome + ' | embed: ' + embed.slice(0, 100));
-  const org = embed.split('/').slice(0, 3).join('/');
-  const r1 = await testGet(embed, { 'user-agent': UA_TEST, 'referer': 'https://tim-streams.com/' });
-  const b1 = await r1.text();
-  L.push('embed: HTTP ' + r1.status + ' | len ' + b1.length);
-  let m3u8 = null;
-  const xm = b1.match(/var\s+\w+\s*=\s*\[([\d,]+)\]\s*,\s*\w+\s*=\s*(\d+)\s*,\s*\w+\s*=\s*(\d+)/);
-  if (xm) {
-    let dec = '';
-    const arr = xm[1].split(','), xo = parseInt(xm[2], 10), su = parseInt(xm[3], 10);
-    for (let i = 0; i < arr.length; i++) dec += String.fromCharCode(((parseInt(arr[i], 10) ^ xo) - su) % 256);
-    const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-    if (um) { m3u8 = um[0]; L.push('XOR: decodificato'); }
-    else L.push('XOR: decodificato ma nessun m3u8 | head: ' + dec.slice(0, 120).replace(/\s+/g, ' '));
-  }
-  if (!m3u8) {
-    const tu = (b1.match(/name="tu"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tu"/i) || [])[1];
-    const tk = (b1.match(/name="tk"\s+content="([^"]+)"/i) || b1.match(/content="([^"]+)"\s+name="tk"/i) || [])[1];
-    const tok = tu || (tk ? 'https://tims-001.servehttp.com/p/' + tk : null);
-    if (tok) {
-      L.push('ticket: ' + tok.slice(0, 90));
-      const r2 = await testGet(tok, { 'user-agent': UA_TEST, 'referer': embed, 'origin': org });
-      const buf = new Uint8Array(await r2.arrayBuffer());
-      L.push('ticket: HTTP ' + r2.status + ' | bytes ' + buf.length);
-      if (buf.length > 8) {
-        const tk2 = tok.slice(tok.lastIndexOf('/') + 1);
-        const s0 = buf[0]; let dec = '';
-        for (let i = 1; i < buf.length; i++) dec += String.fromCharCode(buf[i] ^ tk2.charCodeAt((i - 1) % tk2.length) ^ ((s0 + i - 1) & 255));
-        const um = dec.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
-        if (um) m3u8 = um[0];
-      }
-    } else L.push('ne XOR ne meta tu/tk | head: ' + b1.slice(0, 200).replace(/\s+/g, ' '));
-  }
-  if (m3u8) await probePl(m3u8, org + '/', L, 'playlist');
-  else L.push('m3u8 non estratto');
-}
-async function testFamelack(ch, L) {
-  const url = FAMELACK_URLS[ch];
-  if (!url) { L.push('canali disponibili: ' + Object.keys(FAMELACK_URLS).join(', ')); return; }
-  await probePl(url, null, L, 'playlist ' + ch);
 }
