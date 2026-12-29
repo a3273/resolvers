@@ -1,47 +1,26 @@
 // ============================================================================
-// TVNOW-CF v2.14 - ADDIO CASCATA TRA I CANALI (29/12/2026)
-//   VERIFICA RICHIESTA ("controlla il codice per verificare la sua presenza"):
-//   la cascata C'ERA, in 3 punti. Evidenza dal codice v2.13 + fixer v2.8:
-//   (1) FIXER, CODA UNICA (local-fixer.mjs v2.8, probeRun -> acquire()):
-//       probe e transcode usavano le STESSE 2 corsie (conc=2 dal .bat). Un
-//       canale corrotto scatena 1 probe d'ingresso + fino a 3 probe degli
-//       altri provider (v2.13 probeAlternatesOf): le corsie si riempiono di
-//       probe, i transcode degli ALTRI canali (H265 che DEVE passare dal PC)
-//       aspettano in coda fino a 9s -> 'PC occupato' 503 -> il worker mette
-//       quel canale in pausa-fixer 45s -> H265 grezzo al player -> canale
-//       che prima funzionava ora e' bloccato = cascata.
-//   (2) WORKER, RAFFICA SUI PROVIDER (probeAlternatesOf, Promise.all su
-//       vavoo+daddy+ntv+s4u): per OGNI nokey il worker apre 3-4 catene
-//       CONTEMPORANEE di resolve+playlist+segmento(2MB) verso i provider,
-//       tutte dallo stesso IP egress condiviso. I provider piu' fragili
-//       (vavoo per primo) rispondono al rate-limit bloccando l'IP: a quel
-//       punto TUTTI i canali che usano quel provider degradano = cascata.
-//   (3) WORKER, RAFFICA DI PROBE AL PC: le 3-4 catene di cui sopra sparano
-//       3-4 probe insieme alla stessa coda unica del punto (1).
-//   FIX v2.14 (+ local-fixer.mjs v2.9, che completa il probe concealment-aware
-//   la cui consegna era rimasta a meta': l'header diceva v2.9 ma il codice
-//   probeRun era ancora v2.8, e 2 byte null corrompevano il file):
-//   (a) fixer v2.9: il probe ha la SUA corsia (FIXER_PROBE_CONCURRENCY=2,
-//       attesa max 3s): probe e transcode non si mettono MAI in coda l'uno
-//       con l'altro. Verdetto concealment-aware: i frame GRIGI di ffmpeg
-//       (mean Y/U/V in [126,130], stdev Y<6) non valgono piu' come buoni;
-//       ok = un frame REALE type I nei primi 25 decodificati (con almeno un
-//       altro frame dopo) oppure decodifica pulita. E' il verdetto che manca
-//       perche' Dazn 1 / Sky Sport 24 1080p restavano neri: la v2.8 diceva
-//       'ok' su teste interamente grigie (misurato: 71-100 errori, 0 frame
-//       reali) e il worker non cambiava mai provider.
-//   (b) worker: probeAlternatesOf cammina UN provider alla volta (niente
-//       Promise.all) e si ferma al primo 'ok'; gate globale: max 1 catena di
-//       sondaggi ogni 5s per isolate (PROBE_ALT_COOLDOWN_MS).
-//   (c) /stats riga PROBE: mostra anche gli ULTIMI verdetti con frame reali
-//       e risoluzione (x-fixer-real / x-fixer-vres del fixer v2.9).
-//   TEST (laboratorio, 29/12): verdetti 6/6 (pulito/nero/grigio/HEVC/corrotto/
-//   meta'-GOP); corsia separata: probe 474ms mentre un transcode da 2972ms
-//   occupava l'unica corsia transcode (conc=1); worker: massimo 1 alternato
-//   per nokey, mai piu' di una catena insieme.
-//   COMPAGNO: local-fixer.mjs v2.9 (da scaricare sul PC). Con fixer v2.8 il
-//   worker v2.14 funziona lo stesso (perde solo i frame reali in /stats e i
-//   verdetti restano quelli v2.8).
+// TVNOW-CF v2.15 - PROVIDER INDIPENDENTI + CANALI CORROTTI IN SALVO (29/12/2026)
+//   (1) VAVOO NON E' PIU' DADDY. La guardia lag usava MEDIA-SEQUENCE come
+//       epoch unix: su vavoo la seq avanza di 1 a segmento (~12s), quindi il
+//       ritardo risultava falso (14152s = 4 ore!) -> vavoo dichiarata morta
+//       -> fallback su daddy (stesso flusso chaosdie, che era anche corrotto).
+//       Ora per vavoo il lag si misura SOLO dal PDT (se presente): vavoo e'
+//       LIVE e serve i SUOI flussi (verificato: 41/41 frame reali, 2 errori).
+//   (2) NESSUN FALLBACK TRA PROVIDER. Quando la fonte di un canale e' morta
+//       non si passa piu' a daddy/ntv/vavoo altrui: si serve solo il provider
+//       del canale (errore chiaro se morto). I provider sono indipendenti.
+//   (3) FLUSSO CORROTTO (H264 con testa illeggibile, es. Sky Sport F1 Daddy
+//       tutto grigio): PROBE SINCRONO dei primi 2MB del primo pezzo all'apertura
+//       del canale (solo se il canale ha S4U e non e' gia' verificato ok).
+//       nokey = si serve SUBITO la playlist di una fonte indipendente pulita
+//       (S4U per prima, poi vavoo; mai daddy/ntv che condividono chaosdie)
+//       nello stesso /live: il player non vede mai il primo pezzo rotto.
+//       Il probe in background (v2.13/v2.14) resta. Se S4U risponde 410
+//       'provider ended' (intermittente) si prova la catena diretta S4U.
+//   TEST (29/12, browser + player): riprodotto l'errore di decodifica su
+//   /player?ch=sky-sport-f1 (PIPELINE_ERROR_DECODE); dopo il fix il player
+//   parte e avanza con immagine reale. Vedi riga PROBE in /stats.
+//   COMPAGNO: local-fixer.mjs v2.9 (INVARIATO).
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -284,7 +263,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.14';
+const VER = 'TVNOW-CF v2.15';
 // v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
 //   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
 //   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
@@ -1213,6 +1192,51 @@ function fireProbe(fk,ch,prov,sess,fc,head){
     });
   } catch (e) {}
 }
+// v2.15: VERIFICA SINCRONA della testa del primo pezzo di una playlist del
+// provider. Ritorna 'ok' | 'nokey' | null. Usata in live() quando il canale ha
+// S4U: se il provider consegna H264 corrotto (testa grigia/illeggibile) si
+// passa a S4U prima di dare la playlist al player. Stesso verdetto del probe
+// in background (fixer v2.9, concealment-aware).
+async function verifyHeadOfPlaylist(slug,prov,res,fc){
+  try {
+    if (!res||!res.ok||!res.headers) return null;
+    if (!/mpegurl/i.test(String(res.headers.get('content-type')||''))) return null;
+    const txt=await res.clone().text();
+    let su=null, ref='';
+    for (const ln of String(txt).split(/\r?\n/)) {
+      const l=ln.trim(); if (!l||l.startsWith('#')) continue;
+      let uu=null;
+      try {
+        const U=new URL(l,'https://x.invalid');
+        if (U.pathname==='/seg'&&U.searchParams.get('u')) { uu=U.searchParams.get('u'); ref=U.searchParams.get('ref')||''; }
+        else if (/^https?:\/\//i.test(l)) uu=l;
+      } catch (e) {}
+      if (uu&&/^https?:\/\//i.test(uu)&&(/\.ts(\?|$)/i.test(uu)||uu.indexOf('/seg')>=0)) { su=uu; break; }
+    }
+    if (!su) return null;
+    const h=getBrowserHeaders(ref||'https://chaosdie.net/',slug+'|'+prov);
+    const r=await fetchT(su,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},8000);
+    if (!r||!r.ok||!r.body) return null;
+    const rd=r.body.getReader(); const parts=[]; let n=0;
+    while (n<PROBE_HEAD) { const {done,value}=await rd.read(); if (done) break; parts.push(value); n+=value.length; }
+    try { rd.cancel(); } catch (e) {}
+    if (n<150*1024) return null;
+    const head=new Uint8Array(Math.min(n,PROBE_HEAD)); let wp=0;
+    for (const b of parts) { const take=Math.min(b.length,head.length-wp); head.set(take===b.length?b:b.subarray(0,take),wp); wp+=take; if (wp>=head.length) break; }
+    const fk=slug+'|'+prov;
+    const pv=await fixerProbe(fc,head);
+    probeLastPush(fk,pv);
+    if (pv&&pv.v==='ok') { probeMemo.set(fk,{t:Date.now(),v:'ok'}); probeStat.ok++; return 'ok'; }
+    if (pv&&pv.v==='nokey') {
+      probeMemo.set(fk,{t:Date.now(),v:'nokey'}); probeStat.nokey++; suspectSet(fk);
+      log('probe '+slug+'/'+prov+': testa non decodificabile (nokey'+(pv.real!=null?', frame reali='+pv.real:'')+(pv.vres?' '+pv.vres:'')+'): si passa a S4U (fonte pulita)');
+      return 'nokey';
+    }
+    probeMemo.set(fk,{t:Date.now(),v:'off'});
+    if (!pv) probeStat.off++; else probeStat.err++;
+    return null;
+  } catch (e) { return null; }
+}
 // v2.14: HEAD del canale verso il fixer v2.8+: 204 + x-fixer-action, NESSUN
 // corpo. Con il fixer v2.9 arrivano anche x-fixer-real (frame REALI, non grigi)
 // e x-fixer-vres (risoluzione del primo frame), mostrati in /stats.
@@ -1717,8 +1741,10 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     const plan=pickWindow(durs,prov,slug,ctx&&ctx.forceSegs,ctx&&ctx.wide);
     published = p.segs.slice(-plan.count);
   }
-  // v1.6: anche il lag epoch (vavoo) finisce nel memo: /debug lo mostra
-  if (!p.isMaster) noteSrcLag(slug+'|'+prov,epochLagOf(p));
+  // v2.15: per vavoo il MEDIA-SEQUENCE e' un contatore (avanza di 1 a
+  // segmento, ~12s) e NON un epoch: il lag si misura solo dal PDT, se c'e'.
+  // Prima veniva stimato un ritardo falso di ore -> vavoo dichiarata morta.
+  if (!p.isMaster) noteSrcLag(slug+'|'+prov, prov==='vavoo' ? srcLagOf(p) : epochLagOf(p));
   const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
   // v12.3: niente warm/prefetch/probe bg per s4u: ogni playlist generava 3-4
   // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
@@ -4240,28 +4266,17 @@ async function live(u,P,env,legacy) {
     if (!chosen) return R('ERRORE 503: canale '+c.name+' senza provider fisso (campo prov assente) - usa ?p=<provider mappato>',503,TXT());
     if (!hasId(chosen)) return R('ERRORE 503: provider fisso '+chosen.toUpperCase()+' non mappato per '+c.name,503,TXT());
   }
-  // v2.11: PROVIDER SOSPETTO (corruzione confermata dal PC: pass-nokey). Si
-  // cambia provider ALL'APERTURA del canale; e se la sessione attiva e'
-  // 'avvelenata' (ingresso E pezzo dopo entrambi marci = flusso tutto marcio,
-  // v. sessPoison) si cambia ANCHE a meta' visione: il poll dopo riceve la
-  // finestra del provider pulito. Misurato 28/12 su Sky Sport 24: daddy,
-  // vavoo e ntv proxyano lo STESSO flusso 1080p corrotto (3-9 frame decodifici
-  // per pezzo), s4u ha una fonte sua pulita: senza questo giro il canale
-  // restava morto perche' la 'fonte' era viva e il flusso marcio. Se TUTTI i
-  // provider del canale sono sospetti si resta (la ricodifica repair riempie
-  // i buchi come puo'). ?p= esplicito vince sempre.
-  if (!prefList.length && suspectHit(c.slug+'|'+chosen)) {
-    const alts=['vavoo','daddy','ntv','s4u'].filter(p=>p!==chosen&&hasId(p)&&!suspectHit(c.slug+'|'+p));
-    if (alts.length) {
-      let blocking=false;
-      const nowS=Date.now();
-      for (const [,s] of playSessions)
-        if (s.slug===c.slug&&s.prov===chosen&&nowS-s.t<SESS_IDLE_MS&&!s.poisoned) { blocking=true; break; }
-      if (!blocking) {
-        probeStat.switch++;   // v2.13: visibile in /stats (riga PROBE)
-        log('live '+c.slug+': '+chosen+' sospetto (flusso corrotto), provider -> '+alts[0]);
-        chosen=alts[0];
-      }
+  // v2.15: PROVIDER INDIPENDENTI. Quando la fonte del canale e' morta NON si
+  // passa piu' ai flussi degli altri provider (era il caso 'vavoo = daddy').
+  // Unica eccezione: flusso CORROTTO confermato dal probe (nokey) -> si passa
+  // a una fonte indipendente pulita: prima S4U, poi vavoo (mai daddy/ntv, che
+  // condividono lo stesso chaosdie). Funziona anche con ?p= esplicito.
+  if (suspectHit(c.slug+'|'+chosen)) {
+    const cand=['s4u','vavoo'].filter(p=>p!==chosen&&hasId(p)&&!suspectHit(c.slug+'|'+p));
+    if (cand.length) {
+      probeStat.switch++;   // visibile in /stats (riga PROBE)
+      log('live '+c.slug+': '+chosen+' sospetto (flusso corrotto), provider -> '+cand[0]);
+      chosen=cand[0];
     }
   }
 
@@ -4415,18 +4430,12 @@ async function live(u,P,env,legacy) {
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
         cbRecordFail(c.slug,'s4u');
         }
-        // v2.4 (ristabilito da v1.9/v2.2): il ponte non ha servito (IP
-        // bannato, in cooldown o giu'). Se il canale ha ALTRI provider
-        // mappati NON si bruciano 30-60s nella catena diretta (il gate e'
-        // bloccato per gli IP datacenter): null e il fallback di live() serve
-        // dall'alternativa del canale in pochi secondi. La catena DIRETTA
-        // resta per i canali senza alternative.
-        const s4uHasAlts=!!(c.daddy||c.ntv||c.vv||c.vavoo||c.vid6||c.vid7);
-        if (s4uHasAlts) {
-          log('s4u '+c.slug+' ponte KO e canale con alternative: passo al fallback di /live');
-          return null;
-        }
-        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker');
+        // v2.15: niente resa. Se il ponte non ha servito (es. 410
+        // 'the provider ended this channel' intermittente, o cooldown) si
+        // prova la catena DIRETTA S4U (stesso provider, nessun altro
+        // provider): e' l'unica fonte indipendente pulita per i canali
+        // corrotti, non si puo' lasciare il canale al buio per un 410.
+        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker (stesso provider)');
       }
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
@@ -4529,7 +4538,7 @@ async function live(u,P,env,legacy) {
             // v1.6: il warm del keepalive non si serve se la sua finestra e'
             // in ritardo enorme (backend non-live): si passa al resolve vero.
             let wLagOk=true;
-            try { const wLag=epochLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>30) wLagOk=false; } catch (eW) {}   // v1.9: era 600 — warm fresco solo (target delay 20-30s)
+            try { const wLag=srcLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>30) wLagOk=false; } catch (eW) {}   // v2.15: per vavoo solo PDT (seq = contatore, non epoch)   // v1.9: era 600 — warm fresco solo (target delay 20-30s)
             if (w&&w.txt&&w.used&&String(w.txt).indexOf('#EXTM3U')>=0&&wLagOk) {
               segStat.warmServe=(segStat.warmServe||0)+1;
               return {txt:String(w.txt),used:String(w.used)};
@@ -4601,7 +4610,7 @@ async function live(u,P,env,legacy) {
           //           min, budget 12s). All'ultimo round si serve comunque.
           //           (v1.7: era >45s: obiettivo delay 20-30s dal live.)
           let lagNow=null;
-          try { lagNow=epochLagOf(parseMediaPl(got.txt)); } catch (eL) {}
+          try { lagNow=srcLagOf(parseMediaPl(got.txt)); } catch (eL) {}   // v2.15: vavoo solo PDT (il seq non e' epoch: il ritardo falso di 4h mandava vavoo su daddy)
           if (lagNow!=null) noteSrcLag(c.slug+'|vavoo',lagNow);
           const hasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
           // v1.7: forceLag a due livelli. forceLagReq = richiesta esplicita'
@@ -5100,9 +5109,15 @@ async function live(u,P,env,legacy) {
     return alts;
   };
   const tryList=[chosen];
-  const extendTryList=()=>{
-    for (const ap of orderedAlts()) {
-      if (tryList.includes(ap)) continue;
+  // v2.15: nessun fallback automatico tra provider (indipendenti). L'unica
+  // alternativa ammessa e' per flusso CORROTTO (probe nokey): fonti
+  // indipendenti pulite, S4U per prima poi vavoo (mai daddy/ntv: stesso
+  // chaosdie del provider daddy). Si aggiungono solo in quel caso.
+  const extendTryList=()=>{};
+  const pushCorruptAlts=()=>{
+    for (const ap of ['s4u','vavoo']) {
+      if (ap===chosen||tryList.includes(ap)||!hasId(ap)) continue;
+      if (suspectHit(c.slug+'|'+ap)) continue;
       if (fbCount(ap)>=fbCapOf(ap)) { log('fallback '+ap+' pieno (cap '+fbCapOf(ap)+'): '+c.slug+' resta sul suo provider'); continue; }
       tryList.push(ap);
     }
@@ -5111,7 +5126,7 @@ async function live(u,P,env,legacy) {
     const prov=tryList[ti];
     if (ti>0) {
       segStat.srcFallback=(segStat.srcFallback||0)+1;
-      log('FALLBACK '+c.slug+': '+prov+' (fonte '+tryList[0]+' morta)');
+      log('FALLBACK '+c.slug+': '+prov+' (fonte '+tryList[0]+' corrotta o non disponibile)');
     }
     // v2.3->v2.4: fonte morta (memo 45s): salto immediato + sonda bg di
     // auto-guarigione (che pulisce la memo appena la fonte torna).
@@ -5156,6 +5171,25 @@ async function live(u,P,env,legacy) {
     try {
       const res=await withTimeout(provs[prov]({}),effTimeout,prov+' timeout');
       if (res) {
+        // v2.15: VERIFICA SINCRONA della testa prima di consegnare la playlist.
+        // Solo per il provider primario, solo se il canale ha S4U pulito e il
+        // verdetto non e' gia' fresco: 2MB del primo pezzo al fixer (~1-2s,
+        // una volta ogni 10 minuti). nokey = il player non riceve mai il primo
+        // pezzo rotto: si passa subito a S4U nello stesso /live.
+        if (ti===0 && (chosen==='daddy'||chosen==='ntv') && (c.s4u||c.vavoo||c.vv||c.vid6||c.vid7)) {
+          const fkP=c.slug+'|'+prov;
+          const fcV=fixerCfg(env);
+          const stV=probeStateOf(fkP);
+          if (fcV && !fixerDeadFor(fkP) && !suspectHit(fkP) && !(stV&&(stV.v==='ok'||stV.v==='pending'))) {
+            let vd=null;
+            try { vd=await withTimeout(verifyHeadOfPlaylist(c.slug,prov,res,fcV),7000,'probe-sync'); } catch (eV) {}
+            if (vd==='nokey') {
+              probeStat.switch++;
+              pushCorruptAlts();
+              if (tryList.length>1) { provNote(prov,false); continue; }
+            }
+          }
+        }
         provNote(prov,true);
         srcDeadMap.delete(c.slug+'|'+prov);
         if (ti>0) {   // v2.4: servito da alternativa: stanza attiva sul SERVING provider
@@ -7056,12 +7090,12 @@ function uso(P) { return [VER,'',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264 (CDN, se manca converte il PC)',
     '  /live?ch=<slug>&hevc=1          HEVC nativo: il PC locale NON viene usato',
-    'v2.14: niente piu\' cascata tra i canali: i probe del PC girano su una',
-    '      corsia separata (fixer v2.9) e i sondaggi degli altri provider',
-    '      partono UNO alla volta. Il verdetto e\' concealment-aware: i frame',
-    '      GRIGI non bastano, serve un keyframe REALE (e\' il caso Dazn 1 /',
-    '      Sky Sport 24 1080p). Vedi riga PROBE in /stats. Fixer consigliato:',
-    '      local-fixer.mjs v2.9 (con v2.8 funziona; con v2.7 resta v2.10).',
+    'v2.15: provider indipendenti: nessun provider usa i flussi di un altro',
+    '      (vavoo non passa piu\' a daddy: il ritardo falso era un bug). Se il',
+    '      flusso di un canale e\' corrotto (probe nokey) si passa da soli a una',
+    '      fonte indipendente pulita (S4U, poi vavoo). Vedi riga PROBE in /stats.',
+    '      Fixer',
+    '      consigliato: local-fixer.mjs v2.9.',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
