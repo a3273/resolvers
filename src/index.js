@@ -1,19 +1,21 @@
 // ============================================================================
-// TVNOW-CF v2.20 - DADDY: SOLO PLAYER 2 ORIGINALE (dlstreams.pk), NIENTE HDM1 (29/12/2026)
-//   Via wideiptv/HDM1 (v2.19) RIMOSSA: l'utente vuole i flussi originali del
-//   player 2 di dlstreams.pk (dlstreams cast -> embed chaosdie -> _econfig ->
-//   m3u8 su *.7odxv0l067ka.net:8443), non il feed hdm1.
-//   I segmenti rotti di Tennis (1080p50 High 4.2, 330 errori ffmpeg, verde)
-//   erano un guasto dell'encoder alla FONTE: stesso stream id, stessi byte
-//   su tutti gli edge (e8975o/8z09jo/c2807p), token e Referer non c'entrano.
-//   Non e' riparabile lato Worker (i dati immagine non ci sono) e non si
-//   cambia provider. Verificato il 29/12 ore 14:52: la stessa fonte player 2
-//   serve di nuovo H264 valido (Tennis 1280x720 50fps High 4.1, F1 1024x576
-//   Main 3.1, DAZN1 960x540, SS24 1280x720: 0 errori di decodifica, immagine
-//   vera, anche attraverso il ponte in produzione).
-//   DADDY resta: ponte a IP fisso (player 2) -> catena diretta player 2.
-//   Nessun cambio automatico di provider.
-// ============================================================================
+// TVNOW-CF v2.21 - DADDY PLAYER 2: NIENTE BLOCCO DOPO 3-4 MINUTI + DELAY PIU' BASSO (29/12/2026)
+//   (1) BLOCCO DOPO 3-4 MINUTI. Analizzati i segmenti di tutti i canali Daddy
+//       per 5 minuti (browser + monitor): due cause viste dal vivo.
+//       (a) L'edge CDN ferma la playlist anche 30-40s: il player finisce la
+//           finestra e resta fermo. FIX: se la finestra del ponte resta uguale
+//           ~10s si chiede la STESSA playlist al player 2 su un ALTRO edge
+//           (_econfig nuovo, stessa fonte dlstreams.pk, nessun cambio provider)
+//           e si tiene quell'edge per 25s. Rilevamento finestra ferma del
+//           ponte 30s -> 10-12s.
+//       (b) L'edge CDN risponde 401/403/404 ai segmenti per brevi finestre.
+//           FIX: il /seg Daddy riprova lo stesso pezzo dopo 350ms (3 tentativi
+//           invece di 2; all'ultimo prova un altro edge dello stesso flusso).
+//   (2) DELAY PIU' BASSO. Player: sync 12s -> 8s (2 segmenti, fondo 8, cap 20;
+//       era fondo 12, cap 25), maxLat sync+10 (era sync+15). EXT-X-START
+//       -6/-9s (era -8/-12), sia per il ponte sia per la catena diretta.
+//   DADDY resta SOLO player 2 originale: dlstreams cast -> embed chaosdie ->
+//   _econfig -> m3u8 *.7odxv0l067ka.net:8443. Nessun cambio di provider.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -255,7 +257,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.20';
+const VER = 'TVNOW-CF v2.21';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -289,6 +291,43 @@ function daddyChainDead() { return Date.now() < daddyChainDeadUntil; }
 const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (con e senza porta)
 function daddyNoteCastHost(u) {
   try { const x=new URL(u); daddyCastHosts.add(x.host.toLowerCase()); daddyCastHosts.add(x.hostname.toLowerCase()); } catch (e) {}
+}
+// v2.21: FINESTRA DEL PONTE FERMA (edge CDN che smette di avanzare). Se il
+// ponte restituisce la STESSA finestra per ~10s il player finisce i segmenti e
+// si blocca: si prende la stessa playlist dallo STESSO player 2 su un altro
+// edge (_econfig nuovo) e si tiene quell'edge per 25s.
+const daddyAltHold = new Map();     // id -> until (usare la catena diretta = altro edge)
+const daddyAltTryAt = new Map();    // id -> ultimo tentativo di edge alternativo
+const daddyBrWin = new Map();       // id -> {fp, since} finestra del ponte
+function daddyPlFp(txt) {
+  const segs = String(txt||'').split(/\r?\n/).filter(l=>l && l.charAt(0)!=='#');
+  const seq = (String(txt||'').match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/i)||[])[1]||'';
+  return seq+'|'+(segs.length?segs[segs.length-1]:'');
+}
+function daddyBridgeWindowFrozen(id, txt) {
+  try {
+    const fp = daddyPlFp(txt);
+    const tm = (String(txt).match(/#EXT-X-TARGETDURATION:\s*(\d+)/i)||[])[1];
+    const target = tm ? Math.max(1, parseInt(tm,10)||4) : 4;
+    const lim = Math.max(10, target*2) * 1000;
+    const now = Date.now();
+    const p = daddyBrWin.get(id);
+    if (!p || p.fp !== fp) { daddyBrWin.set(id, {fp, since: now}); return false; }
+    return (now - p.since) >= lim;
+  } catch (e) { return false; }
+}
+// Altro edge dello stesso flusso player 2: catena diretta daddy (nuovo
+// _econfig = edge diverso) + playlist; vale solo se la finestra e' DIVERSA
+// (piu' fresca) di quella ferma del ponte.
+async function daddyAltEdgePlaylist(id, slug, brTxt) {
+  try {
+    const cand = await withTimeout(Promise.resolve(daddyCastResolve(id, slug, {n:0})), 5500, 'daddy alt edge');
+    if (!cand || !cand.url) return null;
+    const txt = await withTimeout(fetchUpstreamPl('daddy|'+id+'|alt', cand.url, getBrowserHeaders(cand.ref, slug+'|daddy'), 6000), 6500, 'daddy alt pl');
+    if (!txt || txt.indexOf('#EXTM3U') < 0) return null;
+    if (daddyPlFp(txt) === daddyPlFp(brTxt)) return null;   // stessa finestra: non serve
+    return { url: cand.url, ref: cand.ref, origin: cand.origin, txt };
+  } catch (e) { return null; }
 }
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
@@ -2652,7 +2691,7 @@ function bridgeTrimPl(txt, keepN) {
     // sono gia' caldi (scaldati dal pump alla pubblicazione). v. rewriteMediaPl.
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=Math.round(Math.min(20,Math.max(6,target*2))*10)/10;
+    const off=Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10;   // v2.21: -6/-9s (era -8/-12)
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -4300,7 +4339,7 @@ async function live(u,P,env,legacy) {
       const fkey=chosen+'|'+c.slug;
       const prev=bridgeFp.get(fkey);
       if (prev&&prev.fp===fp) {
-        if (Date.now()-prev.since>Math.max(30,target*3)*1000) {
+        if (Date.now()-prev.since>((chosen==='daddy')?Math.max(10,target*2):Math.max(30,target*3))*1000) {
           segStat.bridgeLoop++;
           invalidatePlCacheForLoop(c.slug,chosen);
           const detects=(prev.detects||0)+1;
@@ -4779,7 +4818,9 @@ async function live(u,P,env,legacy) {
       // altrimenti). Provider KO -> 503 pulito, mai cambio provider.
       // v14.21: pool di ponti (virgola), SWR 8s, retry a freddo e cooldown.
       const daddBridges = daddyBridgePool(env);
-      if (daddBridges.length) {
+      const daddAlt = daddBridges.length>0 && Date.now()<(daddyAltHold.get(c.daddy)||0);
+      if (daddAlt) log('daddy '+c.slug+' uso l\'edge alternativo del player 2 ancora per '+Math.round(((daddyAltHold.get(c.daddy)||0)-Date.now())/1000)+'s');
+      if (daddBridges.length && !daddAlt) {
         const bridgeTok=(env&&env.BRIDGE_TOKEN)?('&k='+encodeURIComponent(env.BRIDGE_TOKEN)):'';
         const qs='p=daddy&ch='+encodeURIComponent(c.daddy)+bridgeTok;
         for (const base of daddBridges) {
@@ -4788,6 +4829,28 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
+            // v2.21: finestra del ponte FERMA da ~10s -> altro edge dello STESSO
+            // player 2 (dlstreams/_econfig): la playlist fresca si serve subito.
+            if (daddyBridgeWindowFrozen(c.daddy, txt) && Date.now()-(daddyAltTryAt.get(c.daddy)||0)>8000) {
+              daddyAltTryAt.set(c.daddy, Date.now());
+              const alt = await daddyAltEdgePlaylist(c.daddy, c.slug, txt);
+              if (alt) {
+                daddyCache.set(c.daddy, {url:alt.url, ref:alt.ref, origin:alt.origin, idx:1, ms:0, alt:null, exp:Date.now()+DADDY_WATCH_TTL, probeAt:Date.now()});
+                daddyAltHold.set(c.daddy, Date.now()+25000);
+                daddyBrWin.delete(c.daddy);
+                const ccA=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:alt.ref,origin:alt.origin});
+                const bodyA=rewriteAny(alt.txt,alt.url,Object.assign({},ccA,{stateKey:c.slug+'|daddy'}));
+                const linesA=bodyA.split('\n');
+                if (linesA[0]==='#EXTM3U')
+                  linesA.splice(1,0,'#EXTVLCOPT:http-referrer='+alt.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
+                const outA=linesA.join('\n');
+                plCacheSet(ckOf('daddy'),outA);
+                lastWin.set(winKey,{prov:'daddy',t:Date.now()});
+                cbClear(c.slug,'daddy');
+                log('daddy '+c.slug+' ponte fermo: edge '+dlhdOriginOf(alt.url)+' (player 2) piu\' fresco, servito');
+                return R(outA,200,HLS_NO_CACHE());
+              }
+            }
             return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264,SESS));
           } catch (e) {
             if (e&&e.ponteAlive) {
@@ -5448,7 +5511,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   // liveSyncDuration (2 segmenti, vedi player), EXT-X-START copre Safari e
   // gli altri player nativi. Delay totale = lag fonte + ~2 segmenti.
   {
-    const off=Math.round(Math.min(20,Math.max(8,(p.upTarget||4)*2))*10)/10;
+    const off=Math.round(Math.min(10,Math.max(6,(p.upTarget||4)*1.5))*10)/10;   // v2.21: -6/-9s (era -8/-12): delay piu' basso
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
@@ -5478,6 +5541,21 @@ async function refreshSegUrl(ch, prov, target, ref) {
   const oldBase = baseOf(target);
   const tail = target.slice(oldBase.length);
   try {
+    if (prov === 'daddy') {
+      // v2.21: nuovo _econfig (altro edge) per lo STESSO flusso: si tiene lo
+      // stesso nome file del segmento e si cambia solo la base (edge).
+      if (!c.daddy) return null;
+      const cand = await withTimeout(Promise.resolve(daddyCastResolve(c.daddy, c.slug, {n:0})), 5000, 'daddy refresh').catch(()=>null);
+      if (cand && cand.url) {
+        const nb = baseOf(cand.url);
+        if (nb && nb !== oldBase) {
+          daddyCache.set(c.daddy, {url:cand.url, ref:cand.ref, origin:cand.origin, idx:1, ms:cand.ms||0, alt:null, exp:Date.now()+DADDY_WATCH_TTL, probeAt:Date.now()});
+          log('refresh daddy ' + ch + ': altro edge ' + String(cand.url).split('/')[2]);
+          return nb + tail;
+        }
+      }
+      return null;
+    }
     if (prov === 's4u') {
       const m = target.match(/\/p\/([^/]+)\/([^/]+)\//);
       if (!m) return null;
@@ -5658,7 +5736,7 @@ async function seg(u,req,env) { countReq('seg');
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
-  const maxAttempts = prov==='s4u' ? 3 : 2;  // v13.7: s4u 3 tentativi
+  const maxAttempts = prov==='s4u' ? 3 : (prov==='daddy' ? 3 : 2);  // v13.7: s4u 3 tentativi; v2.21: daddy 3 (pausa breve + edge nuovo)
   while (attempts<maxAttempts) {
     attempts++;
     validatedBuf=null;
@@ -5710,6 +5788,24 @@ async function seg(u,req,env) { countReq('seg');
       recordSegFail(ch,prov);
       return R('upstream 403 (biglietto non valido) '+(tb||'').replace(/\s+/g,' ').slice(0,80),403,TXT());
     }
+    // v2.21: DADDY - il CDN risponde 401/403/404 per brevi finestre (rate-limit
+    // dell'edge): pausa breve e si riprova lo STESSO pezzo; all'ultimo
+    // tentativo si prova un ALTRO edge dello stesso flusso (player 2).
+    if (prov==='daddy' && ch && (r.status===401||r.status===404||r.status===410||r.status===403)) {
+      if (attempts<maxAttempts) {
+        if (attempts>=maxAttempts-1) {
+          try {
+            const nu=await refreshSegUrl(ch,prov,effTarget,ref);
+            if (nu&&nu!==effTarget) { log('seg '+(ch||'?')+'/daddy '+r.status+': altro edge, riprovo'); effTarget=nu; continue; }
+          } catch (e) {}
+        }
+        await new Promise(rs=>setTimeout(rs, 350));
+        continue;
+      }
+      try { invalidatePlCacheForLoop(ch,prov); } catch (e) {}
+      recordSegFail(ch,prov);
+      return R('upstream '+r.status,r.status,TXT());
+    }
     // v13.2: token/ticket scaduto -> prendo il nuovo e riprovo lo STESSO
     // segmento (una volta sola). 404/410 = percorso vecchio, 401 = token.
     if (attempts===1 && ch && prov && (r.status===401||r.status===404||r.status===410||
@@ -5733,15 +5829,17 @@ async function seg(u,req,env) { countReq('seg');
     }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
-    if (r.status===429 || r.status===503) {
+    if (r.status===429 || r.status===503 || (prov==='daddy' && (r.status===500||r.status===502||r.status===504))) {
       segStat.cdnBlip++;
       // v18.0: un blip del CDN (429/503) NON passa subito al player: un retry
-      // breve (400ms) recupera quasi sempre. s4u no: il suo 429 e' un vero
-      // blocco anti-burst, ritentarlo lo allunga.
+      // breve recupera quasi sempre. s4u no: il suo 429 e' un vero blocco
+      // anti-burst, ritentarlo lo allunga. v2.21: daddy 3 tentativi con pausa
+      // crescente (test produzione 29/12: blip 503 del CDN per ~40s, a sprazzi).
       if (prov!=='s4u' && attempts<maxAttempts) {
-        await new Promise(rs=>setTimeout(rs,400));
+        await new Promise(rs=>setTimeout(rs, 350*attempts));
         continue;
       }
+      try { if (prov==='daddy' && ch) invalidatePlCacheForLoop(ch,prov); } catch (e) {}
       return R('upstream '+r.status,r.status,TXT());
     }
     // v13.8: validazione su OGNI tentativo se il corpo e' gia' in memoria
@@ -6179,22 +6277,15 @@ async function player(u,P,env) {
   const a=chAdapt.get(adaptKey(c.slug,c.prov||'daddy'))||chAdapt.get(adaptKey(c.slug,'daddy'))||
           chAdapt.get(adaptKey(c.slug,'vavoo'))||chAdapt.get(adaptKey(c.slug,'ntv'))||
           chAdapt.get(adaptKey(c.slug,'s4u'));
-  const sd=(a&&a.segDur)?a.segDur:9;
-  // v2.2: DELAY STABILITO + ZERO BLOCCHI. Misurato sul campo (worker locale,
-  // 25/12): il CDN sunshine impiega 12-21s PER SEGMENTO (TTFB 12-17s): con
-  // sync 4-8s il player chiedeva pezzi appena pubblicati = freddi = il buffer
-  // non si riempieva MAI = stallo ogni 3-4 segmenti, e maxLat sync+12 = 20s
-  // faceva scattare il SALTO al bordo (pezzo freddissimo) ogni ~1-2 minuti.
-  // Ora: sync = 2 SEGMENTI con FONDO 12s (i provider a pezzi corti tipo daddy
-  // 3.8s hanno pause upstream di 8-15s: 2x3.8=7.7s di buffer non bastavano,
-  // misurato nel test 100s: 2 stalli da pausa finestra; a 12s la pausa media
-  // e' assorbita), CAP 25s: ogni pezzo che il player chiede era pubblicato
-  // 12-40s prima e il pump lo ha gia' scaldato -> /seg istantaneo, buffer
-  // sempre pieno. maxLat = sync+15 resta il tetto D'EMERGENZA. Delay totale =
-  // lag fonte + sync: ~20-30s sulle fonti fresche (daddy/ntv/s4u), ~25-45s
-  // sul vavoo dal CDN lento (in cambio: zero blocchi).
-  const sync=Math.max(12,Math.min(25,Math.round(sd*2)));   // v2.2: 2 segmenti, fondo 12, CAP 25 (era 1 pezzo cap 8)
-  const maxLat=sync+15;   // v2.2: sync+15 (era +12): piu' margine prima del salto d'emergenza
+  const sd=(a&&a.segDur)?a.segDur:4;
+  // v2.21: DELAY PIU' BASSO, misurato nel test browser 5 min (canali Daddy,
+  // segmenti da ~3.8s serviti in ~150ms dal worker): il player stava 12s
+  // dietro il live edge con buffer 5-12s. Ora sync = 2 segmenti con FONDO 8s,
+  // CAP 20s (era fondo 12, cap 25) e maxLat = sync+10 (era +15): ~4s in meno
+  // di ritardo, buffer 3-8s, il pump scalda i pezzi prima che il player li
+  // chieda. Se il player resta indietro oltre maxLat salta al bordo (1.5x).
+  const sync=Math.max(8,Math.min(20,Math.round(sd*2)));   // v2.21: 2 segmenti, fondo 8, CAP 20
+  const maxLat=sync+10;   // v2.21: sync+10 (era sync+15)
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
