@@ -1,18 +1,40 @@
 // ============================================================================
-// TVNOW-CF v2.22 - DADDY: SEGMENTI RICOSTRUITI A KEYFRAME (H264/TS) (29/12/2026)
-//   PROBLEMA VISTO (screenshot ExoPlayer, Sky Sport 24 Daddy): 'no frame'
-//   dopo 6s in buffer, a rotazione su alcuni canali. Test di TUTTI i canali
-//   Daddy (112 segmenti): il player 2 taglia i segmenti a orologio (es. 3.84s)
-//   e NON sui keyframe -> ~20% dei pezzi comincia a meta' GOP (senza
-//   SPS/PPS/IDR): il decoder hardware non produce il primo frame.
-//   FIX (nel worker, senza ricodifica): i segmenti veri del player 2 vengono
-//   rimontati in pezzi allineati agli IDR. Ogni pezzo comincia con PAT/PMT +
-//   SPS/PPS + IDR (decodificabile da solo, H264), EXT-X-START cade su un
-//   confine di segmento (keyframe) e la finestra resta ~4 pezzi da ~3.84s.
-//   Se i dati non sono normali si torna al percorso classico (nessun rischio).
-//   NTV: l'API ora rimanda a se stessa (2 passaggi) e in questo momento
-//   restituisce un segnaposto GIF (fonte NTV KO): il worker segue i rimandi
-//   e scarta i playlist non video con errore chiaro.
+// TVNOW-CF v2.15 - INGRESSO SULL'IDR + DELAY 20-30s (30/12/2026)
+//   DIAGNOSI (foto ExoPlayer 29/12: 'Sky Sport 24 Daddy' - H.264 1920x1080,
+//   'buffered but never started playing (6000ms buffered, needs 1000ms) after
+//   7008ms, no frame, audio=true'): DUE cause combinate sui canali daddy/ntv:
+//   (1) INGRESSO A META' GOP. daddy/ntv 1080p H264 hanno GOP non allineato ai
+//       segmenti (misura v2.7: metà dei pezzi SENZA keyframe, IDR fino a 3.8s
+//       dentro il pezzo). EXT-X-START a -2 segmenti (v2.2) butta il player
+//       nel mezzo di un GOP: il decoder hardware (c2.qti.avc ecc.) NON puo'
+//       decodificare P-frame senza riferimento, aspetta il prossimo IDR oltre
+//       il suo watchdog (~7s) = audio si, video mai. Non e' corruzione: e'
+//       solo il punto d'ingresso sbagliato.
+//   (2) FALSI NOKEY. La testa PROBE_HEAD=2MB di un pezzo a meta' GOP non
+//       contiene IDR -> ffmpeg non decodifica NESSUN frame e NON scrive
+//       errori -> verdetto 'nokey' -> canale 'sospetto' -> cambio provider
+//       all'infinito su fonti sane. I fixer v2.9/v2.10 confondevano 'nessun
+//       keyframe nella testa' con 'flusso corrotto'.
+//   FIX v2.15 (COMPAGNO: local-fixer.mjs v2.11):
+//   (1) ALLINEAMENTO ALL'IDR (worker-side, ZERO tunnel): al primo serve a
+//       freddo il worker prende il pezzo d'ingresso (quello su cui punta
+//       EXT-X-START), scandisce i NAL H264 (tsFirstIdrOffset) e sposta
+//       EXT-X-START ESATTAMENTE sull'IDR (PRECISE=YES). Primo frame in ~0.1s
+//       anche su Own TV/Televizo/EXO. Se il pezzo d'ingresso non ha IDR nella
+//       testa, l'ingresso slitta all'inizio del pezzo SUCCESSIVO (+0.2s).
+//       Il pezzo d'ingresso arriva dal warm (zero fetch extra se caldo), con
+//       fallback Range 5MB; tetto complessivo 2.5s, solo a freddo (mai sui
+//       tick pump/refresh), mai su s4u.
+//   (2) DELAY 20-30s: EXT-X-START base 1.2x target (6-12s, era 2x 8-20s) e
+//       player sync 1.5 segmenti (10-16s, era 2 segmenti 12-25s), maxLat
+//       sync+12. Il costo dell'allineamento IDR e' al max ~1 segmento, e
+//       solo quando serve davvero a non far morire il decoder.
+//   (3) PROBE: timeout fetch 9s->13s (il fixer v2.10 SIGKILLa a 7s e calcola
+//       comunque il verdetto: i 13s evitano di buttare verdetti buoni come
+//       'error' -> memo 'off' 10 minuti); x-fixer-idr del fixer v2.11 finisce
+//       in idrMemo e in /stats; il verdetto 'ok con GOP sballato' del fixer
+//       v2.11 smette di condannare fonti sane (i falsi nokey daddy/ntv).
+//   INVARIATO: firme, mappatura canali, contratto fixer 204, corsie probe.
 // ============================================================================
 let MODULE_CTX = null; let SUB_BUDGET = 45;  // v10.59: 45 sotto il limite reale CF di 50 (v2.3: DADDY_FETCHES globale RIMOSSO: budget per catena, v. fetchD)
 const subFree = n => SUB_BUDGET >= n;
@@ -254,10 +276,13 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.22';
-// DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
-//   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
-//   all'IP: il ponte a IP fisso e' la via stabile).
+const VER = 'TVNOW-CF v2.15';
+// v14.22: DADDY = SOLO PLAYER 2 (test 19/12/2026 su dlstreams.pk):
+//   P1/P3/P7 = dembed.st Turnstile (irriproducibile senza browser),
+//   P4 = livelive24 404, P5 = ksohls.ru dominio morto, P6 = wideiptv (hdm1,
+//   rimosso). Player 2: watch.php -> /cast/stream-<id>.php -> iframe embed
+//   (reportswop.net) -> window._econfig -> m3u8 su CDN *:8443 con token ?s=
+//   legato all'IP della sessione (il ponte a IP fisso e' la via stabile).
 const DADDY_WATCH_BASES = [
   'https://dlstreams.pk',
   'https://thedaddy.pk',
@@ -289,412 +314,6 @@ const daddyCastHosts = new Set();     // v14.16: host CDN del player 2 Daddy (co
 function daddyNoteCastHost(u) {
   try { const x=new URL(u); daddyCastHosts.add(x.host.toLowerCase()); daddyCastHosts.add(x.hostname.toLowerCase()); } catch (e) {}
 }
-// v2.21: FINESTRA DEL PONTE FERMA (edge CDN che smette di avanzare). Se il
-// ponte restituisce la STESSA finestra per ~10s il player finisce i segmenti e
-// si blocca: si prende la stessa playlist dallo STESSO player 2 su un altro
-// edge (_econfig nuovo) e si tiene quell'edge per 25s.
-const daddyAltHold = new Map();     // id -> until (usare la catena diretta = altro edge)
-const daddyAltTryAt = new Map();    // id -> ultimo tentativo di edge alternativo
-const daddyBrWin = new Map();       // id -> {fp, since} finestra del ponte
-function daddyPlFp(txt) {
-  const segs = String(txt||'').split(/\r?\n/).filter(l=>l && l.charAt(0)!=='#');
-  const seq = (String(txt||'').match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/i)||[])[1]||'';
-  return seq+'|'+(segs.length?segs[segs.length-1]:'');
-}
-function daddyBridgeWindowFrozen(id, txt) {
-  try {
-    const fp = daddyPlFp(txt);
-    const tm = (String(txt).match(/#EXT-X-TARGETDURATION:\s*(\d+)/i)||[])[1];
-    const target = tm ? Math.max(1, parseInt(tm,10)||4) : 4;
-    const lim = Math.max(10, target*2) * 1000;
-    const now = Date.now();
-    const p = daddyBrWin.get(id);
-    if (!p || p.fp !== fp) { daddyBrWin.set(id, {fp, since: now}); return false; }
-    return (now - p.since) >= lim;
-  } catch (e) { return false; }
-}
-// Altro edge dello stesso flusso player 2: catena diretta daddy (nuovo
-// _econfig = edge diverso) + playlist; vale solo se la finestra e' DIVERSA
-// (piu' fresca) di quella ferma del ponte.
-async function daddyAltEdgePlaylist(id, slug, brTxt) {
-  try {
-    const cand = await withTimeout(Promise.resolve(daddyCastResolve(id, slug, {n:0})), 5500, 'daddy alt edge');
-    if (!cand || !cand.url) return null;
-    const txt = await withTimeout(fetchUpstreamPl('daddy|'+id+'|alt', cand.url, getBrowserHeaders(cand.ref, slug+'|daddy'), 6000), 6500, 'daddy alt pl');
-    if (!txt || txt.indexOf('#EXTM3U') < 0) return null;
-    if (daddyPlFp(txt) === daddyPlFp(brTxt)) return null;   // stessa finestra: non serve
-    return { url: cand.url, ref: cand.ref, origin: cand.origin, txt };
-  } catch (e) { return null; }
-}
-// --- v2.22: DADDY, SEGMENTI RIMONTATI A KEYFRAME (H264/TS) ------------------
-// I pezzi del player 2 sono tagliati a orologio e non sugli IDR: ~1 pezzo su
-// 5 comincia a meta' GOP (senza SPS/PPS/IDR) e il decoder hardware del player
-// resta senza primo frame ('no frame'). Qui gli STESSI byte del player 2
-// vengono rimontati (nessuna ricodifica) in segmenti che cominciano sempre su
-// un IDR (PAT/PMT + SPS/PPS + IDR): il player riceve H264 valido da subito.
-const DADDY_SEG_KEEP = 4;            // ultimi N segmenti upstream analizzati
-const DADDY_RAW_TTL = 6 * 60 * 1000; // i pezzi CDN non cambiano: 6 minuti
-const DADDY_IDX_TTL = 6 * 60 * 1000;
-const DADDY_RAW_MAX_BYTES = 30 * 1024 * 1024;
-const daddyRawMem = new Map();       // url -> {buf,t}
-let daddyRawBytes = 0;
-const daddyIdxMem = new Map();       // url -> {gops,firstPts,pkts,len,t}
-const daddyRawFlight = new Map();
-const daddyIdxFlight = new Map();
-function b64uEnc(str) {
-  try {
-    const bytes = new TextEncoder().encode(String(str));
-    let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  } catch (e) { return ''; }
-}
-function b64uDec(str) {
-  try {
-    let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    const bin = atob(s); const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  } catch (e) { return ''; }
-}
-function daddyRawMemGet(url) {
-  const e = daddyRawMem.get(url);
-  if (!e) return null;
-  if (Date.now() - e.t > DADDY_RAW_TTL) { daddyRawMem.delete(url); daddyRawBytes -= e.buf.byteLength; return null; }
-  daddyRawMem.delete(url); daddyRawMem.set(url, e);
-  return e.buf;
-}
-function daddyRawMemSet(url, buf) {
-  try {
-    if (!buf || buf.byteLength < 188 * 4 || buf.byteLength > DADDY_RAW_MAX_BYTES) return;
-    const old = daddyRawMem.get(url);
-    if (old) { daddyRawBytes -= old.buf.byteLength; daddyRawMem.delete(url); }
-    daddyRawMem.set(url, { buf, t: Date.now() });
-    daddyRawBytes += buf.byteLength;
-    while (daddyRawBytes > DADDY_RAW_MAX_BYTES && daddyRawMem.size > 1) {
-      const k = daddyRawMem.keys().next().value, e = daddyRawMem.get(k);
-      daddyRawMem.delete(k); daddyRawBytes -= e.buf.byteLength;
-    }
-  } catch (e) {}
-}
-async function daddyRawGet(url, ref, ch) {
-  const m = daddyRawMemGet(url); if (m) return m;
-  if (daddyRawFlight.has(url)) return daddyRawFlight.get(url);
-  const p = (async () => {
-    let last = null;
-    for (let a = 0; a < 2; a++) {
-      if (a) await new Promise(r => setTimeout(r, 300));
-      try {
-        const uaKey = (ch ? ch + '|daddy' : 'daddy-x|daddy');
-        const r = await fetchT(url, { headers: getBrowserHeaders(ref || 'https://chaosdie.net/', uaKey), cf: { cacheTtl: 0, cacheEverything: false } }, 9000);
-        if (!r.ok) { last = new Error('HTTP ' + r.status); try { await r.arrayBuffer(); } catch (e) {} continue; }
-        const ab = await withTimeout(r.arrayBuffer(), 12000, 'daddy raw body');
-        if (!ab || ab.byteLength < 188 * 4 || new Uint8Array(ab)[0] !== 0x47) { last = new Error('non TS'); continue; }
-        daddyRawMemSet(url, ab);
-        return ab;
-      } catch (e) { last = e; }
-    }
-    throw last || new Error('raw fetch fail');
-  })().finally(() => daddyRawFlight.delete(url));
-  daddyRawFlight.set(url, p);
-  return p;
-}
-// Cerca SPS(7)+PPS(8)+IDR(5) nei NAL del PES video che comincia al pacchetto
-// k0. I NAL possono estendersi su piu' pacchetti TS (es. DAZN: AUD + 3 SEI +
-// SPS + PPS + IDR): si scandiscono fino a 12 pacchetti finche' non si trova
-// il primo slice VCL (IDR o non-IDR).
-function daddyPesNalFlags(buf, k0, pid) {
-  const n = Math.floor(buf.length / 188);
-  let hasSps = false, hasPps = false, hasIdr = false;
-  let z = 0, awaitNal = false;
-  for (let j = k0; j < n && j <= k0 + 12; j++) {
-    const o = j * 188; if (buf[o] !== 0x47) break;
-    const b1 = buf[o + 1], b3 = buf[o + 3];
-    if ((((b1 & 0x1f) << 8) | buf[o + 2]) !== pid) break;
-    if (j > k0 && (b1 & 0x40)) break;          // nuovo PES
-    const afc = (b3 >> 4) & 3; if (afc === 0 || afc === 2) continue;
-    let off = o + 4; if (afc === 3) off += 1 + buf[o + 4];
-    const end = o + 188;
-    for (let i = off; i < end; i++) {
-      const c = buf[i];
-      if (awaitNal) {
-        const t = c & 0x1f; awaitNal = false; z = 0;
-        if (t === 7) hasSps = true;
-        else if (t === 8) hasPps = true;
-        else if (t === 5) { hasIdr = true; if (hasSps && hasPps) return { sps: 1, pps: 1, idr: 1 }; }
-        else if (t === 1) return { sps: hasSps ? 1 : 0, pps: hasPps ? 1 : 0, idr: 0 };
-        continue;
-      }
-      if (z >= 2 && c === 1) { awaitNal = true; z = 0; continue; }
-      if (c === 0) { if (z < 2) z++; } else z = 0;
-    }
-  }
-  return { sps: hasSps ? 1 : 0, pps: hasPps ? 1 : 0, idr: hasIdr ? 1 : 0 };
-}
-// Scansiona il TS: registra ogni PES video (pacchetto, PTS, se porta
-// AUD/SEI/SPS/PPS/IDR). I PTS servono a misurare la durata VERA dei pezzi e a
-// trovare eventuali buchi/riavvii di timestamp (discontinuita').
-function daddyScanTs(buf) {
-  const n = Math.floor(buf.length / 188);
-  if (n < 20 || buf[0] !== 0x47) return null;
-  let vpid = 0, firstPts = null, maxPts = -1, minPts = 1e9, gopCount = 0;
-  const vpos = [], vpts = [], vflag = [];
-  for (let k = 0; k < n; k++) {
-    const o = k * 188;
-    if (buf[o] !== 0x47) return null;
-    const b1 = buf[o + 1], b3 = buf[o + 3];
-    if (!(b1 & 0x40)) continue;                     // solo inizio PES
-    const afc = (b3 >> 4) & 3; if (afc === 0 || afc === 2) continue;
-    let off = o + 4; if (afc === 3) off += 1 + buf[o + 4];
-    if (off + 18 >= o + 188) continue;
-    if (buf[off] === 0 && buf[off + 1] === 0 && buf[off + 2] === 1 && buf[off + 3] >= 0xe0 && buf[off + 3] <= 0xef) {
-      const pid = ((b1 & 0x1f) << 8) | buf[o + 2];
-      if (!vpid) vpid = pid; if (pid !== vpid) continue;
-      const p9 = buf[off + 9] || 0, p10 = buf[off + 10] || 0, p11 = buf[off + 11] || 0, p12 = buf[off + 12] || 0, p13 = buf[off + 13] || 0;
-      const sec = (((p9 & 0x0e) * 536870912) + (p10 * 4194304) + ((p11 & 0xfe) * 16384) + (p12 * 128) + ((p13 & 0xfe) >> 1)) / 90000;
-      if (firstPts === null) firstPts = sec;
-      if (sec > maxPts) maxPts = sec;
-      if (sec < minPts) minPts = sec;
-      const fl = daddyPesNalFlags(buf, k, vpid);
-      const isGop = (fl.idr && fl.sps && fl.pps) ? 1 : 0;
-      if (isGop) gopCount++;
-      vpos.push(k); vpts.push(sec); vflag.push(isGop);
-    }
-  }
-  if (!gopCount || !vpts.length) return null;
-  const span = (vpts.length > 1) ? (maxPts - minPts) : 0;
-  const step = (span > 0) ? Math.max(0.005, Math.min(0.2, span / (vpts.length - 1))) : 0.04;
-  return { vpos, vpts, vflag, firstPts, maxPts, minPts, step, gops: gopCount, pkts: n, len: buf.length };
-}
-// PAT+PMT (i primi due pacchetti TS del pezzo): servono in testa a un pezzo
-// che comincia a meta' segmento upstream (altrimenti il player non sa i PID).
-function daddyPsiPackets(buf) {
-  const n = Math.min(Math.floor(buf.length / 188), 60);
-  let pat = null, pmt = null, pmtPid = 0;
-  for (let k = 0; k < n; k++) {
-    const o = k * 188; if (buf[o] !== 0x47) continue;
-    const pid = ((buf[o + 1] & 0x1f) << 8) | buf[o + 2];
-    const afc = (buf[o + 3] >> 4) & 3; if (afc === 0 || afc === 2) continue;
-    let off = o + 4; if (afc === 3) off += 1 + buf[o + 4];
-    if (pid === 0 && !pat) {
-      pat = buf.slice(o, o + 188);
-      try {
-        const ptr = buf[off]; const s = off + 1 + ptr;
-        const slen = ((buf[s + 1] & 0x0f) << 8) | buf[s + 2]; const end = s + 3 + slen - 4;
-        for (let i = s + 8; i + 4 <= end; i += 4) {
-          const prog = (buf[i] << 8) | buf[i + 1];
-          if (prog !== 0) { pmtPid = ((buf[i + 2] & 0x1f) << 8) | buf[i + 3]; break; }
-        }
-      } catch (e) {}
-    } else if (pmtPid && pid === pmtPid && !pmt) { pmt = buf.slice(o, o + 188); }
-    if (pat && pmt) break;
-  }
-  return (pat && pmt) ? [pat, pmt] : [];
-}
-async function daddySegInfo(url, ref, ch) {
-  const m = daddyIdxMem.get(url);
-  if (m && Date.now() - m.t < DADDY_IDX_TTL) return m;
-  if (daddyIdxFlight.has(url)) return daddyIdxFlight.get(url);
-  const p = (async () => {
-    try {
-      const ab = await daddyRawGet(url, ref, ch);
-      const sc = daddyScanTs(new Uint8Array(ab));
-      if (!sc) return null;
-      const info = Object.assign({}, sc, { t: Date.now() });
-      daddyIdxMem.set(url, info);
-      if (daddyIdxMem.size > 80) daddyIdxMem.delete(daddyIdxMem.keys().next().value);
-      return info;
-    } catch (e) { return null; }
-  })().finally(() => daddyIdxFlight.delete(url));
-  daddyIdxFlight.set(url, p);
-  return p;
-}
-// Dalla riga della playlist (URL ponte ?p=daddy&seg=<url> oppure URL CDN
-// diretto .ts) ricava il VERO URL del segmento sul player 2 e il referer.
-function daddyUpstreamSegOf(line, baseUrl, defRef) {
-  try {
-    const abs = absSegUrl(line, baseUrl);
-    const U = new URL(abs);
-    let out = null;
-    if (U.searchParams.get('p') === 'daddy' && U.searchParams.get('seg')) {
-      const su = U.searchParams.get('seg');
-      if (/^https?:\/\//i.test(su)) out = { url: su, ref: U.searchParams.get('r') || defRef || 'https://chaosdie.net/' };
-    } else if (/\.ts(\?|$)/i.test(abs)) {
-      out = { url: abs, ref: defRef || 'https://chaosdie.net/' };
-    }
-    if (out) daddyNoteCastHost(out.url);
-    return out;
-  } catch (e) { return null; }
-}
-function segTsHeaders(len) {
-  return { 'content-type': 'video/mp2t', 'content-length': String(len),
-    'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS',
-    'access-control-allow-headers': 'Range, User-Agent, Referer, Origin, Accept',
-    'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
-    'accept-ranges': 'bytes', 'cache-control': 'no-cache, no-store, must-revalidate', 'pragma': 'no-cache', 'expires': '0' };
-}
-// Costruisce la playlist Daddy con segmenti allineati ai keyframe. Ritorna
-// null se i dati non sono abbastanza normali (il chiamante usa il vecchio giro).
-async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
-  try {
-    const p = parseMediaPl(txt);
-    if (p.isMaster || !p.segs.length) return null;
-    const ups = p.segs.map(s => {
-      const x = daddyUpstreamSegOf(s.url, baseUrl, defRef);
-      return x ? { url: x.url, ref: x.ref, dur: s.dur || p.upTarget || 4 } : null;
-    });
-    const K = Math.min(DADDY_SEG_KEEP, ups.length);
-    const tail = ups.slice(-K);
-    if (tail.some(x => !x)) return null;
-    const infos = await Promise.all(tail.map(x => withTimeout(daddySegInfo(x.url, x.ref, ctx && ctx.ch), 6500, 'daddy idx').catch(() => null)));
-    let from = infos.length;
-    for (let i = infos.length - 1; i >= 0; i--) { if (infos[i]) from = i; else break; }
-    const segs = [];
-    for (let i = from; i < infos.length; i++) segs.push({ url: tail[i].url, ref: tail[i].ref, dur: tail[i].dur, info: infos[i] });
-    if (segs.length < 2) return null;
-    // Prefissi/suffissi dei PTS per segmento: la durata di ogni pezzo si misura
-    // sui FRAME VERI (non sul salto di PTS, che a volte ha buchi o riavvii).
-    for (const s of segs) {
-      const inf = s.info, vn = inf.vpts.length;
-      const pre = new Float64Array(vn + 1), suf = new Float64Array(vn + 1);
-      pre[0] = -Infinity; suf[vn] = -Infinity;
-      for (let i = 0; i < vn; i++) pre[i + 1] = Math.max(pre[i], inf.vpts[i]);
-      for (let i = vn - 1; i >= 0; i--) suf[i] = Math.max(suf[i + 1], inf.vpts[i]);
-      s.pre = pre; s.suf = suf;
-    }
-    const gops = [];
-    segs.forEach((s, si) => {
-      const inf = s.info; let gi = 0;
-      for (let pi = 0; pi < inf.vflag.length; pi++) if (inf.vflag[pi]) {
-        gops.push({ si, pi, pkt: inf.vpos[pi], pts: inf.vpts[pi], gi: gi++, dur: 0, discBefore: false, gidx: gops.length });
-      }
-    });
-    if (gops.length < 2) return null;
-    for (let q = 0; q < gops.length; q++) {
-      const g = gops[q], next = q + 1 < gops.length ? gops[q + 1] : null;
-      let endTs;
-      if (next && next.si === g.si) endTs = (next.pi > 0) ? segs[g.si].pre[next.pi] : -Infinity;
-      else if (next) {
-        endTs = segs[g.si].suf[g.pi];
-        for (let si = g.si + 1; si < next.si; si++) endTs = Math.max(endTs, segs[si].info.maxPts);
-        endTs = Math.max(endTs, segs[next.si].pre[next.pi]);
-      } else endTs = segs[g.si].suf[g.pi];
-      const step = segs[g.si].info.step || 0.04;
-      endTs = (isFinite(endTs) ? endTs : g.pts) + step;
-      let dur = endTs - g.pts;
-      if (!(dur > 0.02)) dur = 0.2;
-      if (dur > 60) dur = 2;
-      g.dur = dur;
-      if (next) {
-        const gap = next.pts - endTs;
-        if (gap > 0.75 || gap < -0.75) next.discBefore = true;   // buco/riavvio PTS: discontinuita'
-      }
-    }
-    const vss = []; let cur = [], acc = 0, curDisc = false;
-    for (const g of gops) {
-      if (g.discBefore && cur.length) { vss.push({ gs: cur, disc: curDisc }); cur = []; acc = 0; curDisc = true; }
-      else if (!cur.length && g.discBefore) curDisc = true;
-      cur.push(g); acc += g.dur;
-      if (acc >= 3.5 || cur.length >= 4) { vss.push({ gs: cur, disc: curDisc }); cur = []; acc = 0; curDisc = false; }
-    }
-    if (cur.length) {
-      if (vss.length && acc < 0.8 && !curDisc) vss[vss.length - 1].gs = vss[vss.length - 1].gs.concat(cur);
-      else vss.push({ gs: cur, disc: curDisc });
-    }
-    if (!vss.length) return null;
-    const baseSeq = p.upSeq + Math.max(0, p.segs.length - tail.length);
-    const vs = [];
-    for (let i = 0; i < vss.length; i++) {
-      const gs = vss[i].gs; const dur = gs.reduce((a, g) => a + g.dur, 0);
-      const last = gs[gs.length - 1];
-      const next = (last.gidx + 1 < gops.length) ? gops[last.gidx + 1] : null;
-      const end = next ? { si: next.si, pkt: next.pkt } : { si: segs.length - 1, pkt: segs[segs.length - 1].info.pkts };
-      const absSeg = baseSeq + gs[0].si;
-      const id = p.upSeq > 0 ? (absSeg * 64 + gs[0].gi) : Math.round(gs[0].pts * 1000);
-      const parts = [];
-      for (let si = gs[0].si; si <= end.si; si++) {
-        const a = (si === gs[0].si ? gs[0].pkt : 0) * 188;
-        const b = (si === end.si ? end.pkt : segs[si].info.pkts) * 188;
-        if (b > a) parts.push([segs[si].url, a, b]);
-      }
-      if (!parts.length) continue;
-      const desc = b64uEnc(JSON.stringify({ p: parts }));
-      if (!desc) continue;
-      let url = ctx.P + '/seg?v=' + desc + '&p=daddy&ch=' + encodeURIComponent(ctx.ch || '');
-      const rr = segs[0].ref || defRef || 'https://chaosdie.net/';
-      url += '&ref=' + encodeURIComponent(rr);
-      if (ctx.sess) url += '&s=' + encodeURIComponent(ctx.sess);
-      url += '&x=.ts';   // estensione .ts in coda: alcuni player (FFmpeg) accettano solo URL che finiscono con .ts
-      vs.push({ id, dur, url, disc: vss[i].disc });
-    }
-    if (!vs.length) return null;
-    let maxDur = 0; for (const v of vs) if (v.dur > maxDur) maxDur = v.dur;
-    const out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + Math.max(2, Math.ceil(maxDur)), '#EXT-X-MEDIA-SEQUENCE:' + vs[0].id];
-    if (vs.length >= 2) {
-      const off = vs[vs.length - 1].dur + vs[vs.length - 2].dur;
-      out.push('#EXT-X-START:TIME-OFFSET=-' + off.toFixed(3) + ',PRECISE=YES');
-    } else out.push('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES');
-    for (let i = 0; i < vs.length; i++) {
-      const v = vs[i];
-      if (i > 0 && v.disc) out.push('#EXT-X-DISCONTINUITY');
-      out.push('#EXTINF:' + v.dur.toFixed(3) + ',');
-      out.push(v.url);
-    }
-    try { noteSegDur(ctx && ctx.ch, 'daddy', vs.map(v => v.dur)); noteServedSeq(ctx && ctx.ch, 'daddy', vs[0].id); } catch (e) {}
-    return out.join('\n');
-  } catch (e) { log('daddy aligned err ' + ((ctx && ctx.ch) || '?') + ': ' + ((e && e.message) || e)); return null; }
-}
-async function daddyAlignedOut(txt, baseUrl, ctx, defRef) {
-  const raw = await daddyAlignedPlaylist(txt, baseUrl, ctx, defRef);
-  if (!raw) return null;
-  const lines = raw.split('\n');
-  const rr = (ctx && ctx.ref) || defRef || 'https://chaosdie.net/';
-  if (lines[0] === '#EXTM3U') lines.splice(1, 0, '#EXTVLCOPT:http-referrer=' + rr, '#EXTVLCOPT:http-user-agent=' + uaFor(((ctx && ctx.ch) || '') + '|daddy'));
-  return lines.join('\n');
-}
-// Serve un segmento virtuale /seg?v=...: prende i byte veri del player 2
-// (cache in memoria) e li rimonta: PSI in testa se il taglio e' a meta'
-// segmento, poi le fette esatte [a,b) dei segmenti upstream. Zero ricodifica.
-async function segAligned(u, env) {
-  const vp = u.searchParams.get('v') || '';
-  const sess = u.searchParams.get('s') || '';
-  if (sess) try { sessTouchSeg(sess); } catch (e) {}
-  let desc = null; try { desc = JSON.parse(b64uDec(vp)); } catch (e) {}
-  const parts = Array.isArray(desc && desc.p) ? desc.p : [];
-  if (!parts.length) return R('v non valido', 400, TXT());
-  const ch = u.searchParams.get('ch') || '';
-  const ref = u.searchParams.get('ref') || 'https://chaosdie.net/';
-  const memKey = 'vseg:' + strHash(vp) + ':' + vp.length;
-  try {
-    const m = segMemGet(memKey);
-    if (m && m.buf) return new Response(m.buf, { status: 200, headers: segTsHeaders(m.buf.byteLength) });
-  } catch (e) {}
-  try {
-    const chunks = []; let total = 0;
-    for (let i = 0; i < parts.length; i++) {
-      const pt = parts[i];
-      if (!Array.isArray(pt) || pt.length < 3) return R('parte non valida', 400, TXT());
-      const purl = String(pt[0]), a = Math.max(0, pt[1] | 0), b = Math.max(0, pt[2] | 0);
-      if (!/^https?:\/\//i.test(purl) || !hostAllowed(purl)) return R('host non consentito', 403, TXT());
-      const ab = await daddyRawGet(purl, ref, ch);
-      const buf = new Uint8Array(ab);
-      if (a >= b || b > buf.length) return R('range non valido', 502, TXT());
-      if (i === 0 && a > 0) {
-        const psi = daddyPsiPackets(buf);
-        for (const pk of psi) { chunks.push(pk); total += pk.length; }
-      }
-      const slice = buf.subarray(a, b); chunks.push(slice); total += slice.length;
-    }
-    if (total < 188 * 10 || total % 188 !== 0) return R('segmento non valido', 502, TXT());
-    const out = new Uint8Array(total); let wp = 0;
-    for (const c of chunks) { out.set(c, wp); wp += c.length; }
-    try { segMemSet(memKey, out.buffer, 'video/mp2t'); } catch (e) {}
-    return new Response(out, { status: 200, headers: segTsHeaders(total) });
-  } catch (e) {
-    log('vseg err ' + (ch || '?') + ': ' + ((e && e.message) || e));
-    return R('upstream non raggiungibile', 502, TXT());
-  }
-}
 const FREEZE_TTL = 20 * 1000;  // v10.46: era 30s. Riprende piu' in fretta dopo freeze
 // PATCH B: segsMin 2 -> delay minimo, runway 0 per live edge
 const PROV_CFG = {
@@ -712,14 +331,20 @@ const PROV_CFG = {
 };
 // v1.0: il vecchio provider chiuso e' uscito anche dalla whitelist
 const HOST_WHITELIST = [
-  'cfbu247.sbs','tvnow247.today',  // ntv
-  'sports4u.st',                   // s4u
+  'cfbu247.sbs','tvnow247.today',
+  'sports4u.st',  // provider s4u (API + edge*.sports4u.st via suffisso)
   'vavoo.to','geil.to','geil.app','geil.win','kool.to','kool.ws','vavoo.net',
   'huhu.to','oha.to','voltop.net',
-  'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // CDN sunshine Vavoo
-  'dembed.st','thedaddy.li','thedaddy.pk','daddylive.app',  // daddy
-  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',  // daddy player 2 (cast/_econfig)
-  'raw.githubusercontent.com','www.cloudflare.com'
+  'fu8oefd4v2dvlmaarur6crfp.com','vypn.net','lokke.app',  // v11.0: CDN sunshine Vavoo (qualsiasi sottodominio) + ping firma
+  'dembed.st','thedaddy.li','thedaddy.pk','daddylive.app',  // v14.22: via dlive.sx (DNS morto) e wedd48c (edge morto)
+  'dlstreams.pk','reportswop.net','7odxv0l067ka.net',  // v14.16: Daddy player 2 (cast/_econfig)
+  // v14.22: rimossi wideiptv.top/hdm1.net (fastpath hdm1 eliminato), ksohls.ru
+  // (dominio morto), livelive24.com (404), iosplayer/ilovetoplay/newkso/
+  // hitsplay/dvalna/enviromentalanimal/soyspace/dlstreams.top/codepcplay/
+  // romponalis/waterera/assetrage/tiestep/icelanders/epiembeds (catene player
+  // 1/3/5 e JWT defunte: Turnstile o DNS morto), nuviosports (kaizu rimosso)
+  'raw.githubusercontent.com',
+  'www.cloudflare.com'
 ];
 const UA_LIST = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -1181,6 +806,7 @@ function cleanupStaleState(force) {
   for (const [k,s] of playSessions) if (now-s.t>SESS_IDLE_MS) playSessions.delete(k);   // v2.7: istanze temporanee chiuse
   for (const [k,t] of fixerDeadMap) if (now>t) fixerDeadMap.delete(k);                  // v2.7: pause fixer per canale scadute
   for (const [k,e] of probeMemo) if (now-e.t>PROBE_TTL_MS) probeMemo.delete(k);             // v2.13: sondaggio testa canale (background)
+  for (const [k,e] of idrMemo) if (now-e.t>2*IDR_TTL_MS) idrMemo.delete(k);               // v2.15: offset IDR (diagnostica)
   for (const [k,t] of suspectMemo) if (now-t>SUSPECT_TTL_MS) suspectMemo.delete(k);     // v2.11: canali h264 corrotti
   for (const [k,e] of segInflight) if (e.done || now-e.t>8000) segInflight.delete(k);  // v10.44: 8s  // v10.42: 10s
   for (const [k,e] of servedSeq) if (now-e.t>15*60*1000) servedSeq.delete(k);
@@ -1529,13 +1155,19 @@ const probeStat={sent:0,ok:0,nokey:0,off:0,err:0,switch:0};
 const PROBE_ALT_COOLDOWN_MS=5000;
 let PROBE_ALT_GATE=0;
 const probeLastArr=[];
+// v2.15: memo dell'offset IDR per canale|provider (dal fixer v2.11,
+// x-fixer-idr): fk -> {off, t}. Solo informativo/diagnostico: l'allineamento
+// EXT-X-START vero si fa con la scansione NAL worker-side (tsFirstIdrOffset).
+const idrMemo=new Map();
+const IDR_TTL_MS=15*60*1000;
 function probeLastPush(fk,pv){
   try {
-    probeLastArr.push({t:Date.now(),k:fk,v:pv?pv.v:'ko',real:(pv&&pv.real!=null)?pv.real:null,vres:(pv&&pv.vres)||''});
+    if (pv&&pv.idr!=null&&pv.idr>=0) idrMemo.set(fk,{off:pv.idr,t:Date.now()});
+    probeLastArr.push({t:Date.now(),k:fk,v:pv?pv.v:'ko',real:(pv&&pv.real!=null)?pv.real:null,vres:(pv&&pv.vres)||'',idr:(pv&&pv.idr!=null)?pv.idr:null});
     if (probeLastArr.length>8) probeLastArr.shift();
   } catch (e) {}
 }
-const probeLastList=()=>{ const out=[]; for(const e of probeLastArr) out.push(e.k+'='+e.v+(e.real!=null?(' reali:'+e.real):'')+(e.vres?(' '+e.vres):'')); return out.length?out.join(' | '):'nessuno'; };
+const probeLastList=()=>{ const out=[]; for(const e of probeLastArr) out.push(e.k+'='+e.v+(e.real!=null?(' reali:'+e.real):'')+(e.vres?(' '+e.vres):'')+(e.idr!=null?(' idr:'+e.idr+'s'):'')); return out.length?out.join(' | '):'nessuno'; };
 function probeStateOf(fk){
   const e=probeMemo.get(fk);
   if (!e) return null;
@@ -1578,64 +1210,26 @@ function fireProbe(fk,ch,prov,sess,fc,head){
     });
   } catch (e) {}
 }
-// v2.15: VERIFICA SINCRONA della testa del primo pezzo di una playlist del
-// provider. Ritorna 'ok' | 'nokey' | null. Usata in live() quando il canale ha
-// S4U: se il provider consegna H264 corrotto (testa grigia/illeggibile) si
-// passa a S4U prima di dare la playlist al player. Stesso verdetto del probe
-// in background (fixer v2.9, concealment-aware).
-async function verifyHeadOfPlaylist(slug,prov,res,fc){
-  try {
-    if (!res||!res.ok||!res.headers) return null;
-    if (!/mpegurl/i.test(String(res.headers.get('content-type')||''))) return null;
-    const txt=await res.clone().text();
-    let su=null, ref='';
-    for (const ln of String(txt).split(/\r?\n/)) {
-      const l=ln.trim(); if (!l||l.startsWith('#')) continue;
-      let uu=null;
-      try {
-        const U=new URL(l,'https://x.invalid');
-        if (U.pathname==='/seg'&&U.searchParams.get('u')) { uu=U.searchParams.get('u'); ref=U.searchParams.get('ref')||''; }
-        else if (/^https?:\/\//i.test(l)) uu=l;
-      } catch (e) {}
-      if (uu&&/^https?:\/\//i.test(uu)&&(/\.ts(\?|$)/i.test(uu)||uu.indexOf('/seg')>=0)) { su=uu; break; }
-    }
-    if (!su) return null;
-    const h=getBrowserHeaders(ref||'https://chaosdie.net/',slug+'|'+prov);
-    const r=await fetchT(su,{headers:h,cf:{cacheTtl:0,cacheEverything:false}},8000);
-    if (!r||!r.ok||!r.body) return null;
-    const rd=r.body.getReader(); const parts=[]; let n=0;
-    while (n<PROBE_HEAD) { const {done,value}=await rd.read(); if (done) break; parts.push(value); n+=value.length; }
-    try { rd.cancel(); } catch (e) {}
-    if (n<150*1024) return null;
-    const head=new Uint8Array(Math.min(n,PROBE_HEAD)); let wp=0;
-    for (const b of parts) { const take=Math.min(b.length,head.length-wp); head.set(take===b.length?b:b.subarray(0,take),wp); wp+=take; if (wp>=head.length) break; }
-    const fk=slug+'|'+prov;
-    const pv=await fixerProbe(fc,head);
-    probeLastPush(fk,pv);
-    if (pv&&pv.v==='ok') { probeMemo.set(fk,{t:Date.now(),v:'ok'}); probeStat.ok++; return 'ok'; }
-    if (pv&&pv.v==='nokey') {
-      probeMemo.set(fk,{t:Date.now(),v:'nokey'}); probeStat.nokey++; suspectSet(fk);
-      log('probe '+slug+'/'+prov+': testa non decodificabile (nokey'+(pv.real!=null?', frame reali='+pv.real:'')+(pv.vres?' '+pv.vres:'')+'): si passa a S4U (fonte pulita)');
-      return 'nokey';
-    }
-    probeMemo.set(fk,{t:Date.now(),v:'off'});
-    if (!pv) probeStat.off++; else probeStat.err++;
-    return null;
-  } catch (e) { return null; }
-}
 // v2.14: HEAD del canale verso il fixer v2.8+: 204 + x-fixer-action, NESSUN
 // corpo. Con il fixer v2.9 arrivano anche x-fixer-real (frame REALI, non grigi)
 // e x-fixer-vres (risoluzione del primo frame), mostrati in /stats.
-// Ritorna {v:'ok'|'nokey'|'error', real, vres} | null (fixer senza probe / KO).
+// v2.15: x-fixer-idr (fixer v2.11) = offset in secondi dall'inizio della testa
+// al primo frame decodificabile (l'IDR); -1 = nessun IDR nella testa. Va in
+// idrMemo e in /stats. TIMEOUT 13s (era 9s): il fixer v2.10 SIGKILLa la decode
+// a 7s e calcola comunque il verdetto; con 9s i verdetti da 9-10s si perdevano
+// come 'error' -> memo 'off' per 10 MINUTI (nessun sospetto scoperto).
+// Ritorna {v:'ok'|'nokey'|'error', real, vres, idr} | null (fixer senza probe / KO).
 async function fixerProbe(cfg,head){
   try {
     const r=await fetchT(cfg.url+'/fix?mode=probe',
-      {method:'POST',headers:{'x-fixer-token':cfg.tok,'content-type':'video/mp2t'},body:head},9000);
+      {method:'POST',headers:{'x-fixer-token':cfg.tok,'content-type':'video/mp2t'},body:head},13000);
     if (r.status===204 && r.headers.get('x-fixer-probe')==='1') {
       const rr=r.headers.get('x-fixer-real');
+      const ir=r.headers.get('x-fixer-idr');
       return {v:(r.headers.get('x-fixer-action')||'error'),
               real:(rr==null?null:parseInt(rr,10)),
-              vres:(r.headers.get('x-fixer-vres')||'')};
+              vres:(r.headers.get('x-fixer-vres')||''),
+              idr:(ir==null?null:parseFloat(ir))};
     }
     return null;   // fixer v2.7 (risponde 200+corpo) o KO: probe non supportato
   } catch (e) { return {v:'error'}; }
@@ -1702,9 +1296,6 @@ async function probeAlternatesOf(slug,fcIn){
 // se non c'e' una sessione attiva non avvelenata). Memo 10min.
 const suspectMemo=new Map();
 const SUSPECT_TTL_MS=10*60*1000;
-// v2.18: NIENTE elenchi di canali "corrotti" e NIENTE cambio provider:
-// suspectMemo resta solo come diagnostica (visibile in /stats), non cambia
-// piu' il provider servito.
 const suspectSet=k=>{ if(k) suspectMemo.set(k,Date.now()); };
 const suspectHit=k=>{ const t=suspectMemo.get(k); return !!(t&&Date.now()-t<SUSPECT_TTL_MS); };
 const suspectList=()=>{ const now=Date.now(),o=[]; for(const [k,t] of suspectMemo) if(now-t<SUSPECT_TTL_MS) o.push(k+' '+Math.ceil((SUSPECT_TTL_MS-(now-t))/1000)+'s'); return o; };
@@ -2130,11 +1721,17 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     const plan=pickWindow(durs,prov,slug,ctx&&ctx.forceSegs,ctx&&ctx.wide);
     published = p.segs.slice(-plan.count);
   }
-  // v2.15: per vavoo il MEDIA-SEQUENCE e' un contatore (avanza di 1 a
-  // segmento, ~12s) e NON un epoch: il lag si misura solo dal PDT, se c'e'.
-  // Prima veniva stimato un ritardo falso di ore -> vavoo dichiarata morta.
-  if (!p.isMaster) noteSrcLag(slug+'|'+prov, prov==='vavoo' ? srcLagOf(p) : epochLagOf(p));
-  const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
+  // v1.6: anche il lag epoch (vavoo) finisce nel memo: /debug lo mostra
+  if (!p.isMaster) noteSrcLag(slug+'|'+prov,epochLagOf(p));
+  // v2.15: allineamento all'IDR PRIMA di costruire la playlist (serve al tag
+  // EXT-X-START). Solo primo serve a freddo (mai refresh/pump), mai s4u, mai
+  // fonti H265 (la conversione fixer produce sempre un output che parte da
+  // IDR). Tetto ~4s, v. alignStartOff.
+  const ctxOut=Object.assign({},ctx,{stateKey:slug+'|'+prov});
+  if (published.length && prov!=='s4u' && !(ctx&&(ctx.refresh||ctx.quick)) && !h265Bad(slug+'|'+prov)) {
+    try { await alignStartOff(slug,prov,p,published,baseUrl,ctxOut); } catch (e) {}
+  }
+  const out=rewriteAny(txt,baseUrl,ctxOut);
   // v12.3: niente warm/prefetch/probe bg per s4u: ogni playlist generava 3-4
   // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
   // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
@@ -2165,15 +1762,17 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     // v10.46: awaitFirst sync RIMOSSO (attendeva il primo pezzo a OGNI serve,
     // anche sui refresh = scatti). v1.7: ripristinato SOLO qui (ramo primo
     // serve a freddo: i tick del pump/emergency passano dal ramo light), con
-    // TETTO 2s. v2.2: si attende il pezzo a cui punta EXT-X-START = il 2o
-    // DALLA FINE (era l'ultimo: con START a -2 segmenti il player scarica
-    // PRIMA il penultimo). Se e' gia' caldo (LRU memoria/Cache API) l'attesa
-    // e' zero (v. warmSeg); se la fetch e' lenta la playlist parte comunque
-    // dopo 2s e il player aggancia il warm in single-flight (join 20s, v2.2):
-    // niente schermata 'Caricamento...' a inizio canale, costo max 2s una
-    // volta sola per canale freddo.
+    // TETTO 2s. v2.2: si attende il pezzo a cui punta EXT-X-START. v2.15:
+    // EXT-X-START e' calcolato dall'allineamento IDR (alignStartOff, che ha
+    // GIA' scaldato e scandito il pezzo d'ingresso): l'attesa qui e' quasi
+    // sempre zero (warmSeen/LRU). Se la fetch e' lenta la playlist parte
+    // comunque dopo 2s e il player aggancia il warm in single-flight (join
+    // 20s, v2.2): niente schermata 'Caricamento...' a inizio canale, costo
+    // max 2s una volta sola per canale freddo.
     try {
-      const startPiece=toWarm.length>=2?toWarm[toWarm.length-2]:toWarm[toWarm.length-1];
+      const entryUrl=ctxOut&&ctxOut._entryUrl;
+      const startPiece=(entryUrl&&toWarm.find(s=>absSegUrl(s.url,baseUrl)===entryUrl))||
+                       (toWarm.length>=2?toWarm[toWarm.length-2]:toWarm[toWarm.length-1]);
       await Promise.race([
         warmSeg(absSegUrl(startPiece.url,baseUrl),ctx).catch(()=>{}),
         new Promise(r=>setTimeout(r,2000))
@@ -2260,13 +1859,16 @@ async function warmSeg(abs,ctx,force) {
     // v17: il warm e' l'unico posto dove conviene BUFFERARE (riempie la Cache
     // API). v2.2: buffer anche in LRU memoria (fino a 12MB) o DRAIN a chunk
     // per i giganti: la cache si riempie DAVVERO (prima no = blocchi '3x2').
+    // v2.15: il buffer torna al chiamante (alignStartOff scansiona i NAL del
+    // pezzo d'ingresso per l'EXT-X-START sull'IDR).
     const opt={ch,prov,timeoutMs:segTimeoutFor(prov),mustBuffer:true};
     if (prov==='s4u') opt.skipCfCache=true;  // v13.6: stessa strada della playlist
-    await withSegSingleFlight(wKey+'|r1',
-      () => fetchSegmentWithCache(abs,h,null,opt)).then(
-        () => { warmSeen.set(abs,Date.now()); if (warmSeen.size>400) warmSeen.delete(warmSeen.keys().next().value); },
-        () => {});
+    const rr=await withSegSingleFlight(wKey+'|r1',
+      () => fetchSegmentWithCache(abs,h,null,opt));
+    try { warmSeen.set(abs,Date.now()); if (warmSeen.size>400) warmSeen.delete(warmSeen.keys().next().value); } catch (e2) {}
+    return (rr&&rr.buf)?rr.buf:null;
   } catch (e) {}
+  return null;
 }
 
 // --- HEARTBEAT / WARM ------------------------------------------------------
@@ -2460,22 +2062,7 @@ async function ntvApiCall(id,slug,now) {
       ntvStats.err++; cbRecordFail(slug,'ntv'); throw lastErr;
     }
     const j=await r.json().catch(() => null);
-    let m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
-    // v2.22: l'API NTV ora risponde con un JSON che rimanda a se stessa
-    // (?src=stream&b2fb=1) e solo al giro dopo da' la playlist chunk: si
-    // seguono fino a 2 rimandi (stesso IP del worker).
-    if (m3u8 && /chat\.cfbu247\.sbs\/api\/resolve-dlstream/i.test(String(m3u8))) {
-      for (let hop=0; hop<2; hop++) {
-        try {
-          const r2=await fetchT(String(m3u8),{headers:getBrowserHeaders('https://tvnow247.today/',(slug||'')+'|ntv')},8000);
-          const j2=r2.ok?await r2.json().catch(()=>null):null;
-          const m2=j2&&(j2.m3u8||j2.proxyPlaylistUrl||j2.proxyPlayerUrl);
-          if (!m2||String(m2)===String(m3u8)) { m3u8=null; break; }
-          m3u8=m2; if (j2.referer) j.referer=j2.referer;
-        } catch (e) { m3u8=null; break; }
-        if (!/chat\.cfbu247\.sbs\/api\/resolve-dlstream/i.test(String(m3u8))) break;
-      }
-    }
+    const m3u8=j&&(j.m3u8||j.proxyPlaylistUrl||j.proxyPlayerUrl);
     if (!m3u8) {
       // v2.5: 200 con error in body (forma reale del ban switch, test 25/12)
       if (ntvApiNoteBan(j && j.error)) { ntvStats.err++; throw new Error('ntv api switch-ban (pausa 75s)'); }
@@ -2501,17 +2088,6 @@ async function ntvPlaylist(id,slug) {
     tokenCache.delete(id); ntvStats.refresh++;
     tk=await ntvToken(id,slug);
     txt=await fetchUpstreamPl('ntv|'+id+'|r',tk.m3u8,H(),8000);  // v10.45: 8s
-  }
-  // v2.22: la fonte NTV ora restituisce un segnaposto (playlist di GIF TikTok,
-  // 512x4568): non e' video. Meglio un 503 chiaro che un flusso senza frame.
-  try {
-    const pp=parseMediaPl(txt);
-    if (pp.segs && pp.segs.some(s=>/tiktokcdn|\.image(\?|$)/i.test(String(s.url)))) {
-      tokenCache.delete(id);
-      throw new Error('ntv: playlist segnaposto GIF (fonte NTV KO)');
-    }
-  } catch (e) {
-    if (e && /segnaposto GIF/.test(String(e.message))) throw e;
   }
   return { txt, ref:tk.ref, base:tk.m3u8 };
 }
@@ -2699,7 +2275,8 @@ async function daddyCastResolve(id, slug, fb, probe) {
 }
 
 async function daddyProbe(id, slug, fb) {
-  // solo PLAYER 2 (cast/_econfig): unica via Daddy.
+  // v14.22: solo PLAYER 2 (cast/_econfig). I player 1/3 (dembed) hanno
+  // Turnstile e il player 5 (ksohls) e' dominio morto: nessun'altra via.
   const cast = await daddyCastResolve(id, slug, fb);
   return cast ? [cast] : [];
 }
@@ -3083,7 +2660,7 @@ function bridgeTrimPl(txt, keepN) {
     // sono gia' caldi (scaldati dal pump alla pubblicazione). v. rewriteMediaPl.
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10;   // v2.21: -6/-9s (era -8/-12)
+    const off=Math.round(Math.min(20,Math.max(6,target*2))*10)/10;
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -4680,8 +4257,30 @@ async function live(u,P,env,legacy) {
     if (!chosen) return R('ERRORE 503: canale '+c.name+' senza provider fisso (campo prov assente) - usa ?p=<provider mappato>',503,TXT());
     if (!hasId(chosen)) return R('ERRORE 503: provider fisso '+chosen.toUpperCase()+' non mappato per '+c.name,503,TXT());
   }
-  // v2.18: NESSUN CAMBIO PROVIDER, mai. Anche se il flusso del provider e'
-  // corrotto o sospetto, il canale resta sul SUO provider (default o ?p=).
+  // v2.11: PROVIDER SOSPETTO (corruzione confermata dal PC: pass-nokey). Si
+  // cambia provider ALL'APERTURA del canale; e se la sessione attiva e'
+  // 'avvelenata' (ingresso E pezzo dopo entrambi marci = flusso tutto marcio,
+  // v. sessPoison) si cambia ANCHE a meta' visione: il poll dopo riceve la
+  // finestra del provider pulito. Misurato 28/12 su Sky Sport 24: daddy,
+  // vavoo e ntv proxyano lo STESSO flusso 1080p corrotto (3-9 frame decodifici
+  // per pezzo), s4u ha una fonte sua pulita: senza questo giro il canale
+  // restava morto perche' la 'fonte' era viva e il flusso marcio. Se TUTTI i
+  // provider del canale sono sospetti si resta (la ricodifica repair riempie
+  // i buchi come puo'). ?p= esplicito vince sempre.
+  if (!prefList.length && suspectHit(c.slug+'|'+chosen)) {
+    const alts=['vavoo','daddy','ntv','s4u'].filter(p=>p!==chosen&&hasId(p)&&!suspectHit(c.slug+'|'+p));
+    if (alts.length) {
+      let blocking=false;
+      const nowS=Date.now();
+      for (const [,s] of playSessions)
+        if (s.slug===c.slug&&s.prov===chosen&&nowS-s.t<SESS_IDLE_MS&&!s.poisoned) { blocking=true; break; }
+      if (!blocking) {
+        probeStat.switch++;   // v2.13: visibile in /stats (riga PROBE)
+        log('live '+c.slug+': '+chosen+' sospetto (flusso corrotto), provider -> '+alts[0]);
+        chosen=alts[0];
+      }
+    }
+  }
 
   // v13.0: stanza SEMPRE esclusiva. v18: provider scelto + fallback SOLO su
   // morte dichiarata della fonte (v. tryList nel loop). v2.4: fallback sulle
@@ -4731,7 +4330,7 @@ async function live(u,P,env,legacy) {
       const fkey=chosen+'|'+c.slug;
       const prev=bridgeFp.get(fkey);
       if (prev&&prev.fp===fp) {
-        if (Date.now()-prev.since>((chosen==='daddy')?Math.max(10,target*2):Math.max(30,target*3))*1000) {
+        if (Date.now()-prev.since>Math.max(30,target*3)*1000) {
           segStat.bridgeLoop++;
           invalidatePlCacheForLoop(c.slug,chosen);
           const detects=(prev.detects||0)+1;
@@ -4833,12 +4432,18 @@ async function live(u,P,env,legacy) {
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
         cbRecordFail(c.slug,'s4u');
         }
-        // v2.15: niente resa. Se il ponte non ha servito (es. 410
-        // 'the provider ended this channel' intermittente, o cooldown) si
-        // prova la catena DIRETTA S4U (stesso provider, nessun altro
-        // provider): e' l'unica fonte indipendente pulita per i canali
-        // corrotti, non si puo' lasciare il canale al buio per un 410.
-        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker (stesso provider)');
+        // v2.4 (ristabilito da v1.9/v2.2): il ponte non ha servito (IP
+        // bannato, in cooldown o giu'). Se il canale ha ALTRI provider
+        // mappati NON si bruciano 30-60s nella catena diretta (il gate e'
+        // bloccato per gli IP datacenter): null e il fallback di live() serve
+        // dall'alternativa del canale in pochi secondi. La catena DIRETTA
+        // resta per i canali senza alternative.
+        const s4uHasAlts=!!(c.daddy||c.ntv||c.vv||c.vavoo||c.vid6||c.vid7);
+        if (s4uHasAlts) {
+          log('s4u '+c.slug+' ponte KO e canale con alternative: passo al fallback di /live');
+          return null;
+        }
+        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker');
       }
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
@@ -4941,7 +4546,7 @@ async function live(u,P,env,legacy) {
             // v1.6: il warm del keepalive non si serve se la sua finestra e'
             // in ritardo enorme (backend non-live): si passa al resolve vero.
             let wLagOk=true;
-            try { const wLag=srcLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>30) wLagOk=false; } catch (eW) {}   // v2.15: per vavoo solo PDT (seq = contatore, non epoch)   // v1.9: era 600 — warm fresco solo (target delay 20-30s)
+            try { const wLag=epochLagOf(parseMediaPl(String(w&&w.txt))); if (wLag!=null&&wLag>30) wLagOk=false; } catch (eW) {}   // v1.9: era 600 — warm fresco solo (target delay 20-30s)
             if (w&&w.txt&&w.used&&String(w.txt).indexOf('#EXTM3U')>=0&&wLagOk) {
               segStat.warmServe=(segStat.warmServe||0)+1;
               return {txt:String(w.txt),used:String(w.used)};
@@ -5013,7 +4618,7 @@ async function live(u,P,env,legacy) {
           //           min, budget 12s). All'ultimo round si serve comunque.
           //           (v1.7: era >45s: obiettivo delay 20-30s dal live.)
           let lagNow=null;
-          try { lagNow=srcLagOf(parseMediaPl(got.txt)); } catch (eL) {}   // v2.15: vavoo solo PDT (il seq non e' epoch: il ritardo falso di 4h mandava vavoo su daddy)
+          try { lagNow=epochLagOf(parseMediaPl(got.txt)); } catch (eL) {}
           if (lagNow!=null) noteSrcLag(c.slug+'|vavoo',lagNow);
           const hasAlt=['daddy','ntv','s4u'].some(ap=>hasId(ap));
           // v1.7: forceLag a due livelli. forceLagReq = richiesta esplicita'
@@ -5206,13 +4811,12 @@ async function live(u,P,env,legacy) {
     },
     daddy: async (ctxIn) => {
       if (!c.daddy) return null;
-      // DADDY: solo player 2 (ponte a IP fisso se configurato, catena diretta
+      // v14.22: DADDY E' DADDY. Via il fallback incrociato ntv e il fastpath
+      // hdm1: solo player 2 (ponte a IP fisso se configurato, catena diretta
       // altrimenti). Provider KO -> 503 pulito, mai cambio provider.
       // v14.21: pool di ponti (virgola), SWR 8s, retry a freddo e cooldown.
       const daddBridges = daddyBridgePool(env);
-      const daddAlt = daddBridges.length>0 && Date.now()<(daddyAltHold.get(c.daddy)||0);
-      if (daddAlt) log('daddy '+c.slug+' uso l\'edge alternativo del player 2 ancora per '+Math.round(((daddyAltHold.get(c.daddy)||0)-Date.now())/1000)+'s');
-      if (daddBridges.length && !daddAlt) {
+      if (daddBridges.length) {
         const bridgeTok=(env&&env.BRIDGE_TOKEN)?('&k='+encodeURIComponent(env.BRIDGE_TOKEN)):'';
         const qs='p=daddy&ch='+encodeURIComponent(c.daddy)+bridgeTok;
         for (const base of daddBridges) {
@@ -5221,48 +4825,6 @@ async function live(u,P,env,legacy) {
             const txt=await bridgePlaylistSwr(base,qs,uaFor(c.slug+'|daddy'),25000,'ponte|daddy|'+c.daddy);
             bridgeNote(base,true);
             log('daddy '+c.slug+' playlist dal ponte '+bridgeHostOf(base));
-            // v2.21: finestra del ponte FERMA da ~10s -> altro edge dello STESSO
-            // player 2 (dlstreams/_econfig): la playlist fresca si serve subito.
-            if (daddyBridgeWindowFrozen(c.daddy, txt) && Date.now()-(daddyAltTryAt.get(c.daddy)||0)>8000) {
-              daddyAltTryAt.set(c.daddy, Date.now());
-              const alt = await daddyAltEdgePlaylist(c.daddy, c.slug, txt);
-              if (alt) {
-                daddyCache.set(c.daddy, {url:alt.url, ref:alt.ref, origin:alt.origin, idx:1, ms:0, alt:null, exp:Date.now()+DADDY_WATCH_TTL, probeAt:Date.now()});
-                daddyAltHold.set(c.daddy, Date.now()+25000);
-                daddyBrWin.delete(c.daddy);
-                const ccA=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:alt.ref,origin:alt.origin});
-                // v2.22: anche l'edge alternativo esce con i segmenti a keyframe
-                let outA=await daddyAlignedOut(alt.txt,alt.url,ccA,alt.ref);
-                if (!outA) {
-                  const bodyA=rewriteAny(alt.txt,alt.url,Object.assign({},ccA,{stateKey:c.slug+'|daddy'}));
-                  const linesA=bodyA.split('\n');
-                  if (linesA[0]==='#EXTM3U')
-                    linesA.splice(1,0,'#EXTVLCOPT:http-referrer='+alt.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
-                  outA=linesA.join('\n');
-                }
-                plCacheSet(ckOf('daddy'),outA);
-                lastWin.set(winKey,{prov:'daddy',t:Date.now()});
-                cbClear(c.slug,'daddy');
-                try { await plApiPut(ckOf('daddy'),outA); } catch (e) {}
-                log('daddy '+c.slug+' ponte fermo: edge '+dlhdOriginOf(alt.url)+' (player 2) piu\' fresco, servito');
-                return R(outA,200,HLS_NO_CACHE());
-              }
-            }
-            // v2.22: prima la playlist RICOSTRUITA a keyframe (segmenti veri
-            // del player 2 rimontati in H264/TS validi). Se i dati non sono
-            // abbastanza normali si torna al percorso classico (bridgeServe).
-            {
-              const ccB=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:'https://chaosdie.net/',origin:''});
-              const outB=await daddyAlignedOut(txt,base,ccB,'https://chaosdie.net/');
-              if (outB) {
-                plCacheSet(ckOf('daddy'),outB);
-                lastWin.set(winKey,{prov:'daddy',t:Date.now()});
-                cbClear(c.slug,'daddy');
-                try { await plApiPut(ckOf('daddy'),outB); } catch (e) {}
-                return R(outB,200,HLS_NO_CACHE());
-              }
-              log('daddy '+c.slug+' aligned non riuscito: percorso classico');
-            }
             return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264,SESS));
           } catch (e) {
             if (e&&e.ponteAlive) {
@@ -5387,19 +4949,6 @@ async function live(u,P,env,legacy) {
         } catch (e) {}
         try { bg(() => probeH265(c.slug,'daddy',absSegUrl(published[published.length-1].url,du),{ref:dr.ref,origin:dr.origin})); } catch (e) {}
         }
-      }
-      // v2.22: prima la playlist RICOSTRUITA a keyframe (segmenti veri del
-      // player 2 rimontati); se non possibile, riscrittura classica.
-      {
-        const outD=await daddyAlignedOut(txt,du,cc,dr.ref);
-        if (outD) {
-          plCacheSet(ckOf('daddy'),outD);
-          lastWin.set(winKey,{prov:'daddy',t:Date.now()});
-          cbClear(c.slug,'daddy');
-          try { await plApiPut(ckOf('daddy'),outD); } catch (e) {}
-          return R(outD,200,HLS_NO_CACHE());
-        }
-        log('daddy '+c.slug+' aligned (diretto) non riuscito: percorso classico');
       }
       const body=rewriteAny(txt,du,Object.assign({},cc,{stateKey:c.slug+'|daddy'}));
       const lines=body.split('\n');
@@ -5568,17 +5117,18 @@ async function live(u,P,env,legacy) {
     return alts;
   };
   const tryList=[chosen];
-  // v2.15: nessun fallback automatico tra provider (indipendenti). L'unica
-  // alternativa ammessa e' per flusso CORROTTO (probe nokey): fonti
-  // indipendenti pulite, S4U per prima poi vavoo (mai daddy/ntv: stesso
-  // chaosdie del provider daddy). Si aggiungono solo in quel caso.
-  const extendTryList=()=>{};
-  // v2.18: niente pushCorruptAlts: tryList resta il SOLO provider scelto.
+  const extendTryList=()=>{
+    for (const ap of orderedAlts()) {
+      if (tryList.includes(ap)) continue;
+      if (fbCount(ap)>=fbCapOf(ap)) { log('fallback '+ap+' pieno (cap '+fbCapOf(ap)+'): '+c.slug+' resta sul suo provider'); continue; }
+      tryList.push(ap);
+    }
+  };
   for (let ti=0; ti<tryList.length; ti++) {
     const prov=tryList[ti];
     if (ti>0) {
       segStat.srcFallback=(segStat.srcFallback||0)+1;
-      log('FALLBACK '+c.slug+': '+prov+' (fonte '+tryList[0]+' corrotta o non disponibile)');
+      log('FALLBACK '+c.slug+': '+prov+' (fonte '+tryList[0]+' morta)');
     }
     // v2.3->v2.4: fonte morta (memo 45s): salto immediato + sonda bg di
     // auto-guarigione (che pulisce la memo appena la fonte torna).
@@ -5623,8 +5173,6 @@ async function live(u,P,env,legacy) {
     try {
       const res=await withTimeout(provs[prov]({}),effTimeout,prov+' timeout');
       if (res) {
-        // v2.18: rimossa la verifica sincrona che cambiava provider. Il probe
-        // in background (in /seg) resta solo per statistica/log.
         provNote(prov,true);
         srcDeadMap.delete(c.slug+'|'+prov);
         if (ti>0) {   // v2.4: servito da alternativa: stanza attiva sul SERVING provider
@@ -5903,6 +5451,116 @@ function noteSrcLag(key,lagS) {
   lagMemo.set(key,e); }
 const lagBad = key => { const e=lagMemo.get(key); return !!(e&&Date.now()-e.t<LAG_TTL_MS&&e.lag>=LAG_BAD_S); };
 
+// --- v2.15: INGRESSO SULL'IDR ----------------------------------------------
+// daddy/ntv 1080p H264 hanno GOP non allineato ai segmenti (misura v2.7: metà
+// dei pezzi SENZA keyframe, IDR fino a 3.8s dentro il pezzo). Un decoder che
+// entra a meta' GOP non puo' decodificare niente finche' non arriva un IDR:
+// il decoder hardware del player (ExoPlayer/Own TV/Televizo) muore col suo
+// watchdog (~7s) = 'buffered but never started playing, no frame'. Qui si
+// allinea EXT-X-START ESATTAMENTE sull'IDR del pezzo d'ingresso.
+// Base condivisa del tag START (1.2x target, fondo 6s, tetto 12s).
+function startOffBase(target) {
+  return Math.round(Math.min(12,Math.max(6,(target||4)*1.2))*10)/10;
+}
+// Scansione NAL H264 packet-aware su un pezzo TS: dove cade il primo IDR?
+// Si scandiscono SOLO i payload (header TS a 188 saltati): i falsi 00 00 01
+// negli header non contano (lo start code PES 00 00 01 E0 ha stream_id E0 il
+// cui nibble basso non e' ne' 1 ne' 5). Ritorna {idrByte: offset del primo NAL
+// slice IDR (tipo 5) o -1; firstP: true se il primo slice video era un P =
+// ingresso a meta' GOP}.
+function tsFirstIdrOffset(b) {
+  const out={idrByte:-1,firstP:false};
+  try {
+    if (!b||b.length<188||b[0]!==0x47) return out;
+    const n=Math.floor(b.length/188)*188;
+    for (let o=0;o+188<=n;o+=188) {
+      if (b[o]!==0x47) continue;
+      const afc=(b[o+3]>>4)&3;
+      if (afc===0||afc===2) continue;
+      let p=o+4;
+      if (afc===3) p+=1+b[p];
+      const end=o+188;
+      while (p+3<end) {
+        if (b[p]===0&&b[p+1]===0&&b[p+2]===1) {
+          const t=b[p+3]&0x1f;
+          if (t===5) { out.idrByte=p; return out; }
+          if (t===1) out.firstP=true;
+          p+=3;
+        } else p++;
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+// Allineamento EXT-X-START all'IDR del pezzo d'ingresso. SOLO primo serve a
+// freddo (mai refresh/pump, mai s4u, mai fonti H265: la conversione fixer
+// produce sempre un output che parte da IDR). Tetto complessivo ~4s:
+//   - warm del pezzo d'ingresso (tetto 2s, zero fetch se gia' caldo) e
+//     scansione NAL del buffer;
+//   - fallback: Range 5MB (pezzo grosso drenato dal warm senza buffer),
+//     con il totale reale dal content-range (serve per convertire byte->s).
+// Se il pezzo d'ingresso NON ha IDR nella testa, l'ingresso slitta
+// all'inizio del pezzo SUCCESSIVO (+0.2s di margine PRIMA del bordo).
+async function alignStartOff(slug,prov,p,published,baseUrl,ctxOut) {
+  const fk=slug+'|'+prov;
+  if (h265Bad(fk)) return;
+  const durs=published.map(s=>s.dur||p.upTarget||4);
+  const T=durs.reduce((a,b)=>a+b,0);
+  if (!(T>1)||durs.length<2) return;
+  const baseOff=startOffBase(p.upTarget);
+  const tails=new Array(durs.length); let acc=0;
+  for (let i=durs.length-1;i>=0;i--){ acc+=durs[i]; tails[i]=acc; }
+  let entryIdx=0;
+  for (let i=0;i<durs.length;i++) if (tails[i]>=baseOff) entryIdx=i;   // ultimo con inizio <= T-baseOff
+  const entryUrl=absSegUrl(published[entryIdx].url,baseUrl);
+  ctxOut._entryUrl=entryUrl;   // il warm della playlist aspetta ESATTAMENTE questo pezzo
+  if (!subFree(3)) return;
+  let buf=null;
+  try { buf=await Promise.race([
+    warmSeg(entryUrl,ctxOut).catch(()=>null),
+    new Promise(r=>setTimeout(r,2000)).then(()=>null)
+  ]); } catch (e) {}
+  let u8=null,total=0,ranged=false;
+  if (buf) { u8=(buf instanceof Uint8Array)?buf:new Uint8Array(buf); total=u8.length; }
+  if (!u8||u8.length<188) {
+    try {
+      const h=getBrowserHeaders((ctxOut&&ctxOut.ref)||'https://thedaddy.li/',fk);
+      const o=ctxOut&&ctxOut.origin; if (o) h['Origin']=o;
+      h['Range']='bytes=0-5242879';
+      const r=await fetchT(entryUrl+(entryUrl.includes('?')?'&':'?')+'_idr=1',{headers:h},2000);
+      if (r.ok) {
+        const ab=await r.arrayBuffer();
+        u8=new Uint8Array(ab);
+        total=parseInt((r.headers.get('content-range')||'').split('/')[1]||'0',10)||0;
+        ranged=true;
+        if (!total) { u8=null; }   // senza il totale reale byte->secondi e' una ipotesi: meglio non allineare
+      }
+    } catch (e) {}
+  }
+  if (!u8||u8.length<188) return;
+  const sc=tsFirstIdrOffset(ranged?u8:u8.subarray(0,Math.min(u8.length,6*1024*1024)));
+  const dE=durs[entryIdx]||4;
+  if (sc.idrByte>=0) {
+    const ratio=Math.min(1,sc.idrByte/Math.max(1,total||u8.length));
+    const idrOff=ratio*dE;
+    const offWithin=tails[entryIdx]-baseOff;   // dove cade l'ingresso DENTRO il pezzo
+    // il decoder entra bene SOLO sull'IDR (o prima di lui): se l'ingresso
+    // cade DOPO, si sposta INDIETRO esattamente sull'IDR. Costo: al massimo
+    // ~1 pezzo di delay, e solo quando serve a non far morire il decoder.
+    if (offWithin>idrOff+0.05) {
+      const off2=baseOff+(offWithin-idrOff);
+      if (off2>=2&&off2<=T-1) ctxOut.startOff=Math.min(off2,baseOff+Math.max(4,dE));
+    }
+    try { idrMemo.set(fk,{off:Math.round(idrOff*100)/100,t:Date.now()}); } catch (e2) {}
+    return;
+  }
+  if (sc.firstP&&entryIdx+1<durs.length) {
+    const off2=tails[entryIdx+1]+0.2;
+    if (off2>=2&&off2<=T-1) ctxOut.startOff=off2;
+  }
+}
+
+
 function rewriteMediaPl(txt,baseUrl,ctx) {
   const p=parseMediaPl(txt);
   if (p.isMaster||!p.segs.length) return rewriteMaster(txt,baseUrl,ctx);
@@ -5935,8 +5593,15 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
   // il pump lo ha gia' scaldato e /seg e' istantaneo. hls.js usa
   // liveSyncDuration (2 segmenti, vedi player), EXT-X-START copre Safari e
   // gli altri player nativi. Delay totale = lag fonte + ~2 segmenti.
+  // v2.15: base 1.2x target (6-12s, era 2x 8-20s) = obiettivo delay 20-30s.
+  // Il rischio 'pezzo freddo' del v2.2 e' gestito dal warm d'ingresso
+  // (emitPlaylist aspetta il pezzo puntato da EXT-X-START, tetto 2s). Se
+  // l'allineamento IDR ha calcolato uno startOff (solo primo serve a freddo),
+  // VINCE quello: il player parte ESATTAMENTE sull'IDR e il decoder hardware
+  // mostra il primo frame in ~0.1s invece di morire sul watchdog.
   {
-    const off=Math.round(Math.min(10,Math.max(6,(p.upTarget||4)*1.5))*10)/10;   // v2.21: -6/-9s (era -8/-12): delay piu' basso
+    const offRaw=(ctx&&ctx.startOff!=null)?ctx.startOff:startOffBase(p.upTarget);
+    const off=Math.round(Math.min(28,Math.max(2,offRaw))*10)/10;
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
@@ -5966,21 +5631,6 @@ async function refreshSegUrl(ch, prov, target, ref) {
   const oldBase = baseOf(target);
   const tail = target.slice(oldBase.length);
   try {
-    if (prov === 'daddy') {
-      // v2.21: nuovo _econfig (altro edge) per lo STESSO flusso: si tiene lo
-      // stesso nome file del segmento e si cambia solo la base (edge).
-      if (!c.daddy) return null;
-      const cand = await withTimeout(Promise.resolve(daddyCastResolve(c.daddy, c.slug, {n:0})), 5000, 'daddy refresh').catch(()=>null);
-      if (cand && cand.url) {
-        const nb = baseOf(cand.url);
-        if (nb && nb !== oldBase) {
-          daddyCache.set(c.daddy, {url:cand.url, ref:cand.ref, origin:cand.origin, idx:1, ms:cand.ms||0, alt:null, exp:Date.now()+DADDY_WATCH_TTL, probeAt:Date.now()});
-          log('refresh daddy ' + ch + ': altro edge ' + String(cand.url).split('/')[2]);
-          return nb + tail;
-        }
-      }
-      return null;
-    }
     if (prov === 's4u') {
       const m = target.match(/\/p\/([^/]+)\/([^/]+)\//);
       if (!m) return null;
@@ -6086,7 +5736,6 @@ async function fixerFix(cfg,buf,mode) {
   } catch (e) { return null; }
 }
 async function seg(u,req,env) { countReq('seg');
-  if (u.searchParams.get('v')) return await segAligned(u, env);   // v2.22: segmento rimontato a keyframe
   const target=u.searchParams.get('u');
   if (!target) return R('uso: /seg?u=<url>',200,TXT());
   if (!hostAllowed(target)) return R('host non consentito',403,TXT());
@@ -6162,7 +5811,7 @@ async function seg(u,req,env) { countReq('seg');
     bg(() => probeH265(ch,prov,effTarget,{ref,origin:o||''}));
   }
   let r=null, attempts=0, validatedBuf=null, signed=null;
-  const maxAttempts = prov==='s4u' ? 3 : (prov==='daddy' ? 3 : 2);  // v13.7: s4u 3 tentativi; v2.21: daddy 3 (pausa breve + edge nuovo)
+  const maxAttempts = prov==='s4u' ? 3 : 2;  // v13.7: s4u 3 tentativi
   while (attempts<maxAttempts) {
     attempts++;
     validatedBuf=null;
@@ -6214,24 +5863,6 @@ async function seg(u,req,env) { countReq('seg');
       recordSegFail(ch,prov);
       return R('upstream 403 (biglietto non valido) '+(tb||'').replace(/\s+/g,' ').slice(0,80),403,TXT());
     }
-    // v2.21: DADDY - il CDN risponde 401/403/404 per brevi finestre (rate-limit
-    // dell'edge): pausa breve e si riprova lo STESSO pezzo; all'ultimo
-    // tentativo si prova un ALTRO edge dello stesso flusso (player 2).
-    if (prov==='daddy' && ch && (r.status===401||r.status===404||r.status===410||r.status===403)) {
-      if (attempts<maxAttempts) {
-        if (attempts>=maxAttempts-1) {
-          try {
-            const nu=await refreshSegUrl(ch,prov,effTarget,ref);
-            if (nu&&nu!==effTarget) { log('seg '+(ch||'?')+'/daddy '+r.status+': altro edge, riprovo'); effTarget=nu; continue; }
-          } catch (e) {}
-        }
-        await new Promise(rs=>setTimeout(rs, 350));
-        continue;
-      }
-      try { invalidatePlCacheForLoop(ch,prov); } catch (e) {}
-      recordSegFail(ch,prov);
-      return R('upstream '+r.status,r.status,TXT());
-    }
     // v13.2: token/ticket scaduto -> prendo il nuovo e riprovo lo STESSO
     // segmento (una volta sola). 404/410 = percorso vecchio, 401 = token.
     if (attempts===1 && ch && prov && (r.status===401||r.status===404||r.status===410||
@@ -6255,17 +5886,15 @@ async function seg(u,req,env) { countReq('seg');
     }
     const ct=r.headers.get('content-type')||'';
     const isHtmlBody=r.ok&&/^(text\/html|application\/json|text\/xml)/i.test(ct);
-    if (r.status===429 || r.status===503 || (prov==='daddy' && (r.status===500||r.status===502||r.status===504))) {
+    if (r.status===429 || r.status===503) {
       segStat.cdnBlip++;
       // v18.0: un blip del CDN (429/503) NON passa subito al player: un retry
-      // breve recupera quasi sempre. s4u no: il suo 429 e' un vero blocco
-      // anti-burst, ritentarlo lo allunga. v2.21: daddy 3 tentativi con pausa
-      // crescente (test produzione 29/12: blip 503 del CDN per ~40s, a sprazzi).
+      // breve (400ms) recupera quasi sempre. s4u no: il suo 429 e' un vero
+      // blocco anti-burst, ritentarlo lo allunga.
       if (prov!=='s4u' && attempts<maxAttempts) {
-        await new Promise(rs=>setTimeout(rs, 350*attempts));
+        await new Promise(rs=>setTimeout(rs,400));
         continue;
       }
-      try { if (prov==='daddy' && ch) invalidatePlCacheForLoop(ch,prov); } catch (e) {}
       return R('upstream '+r.status,r.status,TXT());
     }
     // v13.8: validazione su OGNI tentativo se il corpo e' gia' in memoria
@@ -6703,15 +6332,27 @@ async function player(u,P,env) {
   const a=chAdapt.get(adaptKey(c.slug,c.prov||'daddy'))||chAdapt.get(adaptKey(c.slug,'daddy'))||
           chAdapt.get(adaptKey(c.slug,'vavoo'))||chAdapt.get(adaptKey(c.slug,'ntv'))||
           chAdapt.get(adaptKey(c.slug,'s4u'));
-  const sd=(a&&a.segDur)?a.segDur:4;
-  // v2.21: DELAY PIU' BASSO, misurato nel test browser 5 min (canali Daddy,
-  // segmenti da ~3.8s serviti in ~150ms dal worker): il player stava 12s
-  // dietro il live edge con buffer 5-12s. Ora sync = 2 segmenti con FONDO 8s,
-  // CAP 20s (era fondo 12, cap 25) e maxLat = sync+10 (era +15): ~4s in meno
-  // di ritardo, buffer 3-8s, il pump scalda i pezzi prima che il player li
-  // chieda. Se il player resta indietro oltre maxLat salta al bordo (1.5x).
-  const sync=Math.max(8,Math.min(20,Math.round(sd*2)));   // v2.21: 2 segmenti, fondo 8, CAP 20
-  const maxLat=sync+10;   // v2.21: sync+10 (era sync+15)
+  const sd=(a&&a.segDur)?a.segDur:9;
+  // v2.2: DELAY STABILITO + ZERO BLOCCHI. Misurato sul campo (worker locale,
+  // 25/12): il CDN sunshine impiega 12-21s PER SEGMENTO (TTFB 12-17s): con
+  // sync 4-8s il player chiedeva pezzi appena pubblicati = freddi = il buffer
+  // non si riempieva MAI = stallo ogni 3-4 segmenti, e maxLat sync+12 = 20s
+  // faceva scattare il SALTO al bordo (pezzo freddissimo) ogni ~1-2 minuti.
+  // Ora: sync = 2 SEGMENTI con FONDO 12s (i provider a pezzi corti tipo daddy
+  // 3.8s hanno pause upstream di 8-15s: 2x3.8=7.7s di buffer non bastavano,
+  // misurato nel test 100s: 2 stalli da pausa finestra; a 12s la pausa media
+  // e' assorbita), CAP 25s: ogni pezzo che il player chiede era pubblicato
+  // 12-40s prima e il pump lo ha gia' scaldato -> /seg istantaneo, buffer
+  // sempre pieno. maxLat = sync+15 resta il tetto D'EMERGENZA. Delay totale =
+  // lag fonte + sync: ~20-30s sulle fonti fresche (daddy/ntv/s4u), ~25-45s
+  // sul vavoo dal CDN lento (in cambio: zero blocchi).
+  // v2.15: sync = 1.5 SEGMENTI, fondo 10s CAP 16s (era 2 segmenti 12-25s) e
+  // maxLat = sync+12: il pezzo che il player chiede e' stato pubblicato
+  // ~10-16s prima e il pump lo ha gia' scaldato (il rischio 'pezzo freddo'
+  // che aveva fissato il fondo a 12s e' anche coperto dal warm d'ingresso
+  // allineato all'IDR). Delay totale = lag fonte + sync: 20-30s.
+  const sync=Math.max(10,Math.min(16,Math.round(sd*1.5)));   // v2.15: 1.5 segmenti, fondo 10, CAP 16 (era 2 segm. 12-25): obiettivo delay 20-30s
+  const maxLat=sync+12;   // v2.15: sync+12 (era +15): il salto d'emergenza resta dentro il target 20-30s
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${c.name}</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"><\/script>
@@ -6720,7 +6361,7 @@ video{width:100%;max-width:1200px;background:#000}
 .c{position:fixed;top:10px;left:10px;color:#fff;background:rgba(0,0,0,.85);padding:14px;border-radius:8px;font-size:12px;line-height:1.7;z-index:999}
 .ok{color:#4CAF50}.err{color:#f44336}.load{color:#FFC107}</style></head><body>
 <div class="c"><div><b>${c.name}</b></div>
-<div>${VER} | sync ${sync}s (2 segmenti) | delay = lag fonte + ${sync}s | cache ${SEG_CACHE_TTL}s</div>
+<div>${VER} | sync ${sync}s (1.5 segmenti) | delay = lag fonte + ${sync}s | ingresso allineato all'IDR | cache ${SEG_CACHE_TTL}s</div>
 <div id="st" class="load">Caricamento...</div><div id="q"></div><div id="bf"></div><div id="sn"></div><div id="pt"></div><div id="ur"></div><div id="dc"></div><div id="cx"></div></div>
 <video id="v" controls autoplay muted playsinline></video>
 <script>
@@ -7544,7 +7185,7 @@ function m3uGen(u,P) {
 }
 function uso(P) { return [VER,'',
     'PROVIDERS: s4u (Sports4U, via ponte) | ntv | vavoo | daddy','',
-    '  /live?ch=<slug>                provider FISSO del canale (nessun cambio provider)',
+    '  /live?ch=<slug>                provider FISSO del canale (alternative solo a fonte morta)',
     '  /live?ch=<slug>&nf=1           forza il resolve (salta le cache SWR)',
     '  /vlang                         v16.0: lingua audio + codec rilevati per canale vavoo',
     '  /s4u?ch=<slug>                 solo provider Sports4U (feed migliore)',
@@ -7554,14 +7195,12 @@ function uso(P) { return [VER,'',
     '  /ntv?ch=<slug> /vavoo?ch=<slug> /daddy?ch=<slug>   stanza provider singola',
     '  /live?ch=<slug>&strict264=1    forza H264 (CDN, se manca converte il PC)',
     '  /live?ch=<slug>&hevc=1          HEVC nativo: il PC locale NON viene usato',
-    'v2.22: Daddy = solo player 2 originale di dlstreams.pk (niente hdm1):',
-    '      ponte a IP fisso, poi catena diretta player 2.',
-    '      Segmenti rimontati a keyframe (PAT/PMT + SPS/PPS + IDR, H264 valido',
-    '      dal primo frame); nessuna ricodifica.',
-    '      Nessun cambio automatico di provider: ogni canale resta sul suo.',
-    '      Provider indipendenti: nessun provider usa i flussi di un altro.',
-    '      Fixer',
-    '      consigliato: local-fixer.mjs v2.9.',
+    'v2.14: niente piu\' cascata tra i canali: i probe del PC girano su una',
+    '      corsia separata (fixer v2.9) e i sondaggi degli altri provider',
+    '      partono UNO alla volta. Il verdetto e\' concealment-aware: i frame',
+    '      GRIGI non bastano, serve un keyframe REALE (e\' il caso Dazn 1 /',
+    '      Sky Sport 24 1080p). Vedi riga PROBE in /stats. Fixer consigliato:',
+    '      local-fixer.mjs v2.9 (con v2.8 funziona; con v2.7 resta v2.10).',
     '  /player?ch=<slug>              player: frag/MB/disc in tempo reale',
     '  /why?ch=<slug>                 tempi playlist e segmento + validazione (5 provider)',
     '  /diag?ch=<slug>                mostra se emette DISCONTINUITY',
