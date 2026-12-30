@@ -1,4 +1,15 @@
 // ============================================================================
+// TVNOW-CF v2.24 - CANALI NON-PC VIA S4U (PONTE) (30/12/2026)
+//   I canali del provider "pc" (partite.cc) restano quelli: nessuna modifica.
+//   I canali che NON sono su pc e che sports4u trasmette passano a prov:'s4u'
+//   (playlist e segmenti dal ponte): Sky Sport 24, Sky Sport MotoGP, Sky
+//   Cinema Uno/Action/Comedy/Romance/Suspense, Sky Atlantic, Sky Uno, Sky
+//   Arte, Rai 5, Rai Sport, Rai News 24, Italia 1, Nove.
+//   Aggiunti gli ID s4u (prov invariato) per: Sky Sport Football, Sky Cinema
+//   Collection/Family/Drama, Rai 4, La7, Canale 5, TV8 (su sports4u esistono
+//   ma al test rispondevano "provider ended": si provano con ?p=s4u).
+//   Il resto (nessun ID sports4u trovato) resta sul provider di prima.
+// ============================================================================
 // TVNOW-CF v2.23 - PARTITE.CC (streamhostingcdn.top) (30/12/2026)
 //   Nuovo provider "pc": canali Sky Sport (F1, Uno, Calcio, Arena, Basket,
 //   Max, MIX), DAZN 1, RSI La 2 via CDN streamhostingcdn.top.
@@ -265,7 +276,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.23';
+const VER = 'TVNOW-CF v2.24';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -768,7 +779,7 @@ function diagOk(u, env) {
 // sky-sport-football: rimappato su vavoo id 1989309231 (catalogo Italy,
 // verificato VIVO con test play3 -> CDN sunshine, 20/12/2026).
 const CHANNELS = [
-  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'vavoo', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
+  { slug:'sky-sport-24', name:'Sky Sport 24', prov:'s4u', s4u:'SkySport24.it', ntv:'869', vavoo:'sky sport 24', vv:'344556251909fe0b312736', daddy:'869', dl:'SkySport24IT', tvnow:'', vid6:'2775802255', vid7:'3445562519' },
   { slug:'sky-sport-uno', name:'Sky Sport Uno', prov:'pc', pc:'17', s4u:'SkySportUno.it', ntv:'461', vavoo:'sky sport uno', vv:'3192996672d2c923be0346', daddy:'461', dl:'SkySportUnoIT', tvnow:'', vid6:'210669162', vid7:'3192996672' },
   { slug:'sky-sport-calcio', name:'Sky Sport Calcio', prov:'pc', pc:'21', s4u:'SkySportCalcio.it', ntv:'870', vavoo:'sky sport calcio', vv:'449990998077a7691828f', daddy:'870', dl:'SkySportCalcioIT', tvnow:'', vid6:'1665920101', vid7:'449990998' },
   // v18.0: prov s4u->daddy (sports4u va SOLO via ponte, v1.0; Tennis/Basket/Max
@@ -778,11 +789,11 @@ const CHANNELS = [
   { slug:'sky-sport-basket', name:'Sky Sport Basket', prov:'pc', pc:'1', s4u:'SkySportBasket.it', ntv:'875', vavoo:'sky sport nba', vv:'3268253262aec282eb346', daddy:'875', dl:'', tvnow:'', vid6:'2711959620', vid7:'326825326' },
   { slug:'sky-sport-max', name:'Sky Sport Max', prov:'pc', pc:'9', s4u:'SkySportMax.it', ntv:'460', vavoo:'sky sport max', vv:'206632691678b853b73adb', daddy:'460', dl:'', tvnow:'', vid6:'2066326916', vid7:'' },
   { slug:'sky-sport-f1', name:'Sky Sport F1', prov:'pc', pc:'8', s4u:'SkySportF1.it', ntv:'577', vavoo:'sky sport f1', vv:'42467740561588897497f2', daddy:'577', dl:'SkySportF1IT', tvnow:'', vid6:'4246774056', vid7:'2289038972' },
-  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'vavoo', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
+  { slug:'sky-sport-motogp', name:'Sky Sport MotoGP', prov:'s4u', s4u:'SkySportMotoGP.it', ntv:'575', vavoo:'sky sport motogp', vv:'2090703806f47d7eb551ce', daddy:'575', dl:'SkySportMotoGPIT', tvnow:'', vid6:'3036316886', vid7:'2090703806' },
   { slug:'sky-sport-golf', name:'Sky Sport Golf', prov:'daddy', s4u:'SkySportGolf.it', ntv:'574', vavoo:'sky sport golf', vv:'729945219d6146597896a', daddy:'574', dl:'SkySportGolfIT', tvnow:'', vid6:'729945219', vid7:'2717740015' },
   // v1.0: ora via vavoo (era sul provider defunto); il catalogo vavoo Italy
   // ha il canale (LIVE DURING EVENTS ONLY), testato vivo.
-  { slug:'sky-sport-football', name:'Sky Sport Football', prov:'vavoo', s4u:'', ntv:'', vavoo:'sky sport football', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'1989309231' },
+  { slug:'sky-sport-football', name:'Sky Sport Football', prov:'vavoo', s4u:'SkySportFootball.it', ntv:'', vavoo:'sky sport football', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'1989309231' },
   // v2.23: nuovo canale Sky Sport MIX da partite.cc (stream 4).
   { slug:'sky-sport-mix', name:'Sky Sport MIX', prov:'pc', pc:'4', s4u:'', ntv:'', vavoo:'', vv:'', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'' },
   // v1.0: RIMOSSI dazn-2/3/4/10/11, dazn-zona, dazn-zona-serie-a, la7d
@@ -796,38 +807,38 @@ const CHANNELS = [
   { slug:'sky-calcio-251', name:'Sky Calcio 251', prov:'daddy', s4u:'', ntv:'871', vavoo:'', vv:'', daddy:'871', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-252', name:'Sky Calcio 252', prov:'daddy', s4u:'', ntv:'872', vavoo:'', vv:'', daddy:'872', dl:'', tvnow:'', vid6:'', vid7:'' },
   { slug:'sky-calcio-253', name:'Sky Calcio 253', prov:'daddy', s4u:'', ntv:'873', vavoo:'', vv:'', daddy:'873', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'vavoo', s4u:'', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
-  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'vavoo', s4u:'', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
-  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'vavoo', s4u:'', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
-  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', s4u:'', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'1759653413', vid7:'3525837057' },
-  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'vavoo', s4u:'', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
-  { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'daddy', s4u:'', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
-  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'daddy', s4u:'', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
-  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'vavoo', s4u:'', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
+  { slug:'sky-cinema-uno', name:'Sky Cinema Uno', prov:'s4u', s4u:'SkyCinemaUno.it', ntv:'860', vavoo:'', vv:'17596257388e83c18bb676', daddy:'860', dl:'', tvnow:'', vid6:'2872151911', vid7:'1759625738' },
+  { slug:'sky-cinema-action', name:'Sky Cinema Action', prov:'s4u', s4u:'SkyCinemaAction.it', ntv:'861', vavoo:'', vv:'2242741766a460e21385e6', daddy:'861', dl:'', tvnow:'', vid6:'3812796171', vid7:'1144128726' },
+  { slug:'sky-cinema-comedy', name:'Sky Cinema Comedy', prov:'s4u', s4u:'SkyCinemaComedy.it', ntv:'862', vavoo:'', vv:'3131104474771735b548ce', daddy:'862', dl:'', tvnow:'', vid6:'500203271', vid7:'3131104474' },
+  { slug:'sky-cinema-collection', name:'Sky Cinema Collection', prov:'vavoo', s4u:'SkyCinemaCollection.it', ntv:'859', vavoo:'', vv:'352583705711c4cbe44bbb', daddy:'859', dl:'', tvnow:'', vid6:'1759653413', vid7:'3525837057' },
+  { slug:'sky-cinema-romance', name:'Sky Cinema Romance', prov:'s4u', s4u:'SkyCinemaRomance.it', ntv:'864', vavoo:'', vv:'128126488561be9a87267f', daddy:'864', dl:'', tvnow:'', vid6:'2890008905', vid7:'1281264885' },
+  { slug:'sky-cinema-family', name:'Sky Cinema Family', prov:'daddy', s4u:'SkyCinemaFamily.it', ntv:'865', vavoo:'', vv:'32165161175e13c1d3f56a', daddy:'865', dl:'', tvnow:'', vid6:'415795144', vid7:'3216516117' },
+  { slug:'sky-cinema-drama', name:'Sky Cinema Drama', prov:'daddy', s4u:'SkyCinemaDrama.it', ntv:'867', vavoo:'', vv:'123553017707540030adf9', daddy:'867', dl:'', tvnow:'', vid6:'', vid7:'' },
+  { slug:'sky-cinema-suspense', name:'Sky Cinema Suspense', prov:'s4u', s4u:'SkyCinemaSuspense.it', ntv:'868', vavoo:'', vv:'3060043751014db62f5b06', daddy:'868', dl:'', tvnow:'', vid6:'1820997555', vid7:'3060043751' },
   { slug:'sky-crime', name:'Sky Crime', prov:'daddy', s4u:'', ntv:'863', vavoo:'', vv:'354961873760dbb54cfa7', daddy:'863', dl:'', tvnow:'', vid6:'354961873', vid7:'' },
   { slug:'sky-serie', name:'Sky Serie', prov:'daddy', s4u:'', ntv:'880', vavoo:'', vv:'83668011205f936fa3b65', daddy:'880', dl:'', tvnow:'', vid6:'836680112', vid7:'' },
-  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'1421393119', vid7:'1482866609' },
-  { slug:'sky-uno', name:'Sky Uno', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'2130523218', vid7:'322024849' },
-  { slug:'sky-arte', name:'Sky Arte', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'1806815496', vid7:'1902695925' },
+  { slug:'sky-atlantic', name:'Sky Atlantic', prov:'s4u', s4u:'SkyAtlantic.it', ntv:'', vavoo:'', vv:'1482866609814ff0b05ac7', daddy:'', dl:'', tvnow:'', vid6:'1421393119', vid7:'1482866609' },
+  { slug:'sky-uno', name:'Sky Uno', prov:'s4u', s4u:'SkyUno.it', ntv:'', vavoo:'', vv:'32202484989ac14421915', daddy:'', dl:'', tvnow:'', vid6:'2130523218', vid7:'322024849' },
+  { slug:'sky-arte', name:'Sky Arte', prov:'s4u', s4u:'SkyArte.it', ntv:'', vavoo:'', vv:'1902695925283bcfc576b0', daddy:'', dl:'', tvnow:'', vid6:'1806815496', vid7:'1902695925' },
   { slug:'rai-1', name:'RAI 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'122565375973a967da4f03', daddy:'', dl:'', tvnow:'', vid6:'875922788', vid7:'1225653759' },
   { slug:'rai-2', name:'RAI 2', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'246253359a81d94887441', daddy:'', dl:'', tvnow:'', vid6:'1939210164', vid7:'246253359' },
   { slug:'rai-3', name:'RAI 3', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'869117599e36bb7de752c', daddy:'', dl:'', tvnow:'', vid6:'1324733956', vid7:'869117599' },
-  { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4241820180', vid7:'2179822223' },
-  { slug:'rai-5', name:'RAI 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'3249873828', vid7:'3163380543' },
+  { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'Rai4.it', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4241820180', vid7:'2179822223' },
+  { slug:'rai-5', name:'RAI 5', prov:'s4u', s4u:'Rai5.it', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'3249873828', vid7:'3163380543' },
   { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
-  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
-  { slug:'rai-news-24', name:'RAI News 24', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'2272923972', vid7:'2239645272' },
-  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'775530063' },  // v2.10: nuovo id (7) dal catalogo 28/12 sera,
+  { slug:'rai-sport', name:'RAI Sport', prov:'s4u', s4u:'RaiSport.it', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
+  { slug:'rai-news-24', name:'RAI News 24', prov:'s4u', s4u:'RaiNews24.it', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'2272923972', vid7:'2239645272' },
+  { slug:'la7', name:'LA7', prov:'vavoo', s4u:'La7.it', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'775530063' },  // v2.10: nuovo id (7) dal catalogo 28/12 sera,
   // v2.9: LA7d Torna (rimossa v1.0: viveva solo sul provider defunto). Catalogo
   // 28/12: id generazione (6) vivo, test H264 1920x1080 audio ita.
   { slug:'la7d', name:'LA7d', prov:'vavoo', s4u:'', ntv:'', vavoo:'la 7 d', vv:'', daddy:'', dl:'', tvnow:'', vid6:'881846038', vid7:'' },
-  { slug:'italia-1', name:'Italia 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'italia 1', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'663536394', vid7:'' },
-  { slug:'canale-5', name:'Canale 5', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'1534161807', vid7:'1101559666' },
+  { slug:'italia-1', name:'Italia 1', prov:'s4u', s4u:'Italia1.it', ntv:'', vavoo:'italia 1', vv:'663536394520458805ef6', daddy:'', dl:'', tvnow:'', vid6:'663536394', vid7:'' },
+  { slug:'canale-5', name:'Canale 5', prov:'vavoo', s4u:'Canale5.it', ntv:'', vavoo:'', vv:'110155966670807e698f7d', daddy:'', dl:'', tvnow:'', vid6:'1534161807', vid7:'1101559666' },
   { slug:'20-mediaset', name:'20 Mediaset', prov:'vavoo', s4u:'', ntv:'', vavoo:'', vv:'313448120145a6443975e1', daddy:'', dl:'', tvnow:'', vid6:'1230338185', vid7:'' },
   { slug:'rete-4', name:'Rete 4', prov:'vavoo', s4u:'', ntv:'', vavoo:'rete 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4198218214', vid7:'2235732004' },
   { slug:'mediaset-extra', name:'Mediaset Extra', prov:'vavoo', s4u:'', ntv:'', vavoo:'mediaset extra', vv:'', daddy:'', dl:'', tvnow:'', vid6:'477466531', vid7:'3752182478' },
-  { slug:'tv8', name:'TV8', prov:'vavoo', s4u:'', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4038365720', vid7:'2706291008' },
-  { slug:'nove', name:'NOVE', prov:'vavoo', s4u:'', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'1574591400' },
+  { slug:'tv8', name:'TV8', prov:'vavoo', s4u:'Tv8.it', ntv:'', vavoo:'tv 8', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4038365720', vid7:'2706291008' },
+  { slug:'nove', name:'NOVE', prov:'s4u', s4u:'Nove.it', ntv:'', vavoo:'nove', vv:'', daddy:'', dl:'', tvnow:'', vid6:'867216452', vid7:'1574591400' },
   { slug:'rsi-la-1', name:'RSI La 1', prov:'vavoo', s4u:'', ntv:'', vavoo:'rsi la 1', vv:'22903950460d6b257bf610', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2290395046' },
   { slug:'rsi-la-2', name:'RSI La 2', prov:'pc', pc:'30', s4u:'', ntv:'', vavoo:'rsi la 2', vv:'3475299702c52e31a7073f', daddy:'', dl:'', tvnow:'', vid6:'3590183307', vid7:'3475299702' },
   { slug:'sportitalia', name:'Sportitalia', prov:'vavoo', s4u:'', ntv:'', vavoo:'sport italia', vv:'33428493134b007f2ed197', daddy:'', dl:'', tvnow:'', vid6:'', vid7:'2881739927' },
@@ -4621,7 +4632,7 @@ const SRC_DEAD_PATTERNS = {
   ntv:   /channel temporarily unavailable|ponte ntv ERRORE|playlist upstream unavailable|upstream error|upstream 5\d\d|ntv api 5\d\d|HTTP 5\d\d|temporarily banned|coda switch|pausa ban|FREEZE/i,   // v1.9: +FREEZE
   vavoo: /nessun backend italiano|backend non-live|nessun backend utilizzabile|solo backend H265|backend in ritardo|FREEZE/i,   // v1.9: anche 'nessun backend utilizzabile' (tutti morti), 'solo backend H265'/'backend in ritardo' (fallback stesso poll) e FREEZE
   daddy: /player 2 daddy non trovato|playlist KO dopo|ponte daddy ERRORE|solo H265|FREEZE/i,   // v1.9: +solo H265 +FREEZE
-  s4u:   /nessun feed|nessuna base ha servito|feed Sports4U HTTP 403|ponte s4u ERRORE/i
+  s4u:   /nessun feed|nessuna base ha servito|feed Sports4U HTTP 403|feed Sports4U HTTP 404|upstream 410|ponte s4u ERRORE/i   // v2.24: +404 canale assente, +410 'provider ended' (fonte KO -> fail-fast 45s + sonda ogni 5s)
 };
 function srcDeadVerdict(prov,msg) {
   const re=SRC_DEAD_PATTERNS[prov];
