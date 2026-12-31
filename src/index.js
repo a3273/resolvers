@@ -1,4 +1,25 @@
 // ============================================================================
+// TVNOW-CF v2.26 - MENO CARICO IN BACKGROUND, S4U SOLO VIA PONTE (31/12/2026)
+//   Obiettivo: niente blocchi e niente attese lunghe. I provider sono gli
+//   stessi (pc, s4u, vavoo, daddy, ntv) e le regole di scelta pure.
+//   1) AUTO-KEEPALIVE SUL TRAFFICO SPENTO: non parte piu' in background un
+//      giro di keepalive su ALTRI canali a ogni serve da cache. Era carico
+//      extra su ponte, provider e CPU mentre il canale guardato e' gia' su.
+//      Restano il cron (se configurato) e /cron?run=1 manuale.
+//   2) S4U: con il ponte configurato NON si prova piu' la catena diretta dal
+//      worker quando il ponte non serve. Il gate di sports4u blocca gli IP
+//      datacenter: la catena diretta costava 40-65s di attesa e altre
+//      richieste durante il blocco. Ora /live risponde subito (fail-fast).
+//      Senza ponte configurato la catena diretta resta come prima.
+//   3) PREFETCH SEGMENTI RIDOTTO: il pump scalda solo l'ultimo pezzo (niente
+//      pezzo previsto in piu'); il primo serve scalda gli ultimi 2 pezzi +
+//      1 previsto. Meno subrequest per richiesta = meno blocchi.
+//   4) SONDA ALTERNATI IN BACKGROUND SPENTA: dal v2.18 il verdetto del probe
+//      non cambia piu' il provider servito; le catene extra (resolve + 2MB di
+//      segmento per ogni provider del canale) erano solo peso.
+//   5) S4U: budget 65/70s ridotto a 35/40s (col ponte la playlist arriva in
+//      1-15s; senza ponte resta la catena diretta, invano lunga).
+// ============================================================================
 // TVNOW-CF v2.25 - S4U: PONTE KO IN COOLDOWN QUANDO RISPONDE 'fetch failed' (31/12/2026)
 //   Se il ponte risponde 200 + 'ponte s4u ERRORE: fetch failed' (o timeout)
 //   non e' la fonte s4u del canale ad essere KO, e' il ponte che non arriva
@@ -161,9 +182,9 @@ const STREAM_SEGS_MIN = 2*1024*1024;  // v17.0: sotto i 2MB buffer+validazione+c
 // 20s + playlist 12s > 22s del v13.0 (che uccideva la stanza a meta' con
 // 'The operation was aborted' - log del 14/12). Altri provider: 30s.
 const PROV_TIMEOUT_MS = 28000;    // budget per provider (s4u ha il suo, vedi sotto)
-const PROV_TIMEOUT_S4U = 65000;    // v13.1: solo s4u
+const PROV_TIMEOUT_S4U = 35000;    // v2.26: era 65000. Col ponte la playlist arriva in 1-15s
 const LIVE_DEADLINE_MS = 30000;   // v10.46: era 30s. v13.1: 30s per tutti
-const LIVE_DEADLINE_S4U = 70000;   // v13.1: solo s4u
+const LIVE_DEADLINE_S4U = 40000;   // v2.26: era 70000 (stessa ragione)
 const SEG_BUFFER_MAX = 24 * 1024 * 1024;
 const WARM_RESERVE = 14;
 const PREFETCH_SEGS = 3;
@@ -202,7 +223,7 @@ const QUICK_REFRESH_MS = 2500;
 // v1.2: auto-keepalive sul traffico PIU' PRUDENTE (consiglio consulente):
 // durante la visione NON deve rubare budget/CPU al pump del canale guardato.
 // false = OFF del tutto; true = fetta leggera (budget 6, 15s, 2 coppie).
-const AUTO_KA_ON_TRAFFIC = true;
+const AUTO_KA_ON_TRAFFIC = false;   // v2.26: spento (era true): niente keepalive in background durante la visione = meno carico e meno blocchi
 // v16: il resolve vavoo verifica AUDIO (descriptor ISO 639 nel PMT) e codec:
 // backend con audio sicuramente STRANIERO o H265 = respinto, si riparte con
 // un 302 play3 nuovo (altro backend). 'und' (nessun metadato) accettato.
@@ -284,7 +305,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.25';
+const VER = 'TVNOW-CF v2.26';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -1604,8 +1625,9 @@ function fireProbe(fk,ch,prov,sess,fc,head){
         // v2.14: sondaggio degli altri provider UNO ALLA VOLTA e con GATE
         // globale (max 1 catena ogni PROBE_ALT_COOLDOWN_MS per isolate): la
         // v2.13 partiva con 3-4 catene insieme a ogni nokey = cascata.
-        const now=Date.now();
-        if (now-PROBE_ALT_GATE>PROBE_ALT_COOLDOWN_MS) { PROBE_ALT_GATE=now; bg(probeAlternatesOf(ch,fc)); }
+        // v2.26: niente sondaggio in background degli altri provider: dal
+        // v2.18 il verdetto non cambia il provider servito e le catene extra
+        // (resolve + 2MB di segmento per provider) pesavano sul worker.
         return;
       }
       probeMemo.set(fk,{t:Date.now(),v:'off'});
@@ -2185,18 +2207,15 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
     // pump/quick, pieno a freddo.
     const light=!!(ctx&&(ctx.refresh||ctx.quick));
     if (light) {
+      // v2.26: tick del pump = scalda SOLO l'ultimo pezzo pubblicato.
       try {
         if (subFree(12)) bg(() => warmSeg(absSegUrl(published[published.length-1].url,baseUrl),ctx));
-      } catch (e) {}
-      try {
-        const nx=predictNextSeg(published[published.length-1].url,baseUrl);
-        if (nx) bg(() => warmSeg(nx,ctx));
       } catch (e) {}
     } else {
     // v1.0: si preparano i pezzi pubblicati (quelli che il player chiede per
     // partire) e, per vavoo, anche i 2 SUCCESSIVI previsti: il suo CDN
     // sunshine impiega 8-12s sul primo byte, il warm anticipa il bordo.
-    const toWarm = published;
+    const toWarm = published.slice(-2);   // v2.26: ultimi 2 pezzi (era tutta la finestra)
     // v10.46: awaitFirst sync RIMOSSO (attendeva il primo pezzo a OGNI serve,
     // anche sui refresh = scatti). v1.7: ripristinato SOLO qui (ramo primo
     // serve a freddo: i tick del pump/emergency passano dal ramo light), con
@@ -2221,7 +2240,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
       // prima che il player li chieda. v1.0: vavoo +2 (CDN sunshine lento:
       // il pezzo dopo deve essere GIA' in cache quando il player arriva al
       // bordo), gli altri +1.
-      const chainN = prov==='vavoo' ? 2 : 1;
+      const chainN = 1;   // v2.26: un solo pezzo previsto (vavoo era 2)
       let cur = published[published.length-1].url;
       for (let k=0;k<chainN;k++) {
         const nx=predictNextSeg(cur,baseUrl);
@@ -4979,14 +4998,20 @@ async function live(u,P,env,legacy) {
         }
         if (!whyMsg) whyMsg='s4u ponte: tutti in cooldown o falliti';
         cbRecordFail(c.slug,'s4u');
+        // v2.26: con il ponte configurato NON si prova la catena diretta dal
+        // worker. Il gate di sports4u blocca gli IP datacenter (403 'Not
+        // available from here'): la catena diretta aggiungeva 40-65s di
+        // attesa e altre richieste durante il blocco. Fail-fast.
+        log('s4u '+c.slug+': ponte non disponibile, niente catena diretta (fail-fast)');
+        return null;
         }
-        // v2.15: niente resa. Se il ponte non ha servito (es. 410
-        // 'the provider ended this channel' intermittente, o cooldown) si
-        // prova la catena DIRETTA S4U (stesso provider, nessun altro
-        // provider): e' l'unica fonte indipendente pulita per i canali
-        // corrotti, non si puo' lasciare il canale al buio per un 410.
-        log('s4u '+c.slug+' ponte non disponibile: provo DIRETTO dal worker (stesso provider)');
+        // v2.26: ponte configurato ma in pausa (sports4u ha bloccato l'IP del
+        // ponte): fail-fast anche qui, niente catena diretta.
+        if (!whyMsg) whyMsg='s4u ponte: in pausa (sports4u ha bloccato l\'IP del ponte)';
+        log('s4u '+c.slug+' ponte in pausa: niente catena diretta (fail-fast)');
+        return null;
       }
+      // v2.26: qui si arriva SOLO se non c'e' nessun ponte configurato.
       if (s4uBlocked()) { log('s4u '+c.slug+' saltato: blocco anti-burst attivo'); return null; }
       try {
         const feeds=await s4uStreams(c.s4u);
