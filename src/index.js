@@ -1,4 +1,12 @@
 // ============================================================================
+// TVNOW-CF v2.25 - S4U: PONTE KO IN COOLDOWN QUANDO RISPONDE 'fetch failed' (31/12/2026)
+//   Se il ponte risponde 200 + 'ponte s4u ERRORE: fetch failed' (o timeout)
+//   non e' la fonte s4u del canale ad essere KO, e' il ponte che non arriva
+//   a s4u. Prima il worker lo considerava VIVO e riprovava il ponte a ogni
+//   richiesta, perdendo 5-10s prima del diretto. Ora vale come KO del ponte:
+//   dopo 3 KO di fila il ponte va in cooldown 90s e /live passa subito al
+//   diretto. Gli altri errori (403/404/410/429) restano 'fonte KO' come prima.
+// ============================================================================
 // TVNOW-CF v2.24 - CANALI NON-PC VIA S4U (PONTE) (30/12/2026)
 //   I canali del provider "pc" (partite.cc) restano quelli: nessuna modifica.
 //   I canali che NON sono su pc e che sports4u trasmette passano a prov:'s4u'
@@ -276,7 +284,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.24';
+const VER = 'TVNOW-CF v2.25';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -826,7 +834,7 @@ const CHANNELS = [
   { slug:'rai-4', name:'RAI 4', prov:'vavoo', s4u:'Rai4.it', ntv:'', vavoo:'rai 4', vv:'', daddy:'', dl:'', tvnow:'', vid6:'4241820180', vid7:'2179822223' },
   { slug:'rai-5', name:'RAI 5', prov:'s4u', s4u:'Rai5.it', ntv:'', vavoo:'rai 5', vv:'', daddy:'', dl:'', tvnow:'', vid6:'3249873828', vid7:'3163380543' },
   { slug:'rai-4k', name:'RAI 4K', prov:'vavoo', s4u:'', ntv:'', vavoo:'rai 4k', vv:'2049087681c31592c6b362', daddy:'', dl:'', tvnow:'', vid6:'2049087681', vid7:'' },
-  { slug:'rai-sport', name:'RAI Sport', prov:'s4u', s4u:'RaiSport.it', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
+  { slug:'rai-sport', name:'RAI Sport', prov:'vavoo', s4u:'RaiSport.it', ntv:'', vavoo:'', vv:'843891896d79f7a764c19', daddy:'882', dl:'RAISportIT', tvnow:'', vid6:'2924135092', vid7:'551730224' },
   { slug:'rai-news-24', name:'RAI News 24', prov:'s4u', s4u:'RaiNews24.it', ntv:'', vavoo:'rai news 24', vv:'', daddy:'', dl:'', tvnow:'', vid6:'2272923972', vid7:'2239645272' },
   { slug:'la7', name:'LA7', prov:'vavoo', s4u:'La7.it', ntv:'', vavoo:'', vv:'7755300630832713e7adb', daddy:'855', dl:'LA7', tvnow:'', vid6:'2143522071', vid7:'775530063' },  // v2.10: nuovo id (7) dal catalogo 28/12 sera,
   // v2.9: LA7d Torna (rimossa v1.0: viveva solo sul provider defunto). Catalogo
@@ -3097,7 +3105,11 @@ async function bridgePlaylist(base,qs,ua,msTot) {
     // ritento non serve (la fonte l'ha gia' detto), si propaga marcato.
     if (r.ok&&isPonteSrcErr(txt)) {
       const e=new Error(String(txt).replace(/\s+/g,' ').slice(0,140));
-      e.ponteAlive=true; throw e;
+      // v2.25: 'fetch failed'/timeout del ponte verso s4u = PONTE KO, non
+      // fonte KO: il ponte va in cooldown (3 KO) e /live passa subito al
+      // diretto senza aspettare 5-10s a ogni richiesta.
+      if (!/fetch failed|timeout|aborted|ECONN|socket hang/i.test(String(txt))) e.ponteAlive=true;
+      throw e;
     }
     err='HTTP '+r.status+' '+String(txt||'').replace(/\s+/g,' ').slice(0,120);
   } catch (e) { if (e&&e.ponteAlive) throw e; err=(e&&e.message)||String(e); }
