@@ -1,4 +1,38 @@
 // ============================================================================
+// TVNOW-CF v2.28 - AVVIO PIU' LEGGERO PER TUTTI I PROVIDER (31/12/2026)
+//   PROBLEMA VISTO (test 31/12 ore 22:30, tutti i provider): all'apertura di
+//   un canale il worker faceva partire PIU' CATENE INSIEME. Oltre a quella
+//   in linea (quella che serve la playlist) partivano subito: il prewarm in
+//   background, il primo tick del pump e altri 3-4 warm di segmenti. Il
+//   player aspettava il primo pezzo mentre il worker e la fonte lavoravano
+//   su 3 catene uguali: avvio lento e blocchi iniziali su ogni provider.
+//   1) PREWARM IN BACKGROUND ALL'APERTURA RIMOSSO da live(): era una seconda
+//      catena provider identica a quella in linea, partita nello stesso
+//      istante. Resta il prewarm della pagina /player (arriva 0,3-1s prima).
+//   2) PUMP: prima di ogni tick aspetta UNA cadence. Il primo tick partiva
+//      subito dopo il serve in linea = una terza catena provider in gara.
+//   3) WARM A FREDDO: in linea si aspetta solo il pezzo di partenza (tetto
+//      2s). In background si scalda SOLO l'ultimo pezzo (niente pezzo
+//      previsto, niente secondo warm). Meno richieste all'avvio.
+//   Il resto (s4u 6 segmenti e playlist fresca di v2.27, provider, regole)
+//   resta com'e'.
+// ============================================================================
+// TVNOW-CF v2.27 - S4U: PLAYLIST SEMPRE FRESCA (NIENTE BLOCCHI, MENO DELAY) (31/12/2026)
+//   PROBLEMA VISTO (test 31/12 ore 22:00, canali s4u via ponte): con segmenti
+//   da 2s il worker serviva la STESSA playlist per 10-12s (cache worker 1,5s
+//   + cache ponte 3s + pump ogni 5s). Il player finiva i 4 segmenti (8s) e
+//   restava fermo finche' non arrivava la playlist nuova: blocco a ~6-8s
+//   dall'avvio, e a ogni giro il ritardo aumentava.
+//   1) S4U con tempi da segmento da 2s: cache worker 1,5s (era 5s), cache
+//      ponte nel worker 1,5s (era 6s), pump ogni 2s (era 5s), grazia 8s (era
+//      25s), stale di emergenza 10s (era 30s). La playlist ora avanza ogni
+//      ~2s, come la fonte.
+//   2) FINESTRA S4U 6 SEGMENTI (era 4): 12s di margine per il player.
+//   3) START S4U a -2 SEGMENTI (target*2, max 6s): prima era -6s fissi, il
+//      player partiva 3 segmenti dietro il bordo. Ora 4s (2 segmenti).
+//   4) PLAYER /player: sync minimo 4s (era 8s = 4 segmenti da 2s). Resta
+//      2 segmenti per tutti (8s con segmenti da 4s).
+// ============================================================================
 // TVNOW-CF v2.26 - MENO CARICO IN BACKGROUND, S4U SOLO VIA PONTE (31/12/2026)
 //   Obiettivo: niente blocchi e niente attese lunghe. I provider sono gli
 //   stessi (pc, s4u, vavoo, daddy, ntv) e le regole di scelta pure.
@@ -204,13 +238,13 @@ const PL_STALE_MS = 2000;
 //   PL_FRESH:   eta' per servire senza toccare il pump (gia' in corsa)
 //   PL_GRACE:   eta' massima per servere comunque (il pump sta arrivando);
 //               oltre si rivalida in linea (cold start o guasto vero)
-const PL_CADENCE = { vavoo:2500, daddy:2500, ntv:2500, s4u:5000, pc:2500 };  // v1.4: delay minimo (single-flight sul ponte)
-const PL_FRESH   = { vavoo:2500, daddy:2500, ntv:2500, s4u:5000, pc:2500 };
+const PL_CADENCE = { vavoo:2500, daddy:2500, ntv:2500, s4u:2000, pc:2500 };   // v2.27: s4u 2000 (segmenti da 2s; era 5000)  // v1.4: delay minimo (single-flight sul ponte)
+const PL_FRESH   = { vavoo:2500, daddy:2500, ntv:2500, s4u:1500, pc:2500 };   // v2.27: s4u 1500 (era 5000)
 // v1.1: grace per provider quando l'upstream e' lento. Il WARM-KEEP estende
 // tutto a 45s: finche' esiste una playlist buona <=45s il poll NON va in
 // linea, NON cambia provider e NON risponde 503 (il muro dei 30s era anche
 // questo: la grazia scadeva prima che il nuovo pump rinfrescasse).
-const PL_GRACE   = { vavoo:12000, daddy:20000, ntv:20000, s4u:25000, pc:20000 };  // v1.4: eta' VERA servibile (vavoo 12s: vita del token)
+const PL_GRACE   = { vavoo:12000, daddy:20000, ntv:20000, s4u:8000, pc:20000 };   // v2.27: s4u 8s (era 25s: playlist da 8s vecchia = player fermo)  // v1.4: eta' VERA servibile (vavoo 12s: vita del token)
 // v1.1: eta' massima per servire comunque una playlist buona mentre il
 // mini-pump rinfresca in background (era = PL_GRACE: troppo corto).
 const WARM_KEEP_MS = 20000;   // v1.4: era 45s. Oltre, i segmenti della finestra sono morti (404 = freeze)
@@ -219,6 +253,7 @@ const WARM_KEEP_MS = 20000;   // v1.4: era 45s. Oltre, i segmenti della finestra
 // prova un quick refresh da 2.5s e se non torna serve comunque l'ultima
 // finestra buona (i segmenti restano validi: /seg rinnova i token).
 const EMERGENCY_STALE_MS = 30000;   // v1.4: era 75s. Oltre, si serve in linea o 503 pulito
+const S4U_STALE_MAX_MS = 10000;     // v2.27: s4u (segmenti da 2s) non si serve mai una playlist di oltre 10s
 const QUICK_REFRESH_MS = 2500;
 // v1.2: auto-keepalive sul traffico PIU' PRUDENTE (consiglio consulente):
 // durante la visione NON deve rubare budget/CPU al pump del canale guardato.
@@ -305,7 +340,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.26';
+const VER = 'TVNOW-CF v2.28';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -2232,24 +2267,11 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
         warmSeg(absSegUrl(startPiece.url,baseUrl),ctx).catch(()=>{}),
         new Promise(r=>setTimeout(r,2000))
       ]); } catch (e) {}
-    for (const s of toWarm) {
-      try { bg(() => warmSeg(absSegUrl(s.url,baseUrl),ctx)); } catch (e) {}
-    }
-    try {
-      // v13.7: il worker PREVEDE i segmenti successivi e li mette in cache
-      // prima che il player li chieda. v1.0: vavoo +2 (CDN sunshine lento:
-      // il pezzo dopo deve essere GIA' in cache quando il player arriva al
-      // bordo), gli altri +1.
-      const chainN = 1;   // v2.26: un solo pezzo previsto (vavoo era 2)
-      let cur = published[published.length-1].url;
-      for (let k=0;k<chainN;k++) {
-        const nx=predictNextSeg(cur,baseUrl);
-        if (!nx) break;
-        bg(() => warmSeg(nx,ctx));
-        cur=nx;
-      }
-    } catch (e) {}
-    try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}   // v1.7: sempre (zap rimosso)
+    // v2.28: in BACKGROUND si scalda SOLO l'ultimo pezzo (quello che il player
+    // chiede dopo). Prima partivano anche il pezzo previsto e il secondo warm:
+    // 3-4 fetch in piu' proprio mentre il player aspetta il primo segmento.
+    try { const lastP=published[published.length-1]; if (lastP && lastP!==toWarm[0]) bg(() => warmSeg(absSegUrl(lastP.url,baseUrl),ctx)); } catch (e) {}
+    try { bg(() => probeH265(slug,prov,absSegUrl(published[published.length-1].url,baseUrl),ctx)); } catch (e) {}
     }
   }
   // v13.5: SPORTS4U - il biglietto e' legato a chi lo chiede. Se il segmento
@@ -3082,7 +3104,7 @@ const BRIDGE_RETRY_MS=1200;
 // passo di 6s: e' il provider fragile anti-burst e il suo ponte e' lento
 // (14-15s per playlist, misurati): il pump lo chiama senza fretta.
 const BRIDGE_FRESH_MS=2000;
-const BRIDGE_S4U_FRESH_MS=6000;
+const BRIDGE_S4U_FRESH_MS=1500;   // v2.27: era 6000 (segmenti s4u da 2s: la playlist del ponte si riprende ogni ~2s)
 const BRIDGE_GRACE_MS=45000;    // v17.0: ponte KO -> ultima playlist buona (segmenti ancora vivi)
 // v14.23: il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma
 // il canale/fonte e' KO (410 provider ended, 503 loro, ban NTV...). Quello NON
@@ -3197,7 +3219,7 @@ function bridgeStateText() {
 // (spesso 4-8 segmenti): un player che non onora EXT-X-START partiva fino a
 // N-1 segmenti dietro il live. Qui si tengono gli ultimi K, MEDIA-SEQUENCE
 // scalata del numero di pezzi tolti e START negativo (live edge).
-function bridgeTrimPl(txt, keepN) {
+function bridgeTrimPl(txt, keepN, isS4u) {
   try {
     txt=String(txt);
     if (/#EXT-X-STREAM-INF/.test(txt)) return txt;   // master: intoccabile
@@ -3232,7 +3254,7 @@ function bridgeTrimPl(txt, keepN) {
     // sono gia' caldi (scaldati dal pump alla pubblicazione). v. rewriteMediaPl.
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10;   // v2.21: -6/-9s (era -8/-12)
+    const off=isS4u?(Math.round(Math.min(6,Math.max(2,target*2))*10)/10):(Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10);   // v2.27: s4u -2 segmenti (4s con target 2s); gli altri come prima
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -4751,6 +4773,7 @@ function swrPoll(spec) {
     st.running=true;
     st.gen++;
     st.ticks=0;
+    st.lastTick=now;   // v2.28: il primo tick arriva dopo una cadence (v. loop)
     const gen=st.gen;
     const MAXTICKS=(spec.cadence>=5000)?4:8;   // ~20s per evento, ben dentro la vita dell'evento
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -4765,6 +4788,15 @@ function swrPoll(spec) {
       // ~3 subrequest per tick leggero (playlist + 1-2 warm).
       let errs=0, pumpBudget=24;
       while (SWR_PUMP.get(spec.key)===st && st.gen===gen) {
+        // v2.28: PRIMA SI ASPETTA UNA CADENCE. Il primo tick partiva subito
+        // dopo il serve in linea = una SECONDA catena provider nello stesso
+        // istante (insieme al prewarm) = avvio lento e blocchi all'apertura.
+        await sleep(spec.cadence*(errs?2:1));
+        if (SWR_PUMP.get(spec.key)!==st || st.gen!==gen) break;
+        // v1.7: anti-zapping RIMOSSO (v. header): il pump resta attivo finche'
+        // il canale e' guardato (ultimi 15s di servizio).
+        if (Date.now()-(st.lastServe||0)>15000) break;   // canale non piu' guardato (valore del file utente stabile)
+        if (st.ticks>=MAXTICKS) break;             // v1.1: MAI loop infiniti (morivano a ~30s col waitUntil)
         st.lastTick=Date.now();
         st.ticks++;
         segStat.bgRefresh++;
@@ -4780,11 +4812,6 @@ function swrPoll(spec) {
           segStat.pumpErr=(segStat.pumpErr||0)+1;
           if (errs>=2) break;
         }
-        // v1.7: anti-zapping RIMOSSO (v. header): il pump resta attivo finche'
-        // il canale e' guardato (ultimi 15s di servizio).
-        if (Date.now()-(st.lastServe||0)>15000) break;   // canale non piu' guardato (valore del file utente stabile)
-        if (st.ticks>=MAXTICKS) break;             // v1.1: MAI loop infiniti (morivano a ~30s col waitUntil)
-        await sleep(spec.cadence*(errs?2:1));      // v1.2: attesa raddoppiata dopo un KO
       }
       st.running=false;   // libero SUBITO: il poll successivo riarma su un evento NUOVO
     });
@@ -4911,7 +4938,7 @@ async function live(u,P,env,legacy) {
         }
       }
     } catch (e) {}
-    const out=bridgeTrimPl(txt, 4);   // v1.4: finestra 4 segmenti per tutti (2 davanti al player)
+    const out=bridgeTrimPl(txt, chosen==='s4u'?6:4, chosen==='s4u');   // v2.27: s4u 6 segmenti da 2s = 12s di margine (prima 4 = 8s)
     // v1.5: se la fonte e' stata dichiarata MORTA (finestra congelata 2 volte)
     // la finestra congelata NON torna in plCache/lastWin: il poll dopo non la
     // ri-servirebbe 'fresca'. Si serve comunque questa risposta (meglio di
@@ -5657,9 +5684,10 @@ async function live(u,P,env,legacy) {
       let ent0=plCache.get(ck0);
       if (!ent0) { const api0=await plApiGet(ck0); if (api0) { ent0=api0; plCache.set(ck0,api0); } }
       if (!ent0) continue;
-      if (srcDeadHit(c.slug,prov0) && Date.now()-ent0.t>EMERGENCY_STALE_MS) continue;
+      const staleMax0=(prov0==='s4u')?S4U_STALE_MAX_MS:EMERGENCY_STALE_MS;   // v2.27
+      if (srcDeadHit(c.slug,prov0) && Date.now()-ent0.t>staleMax0) continue;
       const age0=Date.now()-ent0.t;
-      if (age0<=EMERGENCY_STALE_MS) { emergency={prov0,ent0,age0}; break; }
+      if (age0<=staleMax0) { emergency={prov0,ent0,age0,staleMax0}; break; }
     }
     if (emergency) {
       swrPoll(pumpSpecOf(emergency.prov0));
@@ -5668,7 +5696,7 @@ async function live(u,P,env,legacy) {
         const quick=await withTimeout(provs[emergency.prov0]({quick:true}),QUICK_REFRESH_MS,emergency.prov0+' quick');
         if (quick) return quick;
       } catch (e) {}
-      const outEm=antiRewindServe(winKey,emergency.ent0,EMERGENCY_STALE_MS);
+      const outEm=antiRewindServe(winKey,emergency.ent0,emergency.staleMax0||EMERGENCY_STALE_MS);
       segStat.swrServe++;
       segStat.emergencyServe=(segStat.emergencyServe||0)+1;
       log('emergency serve stale '+ckOf(emergency.prov0)+' eta '+Math.round(emergency.age0/1000)+'s');
@@ -5676,20 +5704,11 @@ async function live(u,P,env,legacy) {
     }
   }
 
-  // v10.41: prewarm SOLO se non c'e' vincitore recente (mai durante il play)
-  // v13.0: solo il provider FISSO del canale; MAI su s4u (rate limit /
-  // anti-burst: il prefetch bg alimenta i blocchi upstream).
-  // v2.3: daddy RIAMMESSO: il budget e' per catena (niente contatore globale)
-  // e il resolve e' single-flight: il prewarm bg e la catena inline del loop
-  // sotto condividono la STESSA promessa (zero doppie catene).
-  if (!lw && chosen!=='s4u') {
-    const k=cbKey(c.slug,chosen);
-    const st=plState.get(k);
-    const needsWarm=!st||Date.now()-st.t>1500;
-    if (needsWarm&&SUB_BUDGET>5) {
-      bg(async()=>{ try { const fn=provs[chosen]; if (fn) await fn({warm:true}); } catch (e) {} });
-    }
-  }
+  // v2.28: PREWARM IN BACKGROUND ALL'APERTURA RIMOSSO. Partiva solo su
+  // isolate nuovo (lw assente) e faceva partire una SECONDA catena provider
+  // identica a quella in linea, nello stesso istante: avvio lento e doppie
+  // richieste alla fonte su OGNI provider. La catena in linea qui sotto e'
+  // l'unica che serve la playlist. (Il prewarm della pagina /player resta.)
 
   // v10.46: stanza esclusiva non ha bisogno di awaitFirst (nessun fallback che aspetta)
   const awaitFirst=false;
@@ -6898,7 +6917,7 @@ async function player(u,P,env) {
   // CAP 20s (era fondo 12, cap 25) e maxLat = sync+10 (era +15): ~4s in meno
   // di ritardo, buffer 3-8s, il pump scalda i pezzi prima che il player li
   // chieda. Se il player resta indietro oltre maxLat salta al bordo (1.5x).
-  const sync=Math.max(8,Math.min(20,Math.round(sd*2)));   // v2.21: 2 segmenti, fondo 8, CAP 20
+  const sync=Math.max(4,Math.min(20,Math.round(sd*2)));   // v2.27: 2 segmenti, fondo 4 (s4u 2s -> 4s), CAP 20
   const maxLat=sync+10;   // v2.21: sync+10 (era sync+15)
   const html=`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
