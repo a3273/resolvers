@@ -1,4 +1,40 @@
 // ============================================================================
+// TVNOW-CF v2.33 - NIENTE RITORNI INDIETRO TRA ISOLATE, MENO ATTESE, MENO BUCHI (02/01/2027)
+//   MISURE in produzione sulla v2.32 (sonda 120 s, 8 canali, playlist ogni
+//   0,6 s + download e analisi di ogni segmento):
+//   - Il ritorno indietro c'era ANCORA: vavoo arena 9 volte (5 pezzi = ~10 s),
+//     daddy 870 4 volte (2 pezzi), vavoo calcio 2, vavoo 24 1. Causa: la
+//     chiave del flusso nella guardia condivisa conteneva l'HOST del CDN.
+//     Misurato: due isolate risolvono lo stesso canale da due sottodomini
+//     CDN diversi (stesso percorso) -> la finestra vecchia sembrava "fonte
+//     nuova" e veniva accettata; le due finestre si sovrascrivevano.
+//   - Blocchi: vavoo sky-sport-24 ha risposto 503 per ~8 s (poi playlist,
+//     poi 503): quando il provider e' KO si buttava via l'ultima finestra
+//     buona e usciva la schermata di errore; il fail-fast vavoo durava 20 s
+//     (nessun nuovo tentativo per 20 s).
+//   - Playlist aggiornata a strappi: il pump fa 8 tick e poi si ferma; al
+//     riarmo dormiva una cadence PRIMA e una DOPO il giro = ~5 s senza
+//     aggiornamenti ogni ~20 s (il player rivede la stessa playlist, il bordo
+//     resta fermo). Inoltre daddy/vavoo venivano ripresi ogni 2,5 s.
+//   - Segmenti: il contenuto resta regolare (PTS avanti, nessun ritorno).
+//   FIX v2.33:
+//   1) monoServe: la decisione non usa piu' l'host (ne' la chiave): stessa
+//      fascia di numeri (>=85%) e arretramento <= cap = stessa diretta ->
+//      si serve la finestra piu' nuova gia' vista da QUALSIASI isolate.
+//      "Stuck": se la finestra piu' nuova non avanza da troppo si accetta la
+//      proposta (una fonte nuova non resta bloccata). Chiave del flusso =
+//      solo percorso (senza host).
+//   2) Prima del 503: si serve l'ultima finestra buona (monoMem/Cache API,
+//      <75 s). vavoo fail-fast 20 s -> 6 s. Niente schermata di errore per
+//      singhiozzi di pochi secondi.
+//   3) Pump continuo: controllo dei tick PRIMA di dormire e riarmo con primo
+//      tick immediato dopo un giro completo (niente buchi da ~5 s).
+//      Cadenza daddy/vavoo 2500 -> 1800 ms; playlist dal ponte fresco 2,0 s ->
+//      1,2 s; cache playlist daddy/vavoo 2,5 s -> 1,6 s: il bordo arriva al
+//      player prima (meno ritardo, aggiornamenti piu' regolari).
+//   NON toccati: START (cuscino anti-blocco: vavoo -20 s, daddy ~-8 s),
+//   segmenti, formato a pezzi/classico, provider.
+// ============================================================================
 // TVNOW-CF v2.32 - LA PLAYLIST NON TORNA PIU' INDIETRO (02/01/2027)
 //   CAUSA misurata in produzione sulla v2.31 (sonda 120 s, 8 canali, playlist
 //   ogni 0,6 s + download e analisi PTS di OGNI segmento nuovo):
@@ -346,7 +382,7 @@ const PL_STALE_MS = 2000;
 //   PL_FRESH:   eta' per servire senza toccare il pump (gia' in corsa)
 //   PL_GRACE:   eta' massima per servere comunque (il pump sta arrivando);
 //               oltre si rivalida in linea (cold start o guasto vero)
-const PL_CADENCE = { vavoo:2500, daddy:2500, ntv:2500, s4u:2000, pc:2500 };   // v2.27: s4u 2000 (segmenti da 2s; era 5000)  // v1.4: delay minimo (single-flight sul ponte)
+const PL_CADENCE = { vavoo:1800, daddy:1800, ntv:2500, s4u:2000, pc:2500 };   // v2.27: s4u 2000 (segmenti da 2s; era 5000)  // v2.33: vavoo/daddy 1800 (pezzi da 2-4s: il bordo arriva prima)
 const PL_FRESH   = { vavoo:2500, daddy:2500, ntv:2500, s4u:1500, pc:2500 };   // v2.27: s4u 1500 (era 5000)
 // v1.1: grace per provider quando l'upstream e' lento. Il WARM-KEEP estende
 // tutto a 45s: finche' esiste una playlist buona <=45s il poll NON va in
@@ -419,10 +455,11 @@ function vavooBadKey(u) {
   } catch (e) { return String(u); }
 }
 const PLAYLIST_FRESH_MS = 2500;  // v1.0: allineato alla cadence del pump (era 1.2s: ogni poll rifaceva la fetch)
+const DADDY_PL_FRESH_MS = 1600;  // v2.33: pump daddy a 1800 ms -> cache fetch 1600 (era 2500)
 // v1.0: vavoo = cadence del pump (2.5s, era 4.5s con refresh 3.5s): il CDN
 // sunshine e' lento (2-6s, picchi 21s) ma il poll del player non se ne accorge
 // perche' e' sempre un hit di cache.
-const VAVOO_PL_FRESH_MS = 2500;
+const VAVOO_PL_FRESH_MS = 1600;   // v2.33: era 2500 (pump vavoo a 1800 ms)
 const PL_BUST_MS = 1000;
 const RESOLVE_BUDGET = 8000, STATE_STALE_TTL = 8*60*1000;  // v10.45: 8s
 const CB_FAIL_WIN = 60*1000, CB_FAIL_TH = 4, CB_COOLDOWN = 3*1000;  // v10.46: era 5s. Riprende piu' in fretta
@@ -448,7 +485,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.32';
+const VER = 'TVNOW-CF v2.33';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -1834,17 +1871,22 @@ async function alignedHold(ck) {
 // classico usa URL /seg?v=...: il testo non basta).
 function isAlignedTxt(t) { return String(t || '').indexOf('#TVNOW-FMT:A') >= 0; }
 // v2.32: FINESTRA PIU' NUOVA CONDIVISA TRA ISOLATE (anti-rewind globale).
-// Misurato in produzione il 02/01 (120 s per canale, 8 canali): la stessa URL
-// /live alternava due finestre, una piu' vecchia dell'altra (vavoo: 5 pezzi =
-// 1 segmento sorgente; daddy: 2-12 pezzi = fino a ~23 s). Il contenuto dei
-// segmenti e' regolare (PTS sempre avanti): il difetto era la playlist che
-// tornava indietro. Qui, per ogni chiave canale: ultima finestra servita
-// (SN piu' alto + testo) in Cache API; se sta per uscire una finestra piu'
-// vecchia dello STESSO flusso si serve quella piu' nuova.
+// v2.33: la chiave del flusso NON contiene piu' l'host del CDN (misurato in
+// produzione il 02/01 su sky-sport-arena vavoo: due isolate risolvono lo
+// stesso canale da due sottodomini CDN diversi - stesso percorso - quindi la
+// finestra vecchia sembrava "fonte nuova" e veniva accettata, e le due
+// finestre si sovrascrivevano a vicenda ogni poll). Ora la decisione non
+// dipende nemmeno dalla chiave: se il numero di sequenza e' nella stessa
+// fascia (>=85% dell'ultimo) e arretra di poco (<= cap) e' la stessa
+// diretta -> si serve sempre la finestra piu' nuova.
+// "Stuck": se la finestra piu' nuova non avanza da troppo (adv), la proposta
+// viene accettata (una fonte nuova con numeri piu' bassi non resta bloccata).
 const MONO_BASE = 'https://plcache.internal/newest?key=';
 const MONO_TTL = 180000;
-const MONO_MAXDROP = { daddy: 24, vavoo: 40 };   // quanto puo' arretrare una finestra dello stesso flusso
-const monoMem = new Map();          // ck -> { k, sn, txt, t }
+const MONO_MAXDROP = { daddy: 24, vavoo: 40 };   // quanto puo' arretrare una finestra della stessa diretta
+const MONO_STUCK_MS = { daddy: 25000, vavoo: 55000 };  // oltre senza avanzare: si accetta la proposta
+const MONO_SERVE_STALE = 75000;     // ultima finestra buona servita prima del 503 (v2.33)
+const monoMem = new Map();          // ck -> { k, sn, txt, t, adv }
 function plLastSn(txt) {
   try {
     let seq = 0, n = 0;
@@ -1858,9 +1900,8 @@ function plLastSn(txt) {
     return (seq > 0 && n > 0) ? seq + n - 1 : 0;
   } catch (e) { return 0; }
 }
-// impronta del FLUSSO (non della finestra): URL del primo segmento senza il
-// numero finale. Serve a distinguere "stessa diretta, finestra piu' vecchia"
-// da "fonte nuova" (che va accettata subito).
+// impronta del FLUSSO (non della finestra): SOLO il percorso, senza host
+// (l'host CDN cambia tra isolate; il percorso della diretta no).
 function plStreamKey(txt) {
   try {
     let uri = '';
@@ -1878,9 +1919,20 @@ function plStreamKey(txt) {
       const dir = S.pathname.replace(/\/[^\/]*$/, '');
       const fn = S.pathname.split('/').pop() || '';
       const m = fn.match(/^([A-Za-z0-9_]{4,})[-_]\d+\.ts$/i);
-      return S.host + dir + '/' + (m ? m[1] : '');
+      return dir + '/' + (m ? m[1] : '');
     } catch (e) { return String(src).slice(0, 80); }
   } catch (e) { return ''; }
+}
+// copia condivisa (Cache API) della finestra piu' nuova: null se assente/scaduta
+async function monoSharedRead(key) {
+  try {
+    if (!SEGCACHE) return null;
+    const r = await SEGCACHE.match(new Request(MONO_BASE + encodeURIComponent(key)));
+    if (!r) return null;
+    const j = await r.json().catch(() => null);
+    if (!j || !j.txt || !j.sn || Date.now() - (Number(j.t) || 0) >= MONO_TTL) return null;
+    return { k: String(j.k || ''), sn: +j.sn, txt: String(j.txt), t: +j.t || 0, adv: +j.adv || +j.t || 0 };
+  } catch (e) { return null; }
 }
 async function monoServe(ck, txt, prov) {
   try {
@@ -1888,32 +1940,31 @@ async function monoServe(ck, txt, prov) {
     if (!ck || !cand) return txt;
     const key = String(ck);
     const kCand = plStreamKey(txt);
+    const now = Date.now();
+    const cap = MONO_MAXDROP[prov] || 24;
+    const stuckMs = MONO_STUCK_MS[prov] || 30000;
     let cur = monoMem.get(key) || null;
     // la copia condivisa puo' essere piu' recente (altra isolate): si legge sempre
-    if (SEGCACHE) {
-      try {
-        const r = await SEGCACHE.match(new Request(MONO_BASE + encodeURIComponent(key)));
-        if (r) {
-          const j = await r.json().catch(() => null);
-          if (j && j.txt && j.sn && Date.now() - (Number(j.t) || 0) < MONO_TTL) {
-            if (!cur || (+j.sn > cur.sn) || (cur.sn > 0 && +j.sn < cur.sn * 0.85) || (+j.sn === cur.sn && (+j.t || 0) > cur.t))
-              cur = { k: String(j.k || ''), sn: +j.sn, txt: String(j.txt), t: +j.t || 0 };
-          }
-        }
-      } catch (e) {}
-    }
-    if (cur && cur.sn > 0 && cur.t && Date.now() - cur.t < MONO_TTL && kCand && cur.k && kCand === cur.k) {
-      const cap = MONO_MAXDROP[prov] || 24;
-      if (cand < cur.sn && cand >= cur.sn * 0.85 && (cur.sn - cand) <= cap) {
+    const sh = await monoSharedRead(key);
+    if (sh && (!cur || sh.sn > cur.sn || (cur.sn > 0 && sh.sn < cur.sn * 0.85) || (sh.sn === cur.sn && sh.t > cur.t))) cur = sh;
+    const fresh = !!(cur && cur.sn > 0 && cur.t && now - cur.t < MONO_TTL);
+    if (fresh && cand < cur.sn) {
+      const sameDir = cand >= cur.sn * 0.85;
+      const stuck = now - (cur.adv || cur.t) > stuckMs;
+      if (sameDir && (cur.sn - cand) <= cap && !stuck) {
         segStat.monoRewind = (segStat.monoRewind || 0) + 1;
         monoMem.set(key, cur);
         return cur.txt;
       }
+      // fonte nuova (numeri fuori fascia), salto troppo grande o finestra ferma
+      // da troppo: si accetta la proposta
     }
     // da aggiornare? (piu' nuova, fonte nuova, o rinnovo TTL ogni 20 s)
-    const need = !cur || cand > cur.sn || (cur.sn > 0 && cand < cur.sn * 0.85) || (kCand && cur.k && kCand !== cur.k) || (cand === cur.sn && Date.now() - (cur.t || 0) > 20000);
+    const need = !fresh || cand > cur.sn || cand < cur.sn * 0.85 || (cur.sn - cand) > cap
+      || (now - (cur.adv || cur.t) > stuckMs) || (cand === cur.sn && now - (cur.t || 0) > 20000);
     if (need) {
-      const ent = { k: kCand, sn: cand, txt: String(txt), t: Date.now() };
+      const adv = (cur && cand >= cur.sn) ? (cand > cur.sn ? now : (cur.adv || now)) : now;
+      const ent = { k: kCand, sn: cand, txt: String(txt), t: now, adv };
       monoMem.set(key, ent);
       if (monoMem.size > 300) monoMem.delete(monoMem.keys().next().value);
       if (SEGCACHE) {
@@ -1925,6 +1976,20 @@ async function monoServe(ck, txt, prov) {
     }
     return txt;
   } catch (e) { return txt; }
+}
+// v2.33: ULTIMA FINESTRA BUONA (monoMem o Cache API condivisa) usata prima del
+// 503: un singhiozzo del provider non deve diventare schermata di errore.
+async function monoLast(ck) {
+  try {
+    const key = String(ck || '');
+    if (!key) return null;
+    const now = Date.now();
+    let cur = monoMem.get(key) || null;
+    const sh = await monoSharedRead(key);
+    if (sh && (!cur || sh.sn > cur.sn)) cur = sh;
+    if (cur && cur.txt && cur.t && now - cur.t < MONO_SERVE_STALE) return cur.txt;
+    return null;
+  } catch (e) { return null; }
 }
 // v1.4: TIMESTAMP ONESTO (il fix dei blocchi). Se la finestra e' IDENTICA a
 // quella gia' in cache (stesso fingerprint), l'eta' NON si azzera: un
@@ -2491,7 +2556,7 @@ function fetchUpstreamPl(key,url,headers,timeoutMs) {
   const now=Date.now();
   // v1.0: finestra fresca per chiave allineata alla cadence del pump (2.5s):
   // il pump e' l'unico che fetcha, il poll del player e' sempre un hit.
-  const FRESHWIN=/^vavoo/.test(key)?VAVOO_PL_FRESH_MS:PLAYLIST_FRESH_MS;
+  const FRESHWIN=/^vavoo/.test(key)?VAVOO_PL_FRESH_MS:(/^daddy/.test(key)?DADDY_PL_FRESH_MS:PLAYLIST_FRESH_MS);
   const e=plFetchCache.get(key);
   if (e&&e.txt&&now-e.t<FRESHWIN) return Promise.resolve(e.txt);
   // v13.3: una fetch lasciata a meta' (il player chiude la playlist, il browser
@@ -3561,7 +3626,7 @@ const BRIDGE_RETRY_MS=1200;
 // 2.5s: una fetch per ciclo, passo da spettatore vero). s4u conserva un
 // passo di 6s: e' il provider fragile anti-burst e il suo ponte e' lento
 // (14-15s per playlist, misurati): il pump lo chiama senza fretta.
-const BRIDGE_FRESH_MS=2000;
+const BRIDGE_FRESH_MS=1200;   // v2.33: era 2000 (playlist dal ponte piu' fresca: meno ritardo)
 const BRIDGE_S4U_FRESH_MS=1500;   // v2.27: era 6000 (segmenti s4u da 2s: la playlist del ponte si riprende ogni ~2s)
 const BRIDGE_GRACE_MS=45000;    // v17.0: ponte KO -> ultima playlist buona (segmenti ancora vivi)
 // v14.23: il ponte risponde 200 + 'ponte <p> ERRORE: ...' quando e' VIVO ma
@@ -5236,6 +5301,7 @@ function swrPoll(spec) {
     const gen=st.gen;
     const MAXTICKS=(spec.cadence>=5000)?4:8;   // ~20s per evento, ben dentro la vita dell'evento
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+    const firstNow=!!(st.ever&&st.fast);   // v2.33: riarmo dopo un giro completo = primo tick subito
     bg(async()=>{
       // UN loop = UNA promise waitUntil di QUESTO evento: dopo MAXTICKS esce
       // e il prossimo poll (evento nuovo, budget nuovo) lo riarma da zero.
@@ -5245,17 +5311,20 @@ function swrPoll(spec) {
       // concorrenti lo RESETTANO a 45 -> il pump overspendeva l'evento reale
       // e CF lo ammazzava a meta' (too many subrequests). Cap locale stimato
       // ~3 subrequest per tick leggero (playlist + 1-2 warm).
-      let errs=0, pumpBudget=24;
+      let errs=0, pumpBudget=24, skipFirst=firstNow;
       while (SWR_PUMP.get(spec.key)===st && st.gen===gen) {
+        if (st.ticks>=MAXTICKS) break;             // v2.33: controllo PRIMA di dormire (niente cadence sprecata a fine giro)
         // v2.28: PRIMA SI ASPETTA UNA CADENCE. Il primo tick partiva subito
         // dopo il serve in linea = una SECONDA catena provider nello stesso
         // istante (insieme al prewarm) = avvio lento e blocchi all'apertura.
-        await sleep(spec.cadence*(errs?2:1));
+        // v2.33: solo al primo avvio. Dopo un giro completo (8 tick) il primo
+        // tick riparte subito: il pump e' continuo, niente buco da ~5 s.
+        if (!skipFirst) await sleep(spec.cadence*(errs?2:1));
+        skipFirst=false;
         if (SWR_PUMP.get(spec.key)!==st || st.gen!==gen) break;
         // v1.7: anti-zapping RIMOSSO (v. header): il pump resta attivo finche'
         // il canale e' guardato (ultimi 15s di servizio).
         if (Date.now()-(st.lastServe||0)>15000) break;   // canale non piu' guardato (valore del file utente stabile)
-        if (st.ticks>=MAXTICKS) break;             // v1.1: MAI loop infiniti (morivano a ~30s col waitUntil)
         st.lastTick=Date.now();
         st.ticks++;
         segStat.bgRefresh++;
@@ -5273,6 +5342,7 @@ function swrPoll(spec) {
         }
       }
       st.running=false;   // libero SUBITO: il poll successivo riarma su un evento NUOVO
+      st.ever=true; st.fast=st.ticks>=MAXTICKS;   // v2.33: giro completo -> al riarmo primo tick immediato
     });
   } catch (e) {}
 }
@@ -5826,7 +5896,7 @@ async function live(u,P,env,legacy) {
       log('vavoo '+c.slug+' nessun backend italiano (audio '+(vl?vl.langs:'?')+')');
       noteVavooHostResult(false);
       vavooURLCache.delete(c.slug); cbRecordFail(c.slug,'vavoo');
-      vavooDeadMap.set(c.slug,Date.now()+20000);   // v18: fail-fast 20s (era 45s: i backend flappano, si riprova prima)
+      vavooDeadMap.set(c.slug,Date.now()+6000);   // v2.33: era 20s (un singhiozzo di 2s diventava 20s di 503). v18: era 45s
       return null;
     },
     ntv: async (ctxIn) => {
@@ -6406,6 +6476,13 @@ async function live(u,P,env,legacy) {
     }
   }
 
+  // v2.33: ULTIMA FINESTRA BUONA prima del 503 (nessuna schermata di errore se
+  // il provider e' KO per qualche secondo: si serve l'ultima playlist valida
+  // della diretta, condivisa tra isolate, finche' e' giovane; il pump riprova).
+  try {
+    const outL = await monoLast(ckOf(chosen));
+    if (outL) { segStat.monoLast = (segStat.monoLast || 0) + 1; return R(outL, 200, HLS_NO_CACHE()); }
+  } catch (e) {}
   // v13.0: errore PULITO HTTP 503 (prima: 200 + testo = il player apriva la
   // "playlist" di testo e restava NERO senza dire niente).
   // v2.4: il 503 arriva solo dopo primario E alternative del canale KO (o CAP
@@ -8145,7 +8222,7 @@ async function debug(u,env) {
                    'finestra min '+PROV_CFG.daddy.segsMin+' seg (+'+EXTRA_SEGS_MAX+' adattivi) | freeze max(30s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' LRUmem='+(segStat.memHits||0)+' ('+Math.round(segMemBytes/1048576)+'MB) origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | anti-rewind-condiviso='+((segStat.monoRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
+    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | anti-rewind-condiviso='+((segStat.monoRewind||0))+' | ultima-prima-503='+((segStat.monoLast||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
     'v1.1 PLCACHE CONDIVISA (Cache API): put='+plApiStat.put+' hit='+plApiStat.hit+' miss='+plApiStat.miss+' dead='+plApiStat.dead+' | warm vavoo salvati: guardare /cron',
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
