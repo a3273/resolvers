@@ -1,4 +1,49 @@
 // ============================================================================
+// TVNOW-CF v2.32 - LA PLAYLIST NON TORNA PIU' INDIETRO (02/01/2027)
+//   CAUSA misurata in produzione sulla v2.31 (sonda 120 s, 8 canali, playlist
+//   ogni 0,6 s + download e analisi PTS di OGNI segmento nuovo):
+//   - Il CONTENUTO dei segmenti e' regolare: PTS sempre avanti (+0,02 s tra un
+//     pezzo e il successivo), nessun buco, nessun segmento duplicato, nessun
+//     ritorno di PTS. Il difetto NON e' nei segmenti.
+//   - Il difetto e' nella PLAYLIST: la stessa URL /live alternava due finestre,
+//     una piu' vecchia dell'altra, per decine di secondi:
+//       vavoo sky-sport-24: 8791 -> 8786 -> 8791 (5 pezzi = 1 segmento
+//         sorgente, ~15-19 s di scene gia' viste) a t=46, 88, 92, 95, 105,
+//         108, 110, 113, 116 s;
+//       daddy 461: 36956 -> 36954 -> 36956 (1 segmento = ~4 s) a t=8, 45,
+//         53, 68, 70, 74, 76, 95, 100, 108 s;
+//       daddy 870: 206986 -> 206974 (12 pezzi = ~23 s indietro) a t=90 s;
+//       daddy 869 (classico): 1 segmento indietro, 9 volte in 120 s;
+//       vavoo uno/calcio/arena: 5-10 pezzi indietro, 2-5 volte in 120 s.
+//     Il player riceve il bordo live che torna indietro = si blocca, riparte
+//     da scene gia' viste, poi si riallinea (una volta ogni 20-40 s).
+//   - Perche': ogni isolate del worker ha la SUA copia della playlist in
+//     memoria (plCache) e la serve finche' e' in "grazia" (daddy 20 s) o
+//     "emergency" (30 s) senza guardare quella condivisa (la Cache API si
+//     leggeva solo se la memoria era vuota). In piu' la guardia anti-rewind
+//     (antiRewindServe) era solo nella memoria dell'isolate: /stats mostrava
+//     anti-rewind=0 mentre le finestre tornavano indietro. La Cache API
+//     condivisa veniva anche SOVRASCRITTA da chi aveva la finestra vecchia.
+//   FIX v2.32:
+//   1) FINESTRA PIU' NUOVA CONDIVISA (monoServe, Cache API + memoria): per
+//      ogni canale si ricorda l'ultima finestra servita (numero di sequenza
+//      piu' alto + testo). Se una isolate sta per servire una finestra piu'
+//      vecchia dello STESSO flusso (stessi URL di segmento) si serve quella
+//      piu' nuova gia' vista. Una fonte nuova (URL diversi) si accetta subito.
+//   2) Guardia applicata a TUTTE le uscite della playlist: a pezzi daddy,
+//      a pezzi vavoo, classico daddy (ponte, edge alternativo, diretto),
+//      bridgeServe (s4u/ntv), emitPlaylist (vavoo/ntv/s4u/pc), grazia,
+//      emergency stale e graceful retry di /live.
+//   3) plLastSn/plStreamKey: numero di sequenza dall'ultimo segmento della
+//      playlist e impronta del flusso dal primo URL (senza numero finale).
+//   4) VAVOO: finestra minima 36 -> 48 s. La sorgente pubblica un segmento
+//      ogni ~15-19 s e il bordo salta in blocco di 5 pezzi: con START a -20 s
+//      il player finiva 2 s PRIMA dell'inizio della finestra nuova a ogni
+//      salto (pezzo sparito = scatto/blocco). 48 s = 20 + 19 + margine.
+//      Il ritardo di partenza NON cambia (EXT-X-START resta -20 s).
+//   NON toccati: formato a pezzi/classico bloccato (v2.31), segmenti, ritardi.
+// ----------------------------------------------------------------------------
+// ============================================================================
 // TVNOW-CF v2.31 - NIENTE CAMBI DI FORMATO A META' FLUSSO (01/01/2027)
 //   CAUSA delle schermate di caricamento e del ritardo misurata in produzione
 //   con la v2.30 (sonda playlist 35 s, 01/01 ore 22:50):
@@ -403,7 +448,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.31';
+const VER = 'TVNOW-CF v2.32';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -826,6 +871,8 @@ async function daddyAlignedLocked(ck, txt, base, cc, defRef, c, winKey) {
     if (h) { out = h; log('daddy ' + slug + ' uso l\'ultima playlist a pezzi (ricostruzione non riuscita)'); }
   }
   if (out) {
+    // v2.32: mai una finestra piu' vecchia di quella gia' servita (condivisa)
+    try { out = await monoServe(ck, out, 'daddy'); } catch (e) {}
     await fmtLockSet(ck, 'A');
     provNote('daddy', true);
     plCacheSet(ck, out);
@@ -892,10 +939,15 @@ const VAVOO_PIECES_PER_SEG = 5;    // SEMPRE 5 pezzi per segmento: il numero di 
                                    // (SN = num_segmento*5 + indice) resta CONSECUTIVO
                                    // tra un pezzo e il successivo (niente buchi SN:
                                    // hls.js/ExoPlayer si fermano sui buchi di sequenza)
-const VAVOO_WIN_MIN = 36;          // finestra servita (s). La sorgente vavoo pubblica
-                                   // un segmento nuovo ogni ~18 s (il bordo live SALTA
-                                   // in blocco): con ~36 s il player resta sempre dentro
-                                   // la finestra anche subito dopo il salto.
+const VAVOO_WIN_MIN = 48;          // v2.32: era 36. La sorgente vavoo pubblica un
+                                   // segmento nuovo ogni ~15-19 s e il bordo live SALTA
+                                   // in blocco di 5 pezzi: con EXT-X-START a -20 s il
+                                   // player si trovava 2 s PRIMA dell'inizio della
+                                   // finestra nuova (esce dalla playlist = scatto/blocco
+                                   // a ogni salto). 48 s = 20 s di partenza + salto di
+                                   // 19 s + 9 s di margine. Misurato in produzione
+                                   // (sky-sport-24 vavoo): finestra 14 pezzi = 36,5 s.
+                                   // Il ritardo non cambia: START resta -20 s.
 const VAVOO_START_OFF = 20;        // EXT-X-START: il player parte ~20 s dietro il bordo
                                    // (hls.js, ExoPlayer/Media3 e Safari lo rispettano).
                                    // Cosi' il salto di 18 s non lo porta mai a secco.
@@ -996,7 +1048,7 @@ async function vavooAlignedOut(txt, baseUrl, ctx, slug) {
     if (avg < VAVOO_SEG_MIN_AVG) return null;   // segmenti gia' corti: percorso classico
     const tail = [];
     let tot = 0;
-    for (let i = p.segs.length - 1; i >= 0 && tail.length < 4 && tot < VAVOO_WIN_MIN + 8; i--) {
+    for (let i = p.segs.length - 1; i >= 0 && tail.length < 6 && tot < VAVOO_WIN_MIN + 4; i--) {
       const s = p.segs[i];
       const url = absSegUrl(s.url, baseUrl);
       const num = vavooSegNum(url, p.upSeq + i);
@@ -1781,6 +1833,99 @@ async function alignedHold(ck) {
 // '#TVNOW-FMT:A' distingue la playlist A PEZZI dalla classica (anche Daddy
 // classico usa URL /seg?v=...: il testo non basta).
 function isAlignedTxt(t) { return String(t || '').indexOf('#TVNOW-FMT:A') >= 0; }
+// v2.32: FINESTRA PIU' NUOVA CONDIVISA TRA ISOLATE (anti-rewind globale).
+// Misurato in produzione il 02/01 (120 s per canale, 8 canali): la stessa URL
+// /live alternava due finestre, una piu' vecchia dell'altra (vavoo: 5 pezzi =
+// 1 segmento sorgente; daddy: 2-12 pezzi = fino a ~23 s). Il contenuto dei
+// segmenti e' regolare (PTS sempre avanti): il difetto era la playlist che
+// tornava indietro. Qui, per ogni chiave canale: ultima finestra servita
+// (SN piu' alto + testo) in Cache API; se sta per uscire una finestra piu'
+// vecchia dello STESSO flusso si serve quella piu' nuova.
+const MONO_BASE = 'https://plcache.internal/newest?key=';
+const MONO_TTL = 180000;
+const MONO_MAXDROP = { daddy: 24, vavoo: 40 };   // quanto puo' arretrare una finestra dello stesso flusso
+const monoMem = new Map();          // ck -> { k, sn, txt, t }
+function plLastSn(txt) {
+  try {
+    let seq = 0, n = 0;
+    for (const raw of String(txt || '').split(/\r?\n/)) {
+      const ln = raw.trim();
+      if (!ln) continue;
+      if (ln.charAt(0) === '#') {
+        if (!seq) { const m = ln.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/i); if (m) seq = parseInt(m[1], 10) || 0; }
+      } else n++;
+    }
+    return (seq > 0 && n > 0) ? seq + n - 1 : 0;
+  } catch (e) { return 0; }
+}
+// impronta del FLUSSO (non della finestra): URL del primo segmento senza il
+// numero finale. Serve a distinguere "stessa diretta, finestra piu' vecchia"
+// da "fonte nuova" (che va accettata subito).
+function plStreamKey(txt) {
+  try {
+    let uri = '';
+    for (const raw of String(txt || '').split(/\r?\n/)) { const ln = raw.trim(); if (ln && ln.charAt(0) !== '#') { uri = ln; break; } }
+    if (!uri) return '';
+    let src = uri;
+    try {
+      const U = new URL(uri, 'https://x/');
+      const v = U.searchParams.get('v');
+      if (v) { const j = JSON.parse(b64uDec(v)); if (j && j.p && j.p[0] && j.p[0][0]) src = String(j.p[0][0]); }
+      else { const uu = U.searchParams.get('u') || U.searchParams.get('seg'); if (uu) src = uu; }
+    } catch (e) {}
+    try {
+      const S = new URL(src, 'https://x/');
+      const dir = S.pathname.replace(/\/[^\/]*$/, '');
+      const fn = S.pathname.split('/').pop() || '';
+      const m = fn.match(/^([A-Za-z0-9_]{4,})[-_]\d+\.ts$/i);
+      return S.host + dir + '/' + (m ? m[1] : '');
+    } catch (e) { return String(src).slice(0, 80); }
+  } catch (e) { return ''; }
+}
+async function monoServe(ck, txt, prov) {
+  try {
+    const cand = plLastSn(txt);
+    if (!ck || !cand) return txt;
+    const key = String(ck);
+    const kCand = plStreamKey(txt);
+    let cur = monoMem.get(key) || null;
+    // la copia condivisa puo' essere piu' recente (altra isolate): si legge sempre
+    if (SEGCACHE) {
+      try {
+        const r = await SEGCACHE.match(new Request(MONO_BASE + encodeURIComponent(key)));
+        if (r) {
+          const j = await r.json().catch(() => null);
+          if (j && j.txt && j.sn && Date.now() - (Number(j.t) || 0) < MONO_TTL) {
+            if (!cur || (+j.sn > cur.sn) || (cur.sn > 0 && +j.sn < cur.sn * 0.85) || (+j.sn === cur.sn && (+j.t || 0) > cur.t))
+              cur = { k: String(j.k || ''), sn: +j.sn, txt: String(j.txt), t: +j.t || 0 };
+          }
+        }
+      } catch (e) {}
+    }
+    if (cur && cur.sn > 0 && cur.t && Date.now() - cur.t < MONO_TTL && kCand && cur.k && kCand === cur.k) {
+      const cap = MONO_MAXDROP[prov] || 24;
+      if (cand < cur.sn && cand >= cur.sn * 0.85 && (cur.sn - cand) <= cap) {
+        segStat.monoRewind = (segStat.monoRewind || 0) + 1;
+        monoMem.set(key, cur);
+        return cur.txt;
+      }
+    }
+    // da aggiornare? (piu' nuova, fonte nuova, o rinnovo TTL ogni 20 s)
+    const need = !cur || cand > cur.sn || (cur.sn > 0 && cand < cur.sn * 0.85) || (kCand && cur.k && kCand !== cur.k) || (cand === cur.sn && Date.now() - (cur.t || 0) > 20000);
+    if (need) {
+      const ent = { k: kCand, sn: cand, txt: String(txt), t: Date.now() };
+      monoMem.set(key, ent);
+      if (monoMem.size > 300) monoMem.delete(monoMem.keys().next().value);
+      if (SEGCACHE) {
+        try {
+          await SEGCACHE.put(new Request(MONO_BASE + encodeURIComponent(key)),
+            new Response(JSON.stringify(ent), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=180' } }));
+        } catch (e) {}
+      }
+    }
+    return txt;
+  } catch (e) { return txt; }
+}
 // v1.4: TIMESTAMP ONESTO (il fix dei blocchi). Se la finestra e' IDENTICA a
 // quella gia' in cache (stesso fingerprint), l'eta' NON si azzera: un
 // fallback di riserva o un ponte congelato non puo' sembrare 'fresco' per
@@ -2535,7 +2680,7 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // segmento, ~12s) e NON un epoch: il lag si misura solo dal PDT, se c'e'.
   // Prima veniva stimato un ritardo falso di ore -> vavoo dichiarata morta.
   if (!p.isMaster) noteSrcLag(slug+'|'+prov, prov==='vavoo' ? srcLagOf(p) : epochLagOf(p));
-  const out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
+  let out=rewriteAny(txt,baseUrl,Object.assign({},ctx,{stateKey:slug+'|'+prov}));
   // v12.3: niente warm/prefetch/probe bg per s4u: ogni playlist generava 3-4
   // richieste segmento verso sports4u che alimentavano il blocco anti-burst.
   // Il player passa da /seg (cache 120s + single-flight), il warm e' spreco.
@@ -2603,6 +2748,8 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // in-request e l'invalidazione su 404 segmento resta attiva.
   // v2.31: il formato classico rinnova il blocco del canale (vavoo/daddy)
   if (prov==='vavoo'||prov==='daddy') { try { const f0=await fmtLockGet(ck); await fmtLockSet(ck, f0||'C'); } catch (e) {} }
+  // v2.32: mai una finestra piu' vecchia di quella gia' servita (condivisa)
+  try { out=await monoServe(ck,out,prov); } catch (e) {}
   plCacheSet(ck,out);
   // v2.3: serve riuscito = fonte VIVA: pulisce l'eventuale memo 'fonte morta'
   // (self-heal: vale anche per i tick del pump in bg, non solo per il poll).
@@ -5250,7 +5397,9 @@ async function live(u,P,env,legacy) {
         }
       }
     } catch (e) {}
-    const out=bridgeTrimPl(txt, chosen==='s4u'?8:4, chosen==='s4u');   // v2.30: s4u 8 segmenti da 2s = 16s di finestra (blocchi da 5 segmenti ogni 5-10s)
+    let out=bridgeTrimPl(txt, chosen==='s4u'?8:4, chosen==='s4u');   // v2.30: s4u 8 segmenti da 2s = 16s di finestra (blocchi da 5 segmenti ogni 5-10s)
+    // v2.32: mai una finestra piu' vecchia di quella gia' servita
+    try { out = await monoServe(ck, out, chosen); } catch (e) {}
     // v1.5: se la fonte e' stata dichiarata MORTA (finestra congelata 2 volte)
     // la finestra congelata NON torna in plCache/lastWin: il poll dopo non la
     // ri-servirebbe 'fresca'. Si serve comunque questa risposta (meglio di
@@ -5610,6 +5759,8 @@ async function live(u,P,env,legacy) {
                 if (hV) { outV=hV; log('vavoo '+c.slug+' uso l\'ultima playlist a pezzi (ricostruzione non riuscita)'); }
               }
               if (outV) {
+                // v2.32: mai una finestra piu' vecchia di quella gia' servita (condivisa)
+                try { outV = await monoServe(ckV, outV, 'vavoo'); } catch (e) {}
                 await fmtLockSet(ckV,'A');
                 provNote('vavoo',true);
                 plCacheSet(ckV,outV);
@@ -5784,6 +5935,8 @@ async function live(u,P,env,legacy) {
                     linesA.splice(1,0,'#EXTVLCOPT:http-referrer='+alt.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
                   outA=linesA.join('\n');
                 }
+                // v2.32: mai una finestra piu' vecchia di quella gia' servita
+                try { outA = await monoServe(ckOf('daddy'), outA, 'daddy'); } catch (e) {}
                 plCacheSet(ckOf('daddy'),outA);
                 lastWin.set(winKey,{prov:'daddy',t:Date.now()});
                 cbClear(c.slug,'daddy');
@@ -5937,7 +6090,9 @@ async function live(u,P,env,legacy) {
       const lines=body.split('\n');
       if (lines[0]==='#EXTM3U')
         lines.splice(1,0,'#EXTVLCOPT:http-referrer='+dr.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
-      const out=lines.join('\n');
+      let out=lines.join('\n');
+      // v2.32: mai una finestra piu' vecchia di quella gia' servita
+      try { out = await monoServe(ckOf('daddy'), out, 'daddy'); } catch (e) {}
       plCacheSet(ckOf('daddy'),out);
       lastWin.set(winKey,{prov:'daddy',t:Date.now()});
       cbClear(c.slug,'daddy');
@@ -5992,7 +6147,9 @@ async function live(u,P,env,legacy) {
       const freshMs=PL_FRESH[prov0]||2500;
       const graceMs=PL_GRACE[prov0]||12000;   // v1.4: eta' reale per provider (v1.2: min 45s = finestre morte servite troppo a lungo)
       if (age0<=graceMs) {
-        const out0=antiRewindServe(winKey,ent0,graceMs);
+        let out0=antiRewindServe(winKey,ent0,graceMs);
+        // v2.32: guardia anti-rewind CONDIVISA tra isolate (v. monoServe)
+        try { out0=await monoServe(ck0,out0,prov0); } catch (e) {}
         if (age0<=freshMs) segStat.freshServe++; else segStat.swrServe++;
         swrPoll(pumpSpecOf(prov0));
         // v2.3: auto-keepalive SOLO qui (serve da cache: il canale guardato e'
@@ -6029,7 +6186,8 @@ async function live(u,P,env,legacy) {
         const quick=await withTimeout(provs[emergency.prov0]({quick:true}),QUICK_REFRESH_MS,emergency.prov0+' quick');
         if (quick) return quick;
       } catch (e) {}
-      const outEm=antiRewindServe(winKey,emergency.ent0,emergency.staleMax0||EMERGENCY_STALE_MS);
+      let outEm=antiRewindServe(winKey,emergency.ent0,emergency.staleMax0||EMERGENCY_STALE_MS);
+      try { outEm=await monoServe(ckOf(emergency.prov0),outEm,emergency.prov0); } catch (e) {}
       segStat.swrServe++;
       segStat.emergencyServe=(segStat.emergencyServe||0)+1;
       log('emergency serve stale '+ckOf(emergency.prov0)+' eta '+Math.round(emergency.age0/1000)+'s');
@@ -6240,7 +6398,9 @@ async function live(u,P,env,legacy) {
           gracefulRetriedMap.set(gk,n+1);
           segStat.gracefulReset++;
           log('graceful '+ck+' (eta '+Math.round(age/1000)+'s, '+(n+1)+'/3)');
-          return R(ent.txt,200,HLS_NO_CACHE());
+          let outG=ent.txt;
+          try { outG=await monoServe(ck,outG,prov); } catch (e) {}
+          return R(outG,200,HLS_NO_CACHE());
         }
       }
     }
@@ -7985,7 +8145,7 @@ async function debug(u,env) {
                    'finestra min '+PROV_CFG.daddy.segsMin+' seg (+'+EXTRA_SEGS_MAX+' adattivi) | freeze max(30s, '+STALE_FACTOR+'x target) | CB '+CB_FAIL_TH+'/'+(CB_FAIL_WIN/1000)+'s cool '+(CB_COOLDOWN/1000)+'s',
     'Cache API hit='+segStat.apiHits+' LRUmem='+(segStat.memHits||0)+' ('+Math.round(segMemBytes/1048576)+'MB) origine='+segStat.origin+' buffered='+segStat.buffered+' big='+segStat.bigStream+' join='+segStat.joined+' timeout='+segStat.timeouts,
     'DISCONT emesse='+segStat.discont+' | clamp='+segStat.clamped+' | SWR='+segStat.swr,
-    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
+    'LIVE-EDGE: serve-fresco='+segStat.freshServe+' | serve-grazia='+segStat.swrServe+' | emergency-stale='+((segStat.emergencyServe||0))+' | warm-vavoo='+((segStat.warmServe||0))+' | anti-rewind='+((segStat.antiRewind||0))+' | anti-rewind-condiviso='+((segStat.monoRewind||0))+' | pump-tick='+segStat.bgRefresh+' | pump-null='+((segStat.pumpNull||0))+' pump-err='+((segStat.pumpErr||0))+' | segmenti STREAM='+segStat.bigStream+' buffer='+segStat.buffered+' | flip lingua vavoo='+segStat.langFlip+' | H265 serviti (ultima spiaggia)='+segStat.hevcServe,
     'v1.1 PLCACHE CONDIVISA (Cache API): put='+plApiStat.put+' hit='+plApiStat.hit+' miss='+plApiStat.miss+' dead='+plApiStat.dead+' | warm vavoo salvati: guardare /cron',
     'v16 GUARDIA LINGUA: '+vavooLangLast.size+' canali verificati (dettagli /vlang)',
     'v1.0 FONTI MORTE: '+((srcDeadReport())||'nessuna')+' | fallback tentati: '+(segStat.srcFallback||0)+' OK: '+(segStat.fbServe||0)+' | attivi per provider (cap '+FALLBACK_CAP+'): '+(['daddy','vavoo','ntv','s4u'].map(p=>p+'='+fbCount(p)).join(' '))+' | salute: '+(['daddy','vavoo','ntv','s4u'].map(p=>{const h=provHealth.get(p);return p+(h?('('+(h.streak||0)+'ko'+(h.ok?'/+ok':'')+')'):'(nd)');}).join(' '))+' | vavoo forzato-lag: '+(Array.from(vavooForcedLag.entries()).filter(([,u])=>u>Date.now()).map(([k])=>k).join(',')||'no')+' | s4u ponte in pausa: '+(Date.now()<s4uBridgeDeadUntil?Math.ceil((s4uBridgeDeadUntil-Date.now())/1000)+'s':'no')+' | pump attivi: '+SWR_PUMP.size+' | finestre ponte congelate: '+(segStat.bridgeLoop||0),
