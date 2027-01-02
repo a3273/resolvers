@@ -1,4 +1,33 @@
 // ============================================================================
+// TVNOW-CF v2.31 - NIENTE CAMBI DI FORMATO A META' FLUSSO (01/01/2027)
+//   CAUSA delle schermate di caricamento e del ritardo misurata in produzione
+//   con la v2.30 (sonda playlist 35 s, 01/01 ore 22:50):
+//   - VAVOO (sky-sport-24): al primo giro dopo l'avvio dell'isolate la
+//     playlist a pezzi (numeri consecutivi) non e' pronta entro 7 s -> il
+//     worker serviva la playlist CLASSICA (4 segmenti da 13 s, MEDIA-SEQUENCE
+//     1798839229); al giro dopo usciva quella a pezzi (MEDIA-SEQUENCE
+//     8994196155). Il player vedeva saltare i numeri di 7 miliardi e le
+//     durate da 13 s a 3,8 s -> schermata di caricamento e ritardo di 1'+
+//     anche se la finestra a pezzi e' di 36 s.
+//   - DADDY (461): playlist a pezzi (seq 17870, TD 2) e poi playlist classica
+//     (seq 8942, TD 6) nella STESSA sessione: un solo segmento con 1 GOP o
+//     un PTS strano faceva cadere TUTTO il canale sul classico.
+//   - s4u e pc: formato stabile (misurati, nessun salto).
+//   FIX v2.31:
+//   1) FORMATO BLOCCATO PER CANALE (allineato o classico) in memoria e in
+//      Cache API (condiviso tra isolate, 150 s rinnovati a ogni risposta):
+//      la scelta si fa una volta e non cambia piu' a meta' visione.
+//   2) Se la ricostruzione a pezzi fallisce NON si passa al classico: si
+//      riusa l'ultima playlist a pezzi disponibile (memoria o Cache API).
+//   3) DADDY: un segmento strano in testa alla finestra si scarta SOLO lui
+//      (minimo 4 segmenti buoni = 8 pezzi), non tutto il canale.
+//   4) VAVOO: i segmenti della finestra si dividono in PARALLELO; se uno non
+//      si divide si annulla la ricostruzione (niente buchi nei numeri); i
+//      tagli ai keyframe sono equidistanti (niente pezzi da 0,1 s); i pezzi
+//      non si cancellano piu' appena escono dalla finestra.
+//   5) Ritardo: Daddy target >= 8 s torna a 1,5 x target (15 s invece di
+//      20 s: -5 s sui canali da 10 s); s4u resta a -8 s.
+// ----------------------------------------------------------------------------
 // TVNOW-CF v2.30 - TEST UNIVERSALI + FIX PER TUTTI I PROVIDER (01/01/2027)
 //   MISURE (test live 01/01 ore 20:00, worker v2.28 in produzione, hls.js 1.5.17
 //   impostazioni di default + sonda playlist per 40 s):
@@ -374,7 +403,7 @@ let lastAutoWarm = 0;
 // v13.0: provider fisso, stanza esclusiva (budget v13.1 in testa al file)
 // v13.1: budget e deadline PER PROVIDER (s4u piu' lunga: catena gate+watch)
 const CLAMP_RELEASE_MS = 30000;
-const VER = 'TVNOW-CF v2.30';
+const VER = 'TVNOW-CF v2.31';
 // DADDY = SOLO PLAYER 2: watch.php -> /cast/stream-<id>.php -> iframe embed
 //   (chaosdie.net) -> window._econfig -> m3u8 su CDN *:8443 (token ?s= legato
 //   all'IP: il ponte a IP fisso e' la via stabile).
@@ -657,9 +686,9 @@ function segTsHeaders(len) {
 // v2.30: playlist Daddy allineata ai keyframe con NUMERI DI SEQUENZA
 // CONSECUTIVI. Ogni segmento della sorgente (che avanza di 1 per volta) viene
 // diviso in ESATTAMENTE 2 pezzi ai keyframe (GOP): SN = seq_segmento*2 + gi.
-// Ritorna null se i dati non sono regolari (il chiamante usa il percorso
-// classico: per i segmenti con 1 solo GOP il taglio sorgente e' gia' su
-// keyframe).
+// v2.31: se in testa alla finestra c'e' un segmento non divisibile in 2 pezzi
+// puliti si scarta SOLO quello (la coda buona resta, minimo 4 segmenti);
+// ritorna null solo se non ci sono almeno 4 segmenti buoni di fila.
 async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
   try {
     const p = parseMediaPl(txt);
@@ -671,12 +700,11 @@ async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
     });
     const K = Math.min(5, ups.length);
     const tail = ups.slice(-K);
-    if (tail.length < 3 || tail.some(x => !x)) return null;
+    if (tail.length < 4 || tail.some(x => !x)) return null;
     const infos = await Promise.all(tail.map(x => withTimeout(daddySegInfo(x.url, x.ref, ctx && ctx.ch), 6500, 'daddy idx').catch(() => null)));
     if (infos.some(x => !x)) return null;
-    const baseSeq = p.upSeq + (p.segs.length - tail.length);
-    const vs = [];
-    for (let si = 0; si < tail.length; si++) {
+    // v2.31: parti di ogni segmento (null se non divisibile in 2 pezzi puliti)
+    const partsOf = (si) => {
       const inf = infos[si], step = inf.step || 0.04;
       const gops = [];
       for (let pi = 0; pi < inf.vflag.length; pi++) if (inf.vflag[pi]) gops.push({ pi, pkt: inf.vpos[pi], pts: inf.vpts[pi] });
@@ -685,22 +713,42 @@ async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
       const suf = new Float64Array(inf.vpts.length + 1); suf[inf.vpts.length] = -Infinity;
       for (let j = inf.vpts.length - 1; j >= 0; j--) suf[j] = Math.max(suf[j + 1], inf.vpts[j]);
       const G = gops.length, cut = Math.ceil(G / 2);
-      const gA0 = gops[0], gB0 = gops[cut], gLast = gops[G - 1];
+      const gB0 = gops[cut], gLast = gops[G - 1];
       const endPts = suf[gLast.pi] + step;
-      const durA = gB0.pts - gA0.pts, durB = endPts - gB0.pts;
+      const durA = gB0.pts - gops[0].pts, durB = endPts - gB0.pts;
       if (!(durA > 0.2 && durA < 6 && durB > 0.2 && durB < 6)) return null;
-      // continuita' con il segmento successivo (se c'e'): buchi PTS grossi -> classico
+      let nextPts = null;
       if (si + 1 < tail.length) {
-        const nxt = infos[si + 1];
-        let npts = null;
-        for (let pi = 0; pi < nxt.vflag.length; pi++) if (nxt.vflag[pi]) { npts = nxt.vpts[pi]; break; }
-        if (npts === null || Math.abs(npts - endPts) > 0.75) return null;
+        const nx = infos[si + 1];
+        for (let pi = 0; pi < nx.vflag.length; pi++) if (nx.vflag[pi]) { nextPts = nx.vpts[pi]; break; }
       }
+      return { inf, gB0, endPts, durA, durB, nextPts };
+    };
+    let s0 = 0, parts = null;
+    for (; s0 <= tail.length - 4; s0++) {
+      const arr = []; let ok = true;
+      for (let si = s0; si < tail.length; si++) {
+        const pt = partsOf(si);
+        if (!pt) { ok = false; break; }
+        arr.push(pt);
+      }
+      if (ok) { parts = arr; break; }
+    }
+    if (!parts) return null;
+    const baseSeq = p.upSeq + (p.segs.length - tail.length) + s0;
+    const vs = [];
+    for (let si = s0; si < tail.length; si++) {
+      const pt = parts[si - s0], inf = pt.inf, gB0 = pt.gB0;
+      // v2.31: buco/riavvio di PTS tra due segmenti = DISCONTINUITA' dichiarata
+      // (come faceva la v2.28): il player azzera il tempo e continua, invece
+      // di far cadere tutto il canale sul formato classico.
+      // 461 misurato: 24956.876 -> 24958.516 (buco di 1,64 s).
+      const disc = si > s0 && (parts[si - s0 - 1].nextPts === null || Math.abs(parts[si - s0 - 1].nextPts - parts[si - s0 - 1].endPts) > 0.75);
       const segUrl = tail[si].url, ref = tail[si].ref || defRef || 'https://chaosdie.net/';
       const pk = inf.pkts;
       const partsA = [[segUrl, 0, Math.min(pk, gB0.pkt) * 188]];
       const partsB = [[segUrl, gB0.pkt * 188, pk * 188]];
-      const gi = [0, 1], durs = [durA, durB], partsL = [partsA, partsB];
+      const gi = [0, 1], durs = [pt.durA, pt.durB], partsL = [partsA, partsB];
       for (let t = 0; t < 2; t++) {
         if (!(partsL[t][0][2] > partsL[t][0][1])) return null;
         const desc = b64uEnc(JSON.stringify({ p: partsL[t] }));
@@ -709,7 +757,7 @@ async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
         url += '&ref=' + encodeURIComponent(ref);
         if (ctx.sess) url += '&s=' + encodeURIComponent(ctx.sess);
         url += '&x=.ts';
-        vs.push({ id: (baseSeq + si) * 2 + gi[t], dur: durs[t], url, desc, a: partsL[t][0][1], b: partsL[t][0][2], src: segUrl, ref });
+        vs.push({ id: (baseSeq + (si - s0)) * 2 + gi[t], dur: durs[t], url, desc, a: partsL[t][0][1], b: partsL[t][0][2], src: segUrl, ref, disc: t === 0 && disc });
       }
     }
     if (vs.length < 4) return null;
@@ -741,10 +789,11 @@ async function daddyAlignedPlaylist(txt, baseUrl, ctx, defRef) {
       }
     } catch (e) {}
     let maxDur = 0; for (const v of vs) if (v.dur > maxDur) maxDur = v.dur;
-    const out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + Math.max(2, Math.ceil(maxDur)), '#EXT-X-MEDIA-SEQUENCE:' + vs[0].id];
+    const out = ['#EXTM3U', '#TVNOW-FMT:A', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + Math.max(2, Math.ceil(maxDur)), '#EXT-X-MEDIA-SEQUENCE:' + vs[0].id];
     let off = 0; for (let i = Math.max(0, vs.length - 4); i < vs.length; i++) off += vs[i].dur;
     out.push('#EXT-X-START:TIME-OFFSET=-' + off.toFixed(3) + ',PRECISE=YES');
     for (let i = 0; i < vs.length; i++) {
+      if (i > 0 && vs[i].disc) out.push('#EXT-X-DISCONTINUITY');
       out.push('#EXTINF:' + vs[i].dur.toFixed(3) + ',');
       out.push(vs[i].url);
     }
@@ -759,6 +808,38 @@ async function daddyAlignedOut(txt, baseUrl, ctx, defRef) {
   const rr = (ctx && ctx.ref) || defRef || 'https://chaosdie.net/';
   if (lines[0] === '#EXTM3U') lines.splice(1, 0, '#EXTVLCOPT:http-referrer=' + rr, '#EXTVLCOPT:http-user-agent=' + uaFor(((ctx && ctx.ch) || '') + '|daddy'));
   return lines.join('\n');
+}
+// v2.31: serve Daddy con formato BLOCCATO per canale. Ritorna la Response se
+// il canale e' (o diventa ora) in formato a pezzi; null se si deve servire il
+// classico (formato classico bloccato, o primo giro senza dati a pezzi: il
+// chiamante allora blocca 'C'). Se il formato a pezzi e' gia' stato scelto
+// NON si torna mai al classico: al massimo si riusa l'ultima playlist a pezzi
+// (memoria/Cache API) o si chiede al player di riprovare (503).
+async function daddyAlignedLocked(ck, txt, base, cc, defRef, c, winKey) {
+  const slug = (c && c.slug) || '?';
+  const fmt = await fmtLockGet(ck);
+  if (fmt === 'C') return null;
+  let out = null;
+  try { out = await daddyAlignedOut(txt, base, cc, defRef); } catch (e) { out = null; }
+  if (!out) {
+    const h = await alignedHold(ck);
+    if (h) { out = h; log('daddy ' + slug + ' uso l\'ultima playlist a pezzi (ricostruzione non riuscita)'); }
+  }
+  if (out) {
+    await fmtLockSet(ck, 'A');
+    provNote('daddy', true);
+    plCacheSet(ck, out);
+    if (winKey) lastWin.set(winKey, { prov: 'daddy', t: Date.now() });
+    cbClear(slug, 'daddy');
+    try { await plApiPut(ck, out); } catch (e) {}
+    return R(out, 200, HLS_NO_CACHE());
+  }
+  if (fmt === 'A') {
+    log('daddy ' + slug + ' a pezzi non pronta e nessuna copia: riprovo al prossimo poll');
+    try { cbRecordFail(slug, 'daddy'); } catch (e) {}
+    return R('playlist in preparazione', 503, TXT());
+  }
+  return null;
 }
 // Serve un segmento virtuale /seg?v=...: prende i byte veri del player 2
 // (cache in memoria) e li rimonta: PSI in testa se il taglio e' a meta'
@@ -858,34 +939,43 @@ async function vavooPiecesOf(url, slug) {
     const gops = [];
     for (let i = 0; i < sc.vflag.length; i++) if (sc.vflag[i]) gops.push({ pkt: sc.vpos[i], pts: sc.vpts[i] });
     const G = gops.length;
-    if (G < VAVOO_PIECES_PER_SEG) return null;   // pochi keyframe: percorso classico
-    const gd = [];
-    for (let i = 0; i < G; i++) {
-      const endP = (i + 1 < G) ? gops[i + 1].pts : (sc.maxPts + sc.step);
-      gd.push(Math.max(0.05, endP - gops[i].pts));
+    if (G < VAVOO_PIECES_PER_SEG) return null;   // pochi keyframe: non si divide
+    const endOf = (j) => (j < G ? gops[j].pts : (sc.maxPts + sc.step));
+    const totalDur = endOf(G) - gops[0].pts;
+    if (!(totalDur > 4)) return null;
+    // v2.31: 4 tagli ai keyframe piu' vicini a 1/5, 2/5, 3/5, 4/5 del tempo:
+    // pezzi di durata simile (niente pezzi da 0,1 s che il player scarta).
+    const cut = [0];
+    for (let k = 1; k < VAVOO_PIECES_PER_SEG; k++) {
+      const target = gops[0].pts + totalDur * k / VAVOO_PIECES_PER_SEG;
+      let best = -1, bestD = 1e9;
+      for (let j = cut[k - 1] + 1; j <= G - (VAVOO_PIECES_PER_SEG - k); j++) {
+        if (gops[j].pts - gops[cut[k - 1]].pts < 0.6) continue;
+        if (endOf(G) - gops[j].pts < 0.6 * (VAVOO_PIECES_PER_SEG - k)) continue;
+        const d = Math.abs(gops[j].pts - target);
+        if (d < bestD) { bestD = d; best = j; }
+      }
+      if (best < 0) return null;
+      cut.push(best);
     }
+    cut.push(G);
     const psi = daddyPsiPackets(buf);
     const pieces = [];
-    const base = Math.floor(G / VAVOO_PIECES_PER_SEG), extra = G % VAVOO_PIECES_PER_SEG;
-    let gi = 0;
-    for (let i = 0; i < G;) {
-      const nG = base + (gi < extra ? 1 : 0);
-      const j = Math.min(G, i + nG);
-      let acc = 0; for (let k = i; k < j; k++) acc += gd[k];
-      const a = gops[i].pkt * 188;
-      const b = (j < G ? gops[j].pkt : sc.pkts) * 188;
-      if (b > a) {
-        const pre = a > 0 ? psi : [];
-        let plen = 0; for (const k of pre) plen += k.length;
-        const out = new Uint8Array(plen + (b - a));
-        let wp = 0; for (const k of pre) { out.set(k, wp); wp += k.length; }
-        out.set(buf.subarray(a, b), wp);
-        const desc = b64uEnc(JSON.stringify({ p: [[url, a, b]] }));
-        if (!desc) return null;
-        try { segMemSet('vseg:' + strHash(desc) + ':' + desc.length, out.buffer, 'video/mp2t'); } catch (e) {}
-        pieces.push({ gi, dur: acc, desc, len: out.length });
-      }
-      gi++; i = j;
+    for (let k = 0; k < VAVOO_PIECES_PER_SEG; k++) {
+      const j0 = cut[k], j1 = cut[k + 1];
+      const a = gops[j0].pkt * 188;
+      const b = (j1 < G ? gops[j1].pkt : sc.pkts) * 188;
+      const dur = endOf(j1) - gops[j0].pts;
+      if (!(b > a) || !(dur > 0.3)) return null;
+      const pre = a > 0 ? psi : [];
+      let plen = 0; for (const x of pre) plen += x.length;
+      const out = new Uint8Array(plen + (b - a));
+      let wp = 0; for (const x of pre) { out.set(x, wp); wp += x.length; }
+      out.set(buf.subarray(a, b), wp);
+      const desc = b64uEnc(JSON.stringify({ p: [[url, a, b]] }));
+      if (!desc) return null;
+      try { segMemSet('vseg:' + strHash(desc) + ':' + desc.length, out.buffer, 'video/mp2t'); } catch (e) {}
+      pieces.push({ gi: k, dur, desc, len: out.length });
     }
     if (pieces.length !== VAVOO_PIECES_PER_SEG) return null;
     const meta = { t: now, pieces };
@@ -914,10 +1004,14 @@ async function vavooAlignedOut(txt, baseUrl, ctx, slug) {
       tail.unshift({ url, num, dur: d });
       tot += d;
     }
+    // v2.31: tutti i segmenti della finestra in PARALLELO; se uno non si
+    // divide si annulla TUTTO (niente segmenti saltati = niente buchi nei
+    // numeri di sequenza; il chiamante riusa l'ultima playlist a pezzi).
+    const metas = await Promise.all(tail.map(seg => vavooPiecesOf(seg.url, slug).catch(() => null)));
+    if (metas.some(m => !m)) return null;
     const all = [];
-    for (const seg of tail) {
-      const meta = await vavooPiecesOf(seg.url, slug);
-      if (!meta) continue;   // segmento non adatto (pochi keyframe): si usa il precedente
+    for (let i = 0; i < tail.length; i++) {
+      const seg = tail[i], meta = metas[i];
       for (const pc of meta.pieces) all.push({ id: seg.num * VAVOO_PIECES_PER_SEG + pc.gi, dur: pc.dur, desc: pc.desc, segUrl: seg.url });
     }
     if (all.length < 3) return null;
@@ -928,20 +1022,11 @@ async function vavooAlignedOut(txt, baseUrl, ctx, slug) {
       if (kd >= VAVOO_WIN_MIN) break;
     }
     if (kept.length < 2) return null;
-    const keptSet = new Set();
-    for (const k of kept) {
-      if (!segMemGet('vseg:' + strHash(k.desc) + ':' + k.desc.length)) { vavooPieceMeta.delete(k.segUrl); return null; }
-      keptSet.add(k.desc);
-    }
-    // libera i pezzi che non sono piu' nella finestra (memoria dell'isolate)
-    try {
-      for (const pc of all) if (!keptSet.has(pc.desc)) vavooDropPiece(pc.desc);
-      const prev = vavooKeptDesc.get(slug);
-      if (prev) for (const d of prev) if (!keptSet.has(d)) vavooDropPiece(d);
-      vavooKeptDesc.set(slug, keptSet);
-    } catch (e) {}
+    // v2.31: i pezzi NON si cancellano piu' appena escono dalla finestra: il
+    // player puo' chiedere ancora l'ultimo pezzo mentre il bordo avanza.
+    // La memoria si libera da sola con la LRU di segMem.
     let maxDur = 0; for (const k of kept) if (k.dur > maxDur) maxDur = k.dur;
-    const out = ['#EXTM3U', '#EXTVLCOPT:http-referrer=https://vavoo.to/', '#EXT-X-VERSION:3',
+    const out = ['#EXTM3U', '#TVNOW-FMT:A', '#EXTVLCOPT:http-referrer=https://vavoo.to/', '#EXT-X-VERSION:3',
       '#EXT-X-TARGETDURATION:' + Math.max(2, Math.ceil(maxDur)), '#EXT-X-MEDIA-SEQUENCE:' + kept[0].id];
     const off = Math.max(6, Math.min(VAVOO_START_OFF, kd - 4));
     out.push('#EXT-X-START:TIME-OFFSET=-' + off.toFixed(3) + ',PRECISE=YES');
@@ -1647,6 +1732,55 @@ async function plApiPut(ck, txt) {
 function plApiInvalidate(slug, prov) {
   if (slug && prov) apiPlDead.set(slug + '|' + prov, Date.now() + 45000);
 }
+// v2.31: FORMATO BLOCCATO PER CANALE ('A' = a pezzi ai keyframe,
+// 'C' = classico). Cambiare formato a meta' flusso cambia i numeri di
+// sequenza e le durate: hls.js/ExoPlayer ripartono da capo (schermata di
+// caricamento). La scelta si fa una volta e vale per tutte le isolate
+// (Cache API condivisa, 150 s, rinnovata a ogni serve).
+const FMT_LOCK_BASE = 'https://plcache.internal/fmt?key=';
+const FMT_LOCK_MS = 150000;
+const fmtMem = new Map();            // ck -> {fmt:'A'|'C', t}
+async function fmtLockGet(ck) {
+  try {
+    const m = fmtMem.get(ck);
+    if (m && Date.now() - m.t < FMT_LOCK_MS) return m.fmt;
+    if (!SEGCACHE) return null;
+    const r = await SEGCACHE.match(new Request(FMT_LOCK_BASE + encodeURIComponent(String(ck))));
+    if (!r) return null;
+    const j = await r.json().catch(() => null);
+    if (!j || !j.fmt || !(Date.now() - (+j.t || 0) < FMT_LOCK_MS)) return null;
+    fmtMem.set(ck, { fmt: j.fmt, t: +j.t });
+    return j.fmt;
+  } catch (e) { return null; }
+}
+async function fmtLockSet(ck, fmt) {
+  try {
+    const old = fmtMem.get(ck);
+    if (old && old.fmt === fmt && Date.now() - old.t < 20000) return;   // gia' fresco: non riscrivere
+    const e = { fmt, t: Date.now() };
+    fmtMem.set(ck, e);
+    if (fmtMem.size > 300) fmtMem.delete(fmtMem.keys().next().value);
+    if (!SEGCACHE) return;
+    await SEGCACHE.put(new Request(FMT_LOCK_BASE + encodeURIComponent(String(ck))),
+      new Response(JSON.stringify(e), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=150' } }));
+  } catch (e) {}
+}
+// Ultima playlist A PEZZI disponibile per il canale (memoria isolate o Cache
+// API condivisa): si usa quando la ricostruzione fallisce, per non cambiare
+// formato al player.
+const ALIGNED_HOLD_MS = 90000;
+async function alignedHold(ck) {
+  try {
+    const m = plCache.get(ck);
+    if (m && m.txt && isAlignedTxt(m.txt) && Date.now() - (m.t || 0) < ALIGNED_HOLD_MS) return m.txt;
+    const sh = await plApiGet(ck);
+    if (sh && sh.txt && isAlignedTxt(sh.txt) && Date.now() - (sh.t || 0) < ALIGNED_HOLD_MS) return sh.txt;
+  } catch (e) {}
+  return null;
+}
+// '#TVNOW-FMT:A' distingue la playlist A PEZZI dalla classica (anche Daddy
+// classico usa URL /seg?v=...: il testo non basta).
+function isAlignedTxt(t) { return String(t || '').indexOf('#TVNOW-FMT:A') >= 0; }
 // v1.4: TIMESTAMP ONESTO (il fix dei blocchi). Se la finestra e' IDENTICA a
 // quella gia' in cache (stesso fingerprint), l'eta' NON si azzera: un
 // fallback di riserva o un ponte congelato non puo' sembrare 'fresco' per
@@ -2467,6 +2601,8 @@ async function emitPlaylist(ck,slug,prov,txt,baseUrl,ctx) {
   // finestre SWR del provider (s4u: fresco 6s, grazia 25s) e i ticket vivono
   // 150s, molto oltre la grazia. Se un biglietto muore, /seg lo rinnova
   // in-request e l'invalidazione su 404 segmento resta attiva.
+  // v2.31: il formato classico rinnova il blocco del canale (vavoo/daddy)
+  if (prov==='vavoo'||prov==='daddy') { try { const f0=await fmtLockGet(ck); await fmtLockSet(ck, f0||'C'); } catch (e) {} }
   plCacheSet(ck,out);
   // v2.3: serve riuscito = fonte VIVA: pulisce l'eventuale memo 'fonte morta'
   // (self-heal: vale anche per i tick del pump in bg, non solo per il poll).
@@ -3429,7 +3565,7 @@ function bridgeTrimPl(txt, keepN, isS4u) {
     // sono gia' caldi (scaldati dal pump alla pubblicazione). v. rewriteMediaPl.
     const tm=txt.match(/#EXT-X-TARGETDURATION:\s*(\d+)/i);
     const target=tm?Math.max(1,parseInt(tm[1],10)||4):4;
-    const off=isS4u?8:(target>=8?(Math.min(20,target*2)):(Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10));   // v2.30: s4u -8s (blocco sorgente); target>=8s -2 segmenti (bordo fermo a lungo); altri come prima
+    const off=isS4u?8:(target>=8?(Math.min(16,target*1.5)):(Math.round(Math.min(12,Math.max(6,target*1.5))*10)/10));   // v2.30: s4u -8s (blocco sorgente); target>=8s -2 segmenti (bordo fermo a lungo); altri come prima
     const out=[];
     for (const h of head) if (!/^#EXT-X-START/i.test(h)) out.push(h);
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
@@ -5464,17 +5600,28 @@ async function live(u,P,env,legacy) {
           // playlist classica e il pump prepara i pezzi per il giro dopo).
           {
             const ccV=Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'});
-            let outV=null;
-            try { outV=await Promise.race([vavooAlignedOut(got.txt,got.used,ccV,c.slug),new Promise(r=>setTimeout(()=>r(null),7000))]); } catch (eV) {}
-            if (outV) {
-              provNote('vavoo',true);
-              plCacheSet(ckOf('vavoo'),outV);
-              if (srcDeadMap.has(c.slug+'|vavoo')) srcDeadMap.delete(c.slug+'|vavoo');
-              lastWin.set(winKey,{prov:'vavoo',t:Date.now()});
-              cbClear(c.slug,'vavoo');
-              try { await plApiPut(ckOf('vavoo'),outV); } catch (e) {}
-              return R(outV,200,HLS_NO_CACHE());
+            const ckV=ckOf('vavoo');
+            const fmtV=await fmtLockGet(ckV);
+            if (fmtV!=='C') {
+              let outV=null;
+              try { outV=await Promise.race([vavooAlignedOut(got.txt,got.used,ccV,c.slug),new Promise(r=>setTimeout(()=>r(null),8000))]); } catch (eV) {}
+              if (!outV) {
+                const hV=await alignedHold(ckV);
+                if (hV) { outV=hV; log('vavoo '+c.slug+' uso l\'ultima playlist a pezzi (ricostruzione non riuscita)'); }
+              }
+              if (outV) {
+                await fmtLockSet(ckV,'A');
+                provNote('vavoo',true);
+                plCacheSet(ckV,outV);
+                if (srcDeadMap.has(c.slug+'|vavoo')) srcDeadMap.delete(c.slug+'|vavoo');
+                lastWin.set(winKey,{prov:'vavoo',t:Date.now()});
+                cbClear(c.slug,'vavoo');
+                try { await plApiPut(ckV,outV); } catch (e) {}
+                return R(outV,200,HLS_NO_CACHE());
+              }
+              if (fmtV==='A') { log('vavoo '+c.slug+' a pezzi non pronta e nessuna copia: riprovo al prossimo poll'); cbRecordFail(c.slug,'vavoo'); return null; }
             }
+            await fmtLockSet(ckV,'C');
           }
           return await emitPlaylist(ckOf('vavoo'),c.slug,'vavoo',got.txt,got.used,
             Object.assign({},baseCtx,ctxIn||{},{prov:'vavoo',ref:'https://vavoo.to/',origin:'https://vavoo.to'}));
@@ -5624,10 +5771,15 @@ async function live(u,P,env,legacy) {
                 daddyBrWin.delete(c.daddy);
                 const ccA=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:alt.ref,origin:alt.origin});
                 // v2.22: anche l'edge alternativo esce con i segmenti a keyframe
-                let outA=await daddyAlignedOut(alt.txt,alt.url,ccA,alt.ref);
-                if (!outA) {
-                  const bodyA=rewriteAny(alt.txt,alt.url,Object.assign({},ccA,{stateKey:c.slug+'|daddy'}));
-                  const linesA=bodyA.split('\n');
+                // v2.31: formato bloccato per canale (a pezzi o classico)
+                {
+                  const rA=await daddyAlignedLocked(ckOf('daddy'),alt.txt,alt.url,ccA,alt.ref,c,winKey);
+                  if (rA) { log('daddy '+c.slug+' ponte fermo: edge '+dlhdOriginOf(alt.url)+' (player 2) piu\' fresco, servito'); return rA; }
+                }
+                await fmtLockSet(ckOf('daddy'),'C');
+                let outA=rewriteAny(alt.txt,alt.url,Object.assign({},ccA,{stateKey:c.slug+'|daddy'}));
+                {
+                  const linesA=outA.split('\n');
                   if (linesA[0]==='#EXTM3U')
                     linesA.splice(1,0,'#EXTVLCOPT:http-referrer='+alt.ref,'#EXTVLCOPT:http-user-agent='+uaFor(c.slug+'|daddy'));
                   outA=linesA.join('\n');
@@ -5645,15 +5797,9 @@ async function live(u,P,env,legacy) {
             // abbastanza normali si torna al percorso classico (bridgeServe).
             {
               const ccB=Object.assign({},baseCtx,ctxIn||{},{prov:'daddy',ref:'https://chaosdie.net/',origin:''});
-              const outB=await daddyAlignedOut(txt,base,ccB,'https://chaosdie.net/');
-              if (outB) {
-                plCacheSet(ckOf('daddy'),outB);
-                lastWin.set(winKey,{prov:'daddy',t:Date.now()});
-                cbClear(c.slug,'daddy');
-                try { await plApiPut(ckOf('daddy'),outB); } catch (e) {}
-                return R(outB,200,HLS_NO_CACHE());
-              }
-              log('daddy '+c.slug+' aligned non riuscito: percorso classico');
+              const rB=await daddyAlignedLocked(ckOf('daddy'),txt,base,ccB,'https://chaosdie.net/',c,winKey);
+              if (rB) return rB;
+              await fmtLockSet(ckOf('daddy'),'C');
             }
             return bridgeServe(ckOf('daddy'),daddySegsViaWorker(txt,u.origin,c.slug,strict264,SESS));
           } catch (e) {
@@ -5783,15 +5929,9 @@ async function live(u,P,env,legacy) {
       // v2.22: prima la playlist RICOSTRUITA a keyframe (segmenti veri del
       // player 2 rimontati); se non possibile, riscrittura classica.
       {
-        const outD=await daddyAlignedOut(txt,du,cc,dr.ref);
-        if (outD) {
-          plCacheSet(ckOf('daddy'),outD);
-          lastWin.set(winKey,{prov:'daddy',t:Date.now()});
-          cbClear(c.slug,'daddy');
-          try { await plApiPut(ckOf('daddy'),outD); } catch (e) {}
-          return R(outD,200,HLS_NO_CACHE());
-        }
-        log('daddy '+c.slug+' aligned (diretto) non riuscito: percorso classico');
+        const rD=await daddyAlignedLocked(ckOf('daddy'),txt,du,cc,dr.ref,c,winKey);
+        if (rD) return rD;
+        await fmtLockSet(ckOf('daddy'),'C');
       }
       const body=rewriteAny(txt,du,Object.assign({},cc,{stateKey:c.slug+'|daddy'}));
       const lines=body.split('\n');
@@ -6324,7 +6464,7 @@ function rewriteMediaPl(txt,baseUrl,ctx) {
     // v2.30: se i segmenti sono lunghi (target >= 8s, es. Daddy 865/861/868 da 10s)
     // il bordo puo' restare fermo 10-12s: -10s non basta (stallo visto in hls.js).
     // Si parte 2 segmenti dietro (16-20s). Sotto 8s resta tutto come prima.
-    const off=tgT>=8?(Math.min(20,tgT*2)):(Math.round(Math.min(10,Math.max(6,tgT*1.5))*10)/10);
+    const off=tgT>=8?(Math.min(16,tgT*1.5)):(Math.round(Math.min(10,Math.max(6,tgT*1.5))*10)/10);   // v2.31: 15 s per target 10 s (era 20: -5 s di ritardo, il bordo fermo e' 12 s max)
     out.push('#EXT-X-START:TIME-OFFSET=-'+off+',PRECISE=YES');
   }
   if (p.endlist&&ctx&&ctx.ch) log('ENDLIST rimosso '+ctx.ch+'/'+ctx.prov);
